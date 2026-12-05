@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>登录 · 电商运营台</title>
+  <link rel="stylesheet" href="/static/theme.css" />
+  <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100dvh;
+      display: grid;
+      place-items: center;
+      padding: 24px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", "PingFang SC", "Helvetica Neue", sans-serif;
+      background:
+        radial-gradient(circle at 18% 16%, rgb(35 87 197 / 7%), transparent 38%),
+        radial-gradient(circle at 84% 82%, rgb(70 117 208 / 8%), transparent 40%),
+        var(--app-canvas);
+      color: var(--app-ink);
+    }
+    .login-card {
+      width: 100%;
+      max-width: 404px;
+      background: var(--app-surface);
+      border: 1px solid var(--app-line);
+      border-radius: 16px;
+      padding: 36px 34px 30px;
+      box-shadow: 0 10px 30px rgb(24 40 66 / 7%);
+    }
+    .brand-header {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      margin-bottom: 26px;
+    }
+    .brand-header img {
+      width: 48px;
+      height: 48px;
+      margin-bottom: 12px;
+    }
+    .brand-header h1 {
+      font-size: 22px;
+      font-weight: 750;
+      color: var(--app-ink);
+      letter-spacing: -0.01em;
+    }
+    .brand-header p {
+      margin-top: 5px;
+      font-size: 13px;
+      color: var(--app-muted);
+    }
+    .login-form {
+      display: grid;
+      gap: 16px;
+    }
+    .field {
+      display: grid;
+      gap: 6px;
+    }
+    .field label {
+      font-size: 13px;
+      font-weight: 650;
+      color: var(--app-text);
+    }
+    .field input {
+      width: 100%;
+      height: 44px;
+      padding: 0 13px;
+      font: inherit;
+      font-size: 14px;
+      color: var(--app-ink);
+      background: var(--app-soft);
+      border: 1px solid var(--app-control);
+      border-radius: 10px;
+      outline: none;
+      transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
+    }
+    .field input:focus {
+      background: var(--app-surface);
+      border-color: var(--app-focus);
+      box-shadow: 0 0 0 3px var(--app-blue-soft);
+    }
+    .submit-btn {
+      width: 100%;
+      height: 44px;
+      margin-top: 4px;
+      border: 1px solid var(--app-blue);
+      border-radius: 10px;
+      background: var(--app-blue);
+      color: #fff;
+      font: inherit;
+      font-size: 15px;
+      font-weight: 650;
+      cursor: pointer;
+      box-shadow: 0 2px 6px rgb(35 87 197 / 16%);
+      transition: background 150ms ease, border-color 150ms ease;
+    }
+    .submit-btn:hover:not(:disabled) {
+      background: var(--app-blue-dark);
+      border-color: var(--app-blue-dark);
+    }
+    .submit-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .error-msg {
+      min-height: 20px;
+      font-size: 13px;
+      color: var(--app-error);
+      text-align: center;
+    }
+    .login-foot {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--app-line);
+      font-size: 12px;
+      color: var(--app-muted);
+      text-align: center;
+      line-height: 1.5;
+    }
+  </style>
+</head>
+<body>
+  <main class="login-card">
+    <header class="brand-header">
+      <img src="/static/brand.svg" alt="" width="48" height="48" />
+      <h1>电商运营台</h1>
+      <p>智能经营监控 · 市场洞察 · 知识协作工作台</p>
+    </header>
+
+    <form class="login-form" id="login-form">
+      <div class="field">
+        <label for="username">账号</label>
+        <input id="username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required autofocus />
+      </div>
+      <div class="field">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
+      </div>
+      <button class="submit-btn" id="login-btn" type="submit">登 录</button>
+      <p class="error-msg" id="err-msg" role="alert" aria-live="polite"></p>
+    </form>
+
+    <footer class="login-foot">企业内部工作台 · 如需开通或重置账号请联系管理员</footer>
+  </main>
+
+  <script>
+    (function () {
+      const form = document.getElementById("login-form");
+      const btn = document.getElementById("login-btn");
+      const errNode = document.getElementById("err-msg");
+
+      function safeRedirectTarget() {
+        const raw = new URLSearchParams(window.location.search).get("redirect") || "/";
+        if (raw.startsWith("/") && !raw.startsWith("//") && !raw.startsWith("/login")) {
+          return raw;
+        }
+        return "/";
+      }
+
+      const existing = localStorage.getItem("access_token");
+      if (existing) {
+        try {
+          const base64 = existing.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+          const payload = JSON.parse(atob(base64));
+          if (!payload.exp || payload.exp * 1000 > Date.now()) {
+            window.location.replace(safeRedirectTarget());
+            return;
+          }
+        } catch (_e) {}
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const username = document.getElementById("username").value.trim();
+        const password = document.getElementById("password").value;
+        if (!username || !password) {
+          errNode.textContent = "请输入账号和密码";
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = "登录中…";
+        errNode.textContent = "";
+
+        try {
+          const res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Accept": "application/json" },
+            body: JSON.stringify({ username, password }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            errNode.textContent = typeof data.detail === "string" ? data.detail : "用户名或密码错误";
+            btn.disabled = false;
+            btn.textContent = "登 录";
+            return;
+          }
+          localStorage.setItem("access_token", data.access_token);
+          localStorage.setItem("username", data.username);
+          localStorage.setItem("display_name", data.display_name || data.username);
+          localStorage.setItem("role", data.role || "user");
+          window.location.replace(safeRedirectTarget());
+        } catch (_err) {
+          errNode.textContent = "网络连接异常，请稍后重试";
+          btn.disabled = false;
+          btn.textContent = "登 录";
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

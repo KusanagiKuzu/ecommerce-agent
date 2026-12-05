@@ -1,0 +1,694 @@
+"""MCP 工具集成模块 —— 融合原版 StreamableHttpMCPClient / LangChain 适配与数据库多连接能力映射。"""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+from jsonschema.exceptions import SchemaError, ValidationError
+from jsonschema.validators import validator_for
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from sqlalchemy import select
+
+from app.db.models import McpConnection
+from app.integrations.kleardata import (
+    DETAIL_OPERATIONS,
+    MCP_QUERY_CREDIT_LIMIT,
+    REVIEW_OPERATIONS,
+    SALES_DATASETS,
+    KlearData,
+    approval_requested,
+    supports_market_tools,
+)
+from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
+
+DEFAULT_MCP_TRANSPORT = "streamable_http"
+MCP_PROTOCOL_VERSION = "2025-03-26"
+
+MARKET_OPERATIONS = sorted(
+    set(DETAIL_OPERATIONS.values())
+    | set(REVIEW_OPERATIONS.values())
+    | {
+        "search_products",
+        "query_details",
+        "search_social_content",
+        "commerce.shopee.product.detail",
+        "commerce.xianyu.product.detail",
+        "commerce.xianyu.product.search",
+    }
+)
+MARKET_QUERY_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "operation": {"type": "string", "enum": MARKET_OPERATIONS},
+        "input": {"type": "object", "description": "按该操作的合同填写查询范围、商品 ID 或关键词"},
+    },
+    "required": ["operation", "input"],
+    "additionalProperties": False,
+}
+DATASET_SCHEMA = {"type": "string", "enum": sorted(SALES_DATASETS), "description": "tmall 仅指天猫"}
+VALUE_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "dataset": DATASET_SCHEMA,
+        "field": {
+            "type": "string",
+            "enum": ["brand", "shop", "category_l1", "category_l2", "category_l3"],
+        },
+        "kw": {"type": "string", "minLength": 1, "maxLength": 100},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+    },
+    "required": ["dataset", "field", "kw"],
+    "additionalProperties": False,
+}
+MONTHLY_SALES_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "dataset": DATASET_SCHEMA,
+        "metrics": {
+            "type": "array",
+            "items": {"enum": ["units", "gmv", "asp"]},
+            "minItems": 1,
+            "uniqueItems": True,
+            "description": "units=销量，gmv=销售额，asp=平均成交价",
+        },
+        "time": {
+            "type": "object",
+            "properties": {
+                "last_complete_months": {"type": "integer", "minimum": 1, "maximum": 12},
+                "start": {"type": "string", "pattern": r"^\d{4}-(0[1-9]|1[0-2])$"},
+                "end": {"type": "string", "pattern": r"^\d{4}-(0[1-9]|1[0-2])$"},
+            },
+            "oneOf": [
+                {"required": ["last_complete_months"]},
+                {"required": ["start", "end"]},
+            ],
+            "additionalProperties": False,
+        },
+        "group_by": {
+            "type": "array",
+            "items": {"enum": ["month", "brand", "shop", "product_id", "title", "category_l3"]},
+            "minItems": 1,
+            "maxItems": 2,
+            "description": "按月趋势选 ['month']；看头部品牌选 ['brand']；看头部店铺选 ['shop']；把大品牌/大品类拆成旗下子系列或热销小产品（带商品名称、销量、均价）选 ['product_id', 'title']",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 10,
+            "description": "返回条数，排行默认取 8 条",
+        },
+        "filters": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "field": {
+                        "enum": [
+                            "brand",
+                            "brand_id",
+                            "shop",
+                            "shop_id",
+                            "product_id",
+                            "category_l1",
+                            "category_l2",
+                            "category_l3",
+                        ]
+                    },
+                    "op": {"enum": ["eq", "in"]},
+                    "value": {"type": ["string", "integer"]},
+                    "values": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": ["string", "integer"]},
+                    },
+                },
+                "required": ["field", "op"],
+                "additionalProperties": False,
+                "oneOf": [
+                    {"properties": {"op": {"const": "eq"}}, "required": ["value"]},
+                    {"properties": {"op": {"const": "in"}}, "required": ["values"]},
+                ],
+            },
+        },
+    },
+    "required": ["dataset", "metrics", "time", "filters"],
+    "additionalProperties": False,
+}
+PRODUCT_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "dataset": DATASET_SCHEMA,
+        "query": {"type": "string", "minLength": 1, "maxLength": 120, "description": "商品名称、系列名或型号关键词"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 12, "description": "返回商品条数，默认 10"},
+    },
+    "required": ["dataset", "query"],
+    "additionalProperties": False,
+}
+SOCIAL_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "platform": {"type": "string", "enum": ["xhs", "douyin"], "description": "xhs=小红书，douyin=抖音"},
+        "query": {"type": "string", "minLength": 1, "maxLength": 120, "description": "商品或品类关键词"},
+        "include_details": {"type": "boolean", "description": "是否同时拉取前几篇代表笔记的详情与评论，默认 false"},
+    },
+    "required": ["platform", "query"],
+    "additionalProperties": False,
+}
+PRODUCT_DETAIL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "platform": {"type": "string", "enum": ["tmall", "jd", "douyin"], "description": "目标平台"},
+        "product_id": {"type": "string", "minLength": 1, "maxLength": 100, "description": "平台商品 ID"},
+    },
+    "required": ["platform", "product_id"],
+    "additionalProperties": False,
+}
+PRODUCT_REVIEWS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "platform": {"type": "string", "enum": ["tmall", "jd"], "description": "目标平台"},
+        "product_id": {"type": "string", "minLength": 1, "maxLength": 100, "description": "平台商品 ID"},
+    },
+    "required": ["platform", "product_id"],
+    "additionalProperties": False,
+}
+MAX_TOOL_RESULT = 12000
+
+
+@dataclass(frozen=True)
+class ChatTool:
+    connection_id: int
+    revision: str
+    source: str
+    name: str
+    description: str
+    schema: dict
+    market_query: bool
+    operation: str | None = None
+    directory: bool = False
+    mapping: dict | None = None
+    can_limit_credits: bool = False
+
+
+class StreamableHttpMCPClient:
+    """原版 Streamable HTTP 传输 MCP 客户端（支持完整 JSON-RPC initialize 握手与 SSE 响应解析）。"""
+
+    def __init__(self, *, url: str, headers: Mapping[str, str] | None = None) -> None:
+        self.url = url
+        self.headers = dict(headers or {})
+        self.session_id = ""
+        self.initialized = False
+        self._next_id = 1
+
+    async def list_tools(self) -> dict[str, Any]:
+        await self._ensure_initialized()
+        return await self._request("tools/list", {})
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        await self._ensure_initialized()
+        return await self._request("tools/call", {"name": name, "arguments": arguments})
+
+    async def _ensure_initialized(self) -> None:
+        if self.initialized:
+            return
+        await self._request(
+            "initialize",
+            {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "electric-agent", "version": "1.0.0"},
+            },
+        )
+        await self._notify("notifications/initialized", {})
+        self.initialized = True
+
+    async def _notify(self, method: str, params: dict[str, Any]) -> None:
+        await self._post({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        request_id = self._next_id
+        self._next_id += 1
+        payload = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
+        response = await self._post(payload)
+        message = _parse_mcp_response(response.text)
+        if "error" in message:
+            raise McpError(f"MCP error: {message['error']}")
+        return message.get("result", {})
+
+    async def _post(self, payload: dict[str, Any]) -> httpx.Response:
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            **self.headers,
+        }
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(self.url, json=payload, headers=headers)
+        response.raise_for_status()
+
+        session_id = response.headers.get("Mcp-Session-Id")
+        if session_id:
+            self.session_id = session_id
+        return response
+
+
+def _parse_mcp_response(text: str) -> dict[str, Any]:
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    events: list[str] = []
+    current_data: list[str] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line.strip():
+            if current_data:
+                events.append("\n".join(current_data).strip())
+                current_data = []
+            continue
+        if line.startswith("data:"):
+            current_data.append(line.removeprefix("data:").strip())
+    if current_data:
+        events.append("\n".join(current_data).strip())
+
+    parsed_messages: list[dict[str, Any]] = []
+    for payload in events:
+        if not payload or payload == "[DONE]":
+            continue
+        item = json.loads(payload)
+        if isinstance(item, dict):
+            parsed_messages.append(item)
+
+    if parsed_messages:
+        for msg in reversed(parsed_messages):
+            if "result" in msg or "error" in msg:
+                return msg
+        return parsed_messages[-1]
+    return json.loads(stripped)
+
+
+def build_env_mcp_config(env: Mapping[str, str] | None = None) -> dict[str, Any] | None:
+    """兼容环境变量配置的外部 MCP 服务器。"""
+    env = os.environ if env is None else env
+    if (env.get("MCP_SERVER_ENABLED") or "true").lower() != "true":
+        return None
+    url = (env.get("MCP_SERVER_URL") or env.get("SELLERSPRITE_MCP_URL") or "").strip()
+    if not url:
+        return None
+    transport = (
+        env.get("MCP_SERVER_TRANSPORT")
+        or env.get("SELLERSPRITE_MCP_TRANSPORT")
+        or DEFAULT_MCP_TRANSPORT
+    ).strip()
+    headers: dict[str, str] = {}
+    raw_headers = (
+        env.get("MCP_SERVER_HEADERS") or env.get("SELLERSPRITE_MCP_HEADERS") or ""
+    ).strip()
+    if raw_headers:
+        loaded = json.loads(raw_headers)
+        if isinstance(loaded, dict):
+            headers.update({str(k): str(v) for k, v in loaded.items()})
+    api_key = (
+        env.get("MCP_SERVER_API_KEY")
+        or env.get("SELLERSPRITE_API_KEY")
+        or env.get("SELLERSPRITE_MCP_API_KEY")
+        or ""
+    ).strip()
+    if api_key:
+        header_name = (env.get("SELLERSPRITE_MCP_AUTH_HEADER") or "Authorization").strip()
+        scheme = env.get("SELLERSPRITE_MCP_AUTH_SCHEME", "Bearer").strip()
+        headers[header_name] = f"{scheme} {api_key}".strip() if scheme else api_key
+    return {"env_mcp": {"url": url, "transport": transport, "headers": headers}}
+
+
+async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
+    """读取数据库已启用的全部 MCP 连接，生成经过 JSON Schema 校验的聊天可调用工具表。"""
+    with sessions() as db:
+        connections = db.scalars(
+            select(McpConnection)
+            .where(McpConnection.enabled.is_(True))
+            .order_by(McpConnection.priority, McpConnection.id)
+        ).all()
+
+    async def read_catalog(connection):
+        try:
+            async with McpClient(connection).session(12) as session:
+                return await listed_tools(session), None
+        except McpError as exc:
+            return [], str(exc)
+
+    tools: dict[str, ChatTool] = {}
+    notices: list[str] = []
+    if not connections:
+        return tools, notices
+
+    async with asyncio.TaskGroup() as group:
+        catalogs = [group.create_task(read_catalog(connection)) for connection in connections]
+
+    for connection, catalog in zip(connections, catalogs):
+        remote_tools, problem = catalog.result()
+        if problem:
+            notices.append(f"{connection.name}：{problem}")
+            continue
+        market = supports_market_tools(remote_tools)
+        mappings = connection.capabilities or {}
+        registered = len(tools)
+        for index, remote in enumerate(remote_tools):
+            market_query = market and remote.name == "run"
+            connection_status = (
+                market
+                and remote.name == "connection_status"
+                and not remote.inputSchema.get("properties")
+            )
+            read_only = remote.annotations.readOnlyHint if remote.annotations else None
+            mapped = [
+                (capability, config)
+                for capability, config in mappings.items()
+                if config["tool"] == remote.name
+            ]
+            if not (
+                market_query
+                or connection_status
+                or read_only is True
+                or (mapped and read_only is not False)
+            ):
+                continue
+            schema = (
+                MARKET_QUERY_SCHEMA
+                if market_query
+                else {"type": "object", **remote.inputSchema}
+            )
+            try:
+                validator_for(schema).check_schema(schema)
+            except SchemaError:
+                continue
+            purpose = (
+                "提交一项电商市场查询。按工具目录或已知合同填写操作和输入；"
+                "平台和商品 ID 应来自用户或搜索结果。返回 task_ref 时可用 task 读取进度或结果。"
+                if market_query
+                else remote.description or "读取该服务提供的数据。"
+            )
+            name = f"mcp_{connection.id}_{index}"
+            entries = (
+                [(name, schema, purpose, None, None)]
+                if (market_query or connection_status or read_only is True)
+                else []
+            )
+            if market_query:
+                entries.extend(
+                    [
+                        (
+                            f"mcp_{connection.id}_search_values",
+                            VALUE_SEARCH_SCHEMA,
+                            "查找平台记录中的品牌、店铺或类目原名。已知商品 ID 或链接可直接查询。优先采用匹配明确的品牌原值。",
+                            "search_values",
+                            None,
+                        ),
+                        (
+                            f"mcp_{connection.id}_monthly_sales",
+                            MONTHLY_SALES_SCHEMA,
+                            "查询平台月度销量（units）、销售额（gmv）和平均成交价（asp）。"
+                            "可按 ['month'] 查月度趋势、按 ['brand'] 查头部品牌、按 ['shop'] 查头部店铺，"
+                            "或按 ['product_id', 'title'] 把大品牌/大品类拆成热销子系列与具体小产品看销量和均价。tmall 仅覆盖天猫。",
+                            "query_metrics",
+                            None,
+                        ),
+                        (
+                            f"mcp_{connection.id}_search_products",
+                            PRODUCT_SEARCH_SCHEMA,
+                            "按关键词搜索天猫、京东或抖音在售商品列表（含商品标题、价格、店铺与商品 ID），适合查具体型号报价和在售款式。",
+                            "search_products",
+                            None,
+                        ),
+                        (
+                            f"mcp_{connection.id}_search_social",
+                            SOCIAL_SEARCH_SCHEMA,
+                            "检索小红书（xhs）或抖音（douyin）关于某商品/品类的真实种草笔记、用户口碑、热门话题与痛点讨论。",
+                            "search_social_content",
+                            None,
+                        ),
+                        (
+                            f"mcp_{connection.id}_product_detail",
+                            PRODUCT_DETAIL_SCHEMA,
+                            "按商品 ID 获取天猫、京东或抖音单个商品的详细价格、规格参数、主卖点与属性。",
+                            "product_detail",
+                            None,
+                        ),
+                        (
+                            f"mcp_{connection.id}_product_reviews",
+                            PRODUCT_REVIEWS_SCHEMA,
+                            "按商品 ID 获取天猫或京东单个商品的买家真实评价与评分，用于分析好评亮点和差评痛点。",
+                            "product_reviews",
+                            None,
+                        ),
+                    ]
+                )
+            elif read_only is not False:
+                for number, (capability, config) in enumerate(mapped):
+                    entries.append(
+                        (
+                            f"{name}_mapped_{number}",
+                            _mapped_schema(schema, config),
+                            f"{capability}。{purpose}",
+                            None,
+                            config,
+                        )
+                    )
+            for alias, contract, description, operation, mapping in entries:
+                directory = remote.name in {"discover", "connection_status", "docs", "list_tools"}
+                label = operation or remote.name
+                tools[alias] = ChatTool(
+                    connection.id,
+                    connection.revision,
+                    connection.name,
+                    remote.name,
+                    f"{connection.name} / {label}。{description[:1600]}",
+                    contract,
+                    market_query,
+                    operation,
+                    directory,
+                    mapping,
+                    market_query
+                    and "max_credits" in (remote.inputSchema.get("properties") or {}),
+                )
+                if len(tools) == 64:
+                    return tools, notices
+        if len(tools) == registered:
+            notices.append(f"{connection.name}：暂无可在聊天中调用的只读或适配取数工具。")
+    return tools, notices
+
+
+def _mapped_schema(schema: dict, config: dict) -> dict:
+    canonical = {
+        target: source for source, target in (config.get("argument_map") or {}).items()
+    }
+    if not canonical:
+        return schema
+    return {
+        **schema,
+        "properties": {
+            canonical.get(key, key): value
+            for key, value in schema.get("properties", {}).items()
+        },
+        "required": [canonical.get(key, key) for key in schema.get("required", [])],
+    }
+
+
+def tool_arguments(schema: dict, arguments: str | dict) -> dict[str, Any]:
+    try:
+        values = json.loads(arguments) if isinstance(arguments, str) else arguments
+        if not isinstance(values, dict):
+            raise ValueError("expected object")
+        schema_validator = validator_for(schema)
+        schema_validator(schema, registry=Registry()).validate(values)
+    except (ValueError, TypeError, SchemaError, ValidationError, Unresolvable):
+        raise McpError("工具参数不符合要求，请按参数结构重试") from None
+    return values
+
+
+async def execute_chat_tool(
+    sessions,
+    tool: ChatTool,
+    arguments: str | dict,
+    request_key: str,
+    *,
+    taobao_only: bool = False,
+    quote_only: bool = False,
+    inferred_scope: bool = False,
+) -> tuple[str, bool]:
+    values = tool_arguments(tool.schema, arguments)
+
+    with sessions() as db:
+        connection = db.get(McpConnection, tool.connection_id)
+        if not connection or not connection.enabled or connection.revision != tool.revision:
+            raise McpError("MCP 连接配置已变更，请重新发送问题")
+
+    if tool.market_query:
+        zero_budget = quote_only or inferred_scope
+        if zero_budget and not tool.can_limit_credits:
+            raise McpError("该数据源暂不支持预检查询范围")
+        operation = tool.operation or values["operation"]
+        inputs = dict(values if tool.operation else values["input"])
+        if taobao_only and tool.operation and inputs.get("dataset") == "tmall":
+            raise McpError("此月度销量数据只覆盖天猫；请先确认是否使用天猫口径")
+        if tool.operation == "search_values":
+            raw_limit = inputs.get("limit")
+            inputs["limit"] = max(1, min(20, int(raw_limit))) if isinstance(raw_limit, int) else 15
+        extra_run_args = None
+        pages = None
+        if tool.operation == "search_products":
+            raw_limit = inputs.get("limit")
+            inputs["limit"] = max(1, min(12, int(raw_limit))) if isinstance(raw_limit, int) else 10
+        elif tool.operation == "search_social_content":
+            want_details = bool(inputs.get("include_details"))
+            inputs = {
+                "platform": inputs["platform"],
+                "query": inputs["query"],
+                "pages": 1,
+                "include_details": want_details,
+                "include_comments": want_details,
+            }
+            pages = 1
+            if want_details:
+                inputs["detail_item_limit"] = 6
+                inputs["max_comments"] = 25
+                extra_run_args = {
+                    "include_details": True,
+                    "max_detail_items": 6,
+                    "include_comments": True,
+                    "max_comment_items": 6,
+                }
+        elif tool.operation == "product_detail":
+            plat = inputs["platform"]
+            operation = DETAIL_OPERATIONS[plat]
+            inputs = {"item_id": inputs["product_id"]}
+        elif tool.operation == "product_reviews":
+            plat = inputs["platform"]
+            operation = REVIEW_OPERATIONS[plat]
+            key_name = "sku_id" if plat == "jd" else "product_id"
+            inputs = {key_name: inputs["product_id"]}
+            pages = 1
+        if tool.operation == "query_metrics":
+            group_by = inputs.get("group_by")
+            if not isinstance(group_by, list) or not group_by:
+                group_by = ["month"]
+            if group_by == ["month"]:
+                time_spec = inputs.get("time") if isinstance(inputs.get("time"), dict) else {}
+                months_count = int(time_spec.get("last_complete_months") or 3)
+                if time_spec.get("start") and time_spec.get("end"):
+                    try:
+                        sy, sm = map(int, str(time_spec["start"]).split("-")[:2])
+                        ey, em = map(int, str(time_spec["end"]).split("-")[:2])
+                        months_count = max(1, min(12, (ey - sy) * 12 + (em - sm) + 1))
+                    except ValueError:
+                        months_count = 3
+                inputs.update(group_by=["month"], limit=max(1, min(12, months_count)))
+            else:
+                req_limit = inputs.get("limit")
+                safe_limit = max(1, min(10, int(req_limit))) if isinstance(req_limit, int) else 8
+                order_metric = "gmv" if "gmv" in (inputs.get("metrics") or []) else "units"
+                cleaned_group = ["product_id", "title"] if "product_id" in group_by else group_by[:1]
+                inputs.update(
+                    group_by=cleaned_group,
+                    limit=safe_limit,
+                    order_by=[{"field": order_metric, "dir": "desc"}],
+                )
+        if {
+            "max_credits",
+            "approved_plan_digest",
+            "quote_token",
+            "idempotency_key",
+        }.intersection(inputs):
+            raise McpError("聊天取数参数不能包含费用批准或重试字段")
+        if quote_only and tool.operation in {"query_metrics", "search_values"}:
+            inputs["dry_run"] = True
+        identity = json.dumps(
+            [request_key, tool.connection_id, tool.revision, operation, inputs],
+            sort_keys=True,
+        )
+        key = hashlib.sha256(identity.encode()).hexdigest()
+        data = await KlearData(connection).run(
+            operation,
+            inputs,
+            key,
+            credits=0
+            if zero_budget
+            else MCP_QUERY_CREDIT_LIMIT
+            if tool.can_limit_credits
+            else None,
+            pages=pages,
+            wait_seconds=0 if zero_budget else 12,
+            extra_run_args=extra_run_args,
+        )
+    else:
+        if quote_only and not tool.directory:
+            raise McpError("请先确认查询范围后再继续")
+        mapping = tool.mapping or {}
+        names = mapping.get("argument_map") or {}
+        async with McpClient(connection).session(mapping.get("timeout") or 30) as session:
+            response = await session.call_tool(
+                tool.name, {names.get(key, key): value for key, value in values.items()}
+            )
+        if response.isError:
+            raise McpError("MCP 工具返回错误，请核对参数和服务权限")
+        data = tool_object(response) or [
+            block.text for block in response.content if block.type == "text"
+        ]
+
+    if isinstance(data, dict) and approval_requested(data):
+        raise McpError("当前查询数据量较大，请缩小查询范围或换更具体的类目重试")
+    if isinstance(data, dict) and data.get("error"):
+        err = data.get("error")
+        code = str(err.get("code") or "").lower() if isinstance(err, dict) else ""
+        status = err.get("status") if isinstance(err, dict) else None
+        if code == "insufficient_credits" or status == 402:
+            raise McpError(
+                "外部市场数据源当前可用额度已用尽，暂时无法拉取外部平台数据，"
+                "请联系管理员检查数据源账户状态（请直接如实告知用户，不要反复重试其他关键词）。"
+            )
+        if code in {"permission_denied", "capability_not_found"} or status == 404:
+            raise McpError("外部数据源暂未开放该平台的此项查询能力，可优先尝试天猫或抖音等已开放平台。")
+        if code == "rate_limited" or status == 429:
+            raise McpError("外部数据源请求较频繁，请稍后再试。")
+        raise McpError("外部数据源暂时未返回该条件的有效数据")
+    if not data:
+        raise McpError("外部数据源暂时未返回该条件的有效数据")
+    payload = json.dumps(data, ensure_ascii=False)
+    text = (
+        payload
+        if len(payload) <= MAX_TOOL_RESULT
+        else payload[:MAX_TOOL_RESULT] + "\n（结果已截取）"
+    )
+    has_rows = isinstance(data, dict) and any(
+        data.get(field)
+        for field in (
+            "data",
+            "rows",
+            "items",
+            "results",
+            "result_pages",
+            "matches",
+            "values",
+        )
+    )
+    progress = isinstance(data, dict) and bool(data.get("task_ref")) and not has_rows
+    only_status = (tool.name == "task" and values.get("view") != "results") or (
+        tool.operation and not has_rows
+    )
+    return text, not (tool.directory or progress or only_status or quote_only)

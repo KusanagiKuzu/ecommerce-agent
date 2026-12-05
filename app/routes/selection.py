@@ -1,0 +1,454 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from app.agents.product_research_agent import research_context
+from app.analysis.research import build_query, compact_fallback_query, research_summary
+from app.auth.dependencies import get_current_user
+from app.auth.schemas import UserInfo
+from app.db.models import Evidence, McpConnection, Research, utc_now
+from app.db.session import begin_immediate
+from app.deps import get_db
+from app.integrations.kleardata import (
+    QUERY_OPERATIONS,
+    approval_digest,
+    approval_upper_bound,
+    credit_limit_for,
+    market_provider,
+)
+from app.integrations.mcp_client import McpClient, ToolCall
+
+router = APIRouter(prefix="/api/research", tags=["市场与开发"])
+
+
+class ResearchCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    kind: Literal["market", "consumer"]
+    topic: str = Field(min_length=1, max_length=180)
+
+
+class SourceQuery(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    kind: Literal["categories", "monthly", "ranking", "social", "detail", "reviews"]
+    platform: Literal["tmall", "jd", "douyin", "xhs"]
+    keyword: str = Field(min_length=1, max_length=180)
+    field: Literal["category_l1", "category_l2", "category_l3"] = "category_l3"
+    scope: str = Field(default="", max_length=200)
+    product_id: str = Field(default="", pattern=r"^\d{0,100}$")
+    start: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    end: str | None = Field(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$")
+    page: int = Field(default=1, ge=1, le=100)
+    include_details: bool = False
+
+
+class McpSource(ToolCall):
+    connection_id: int = Field(gt=0)
+
+
+def _allowed_users(user: UserInfo) -> set[str]:
+    if user.role == "admin":
+        return {user.username, "default"}
+    return {user.username, "default"}
+
+
+def _owned_research(db, research_id: int, user: UserInfo) -> Research:
+    row = db.get(Research, research_id)
+    if not row or (user.role != "admin" and row.user_id not in _allowed_users(user)):
+        raise HTTPException(404, "研究项目不存在")
+    return row
+
+
+def evidence_rows(db, research_id: int):
+    return db.scalars(
+        select(Evidence).where(Evidence.research_id == research_id).order_by(Evidence.id)
+    ).all()
+
+
+def _is_cap_exceeded(result: dict | None) -> bool:
+    return isinstance(result, dict) and isinstance(result.get("error"), dict) and result["error"].get("code") == "cap_exceeded"
+
+
+def research_payload(row, items):
+    saved_report = None
+    if row.report_text:
+        saved_report = {
+            "report": row.report_text,
+            "distribution": row.report_distribution or [],
+            "updated_at": row.report_updated_at,
+        }
+    return {
+        "id": row.id,
+        "topic": row.topic,
+        "kind": row.kind,
+        "report": saved_report,
+        "sources": research_summary(items),
+        "tasks": [
+            {
+                "id": item.id,
+                "kind": item.kind,
+                "platform": item.platform,
+                "request": item.request,
+                "state": item.result.get("state") if item.result else None,
+                "can_approve": bool(approval_digest(item.result)) or _is_cap_exceeded(item.result),
+                "has_task": bool((item.result or {}).get("task_ref")),
+                "task_ref": (item.result or {}).get("task_ref"),
+                "has_result": item.result is not None,
+            }
+            for item in items
+        ],
+    }
+
+
+@router.get("")
+def list_research(
+    kind: Literal["market", "consumer"],
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    stmt = select(Research).where(Research.kind == kind)
+    if user.role != "admin":
+        stmt = stmt.where(Research.user_id.in_(_allowed_users(user)))
+    rows = db.scalars(stmt.order_by(Research.id.desc()).limit(100))
+    return [
+        {
+            "id": row.id,
+            "topic": row.topic,
+            "has_report": bool(row.report_text),
+            "report_updated_at": row.report_updated_at,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+@router.post("")
+def create_research(
+    body: ResearchCreate,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    row = Research(topic=body.topic, kind=body.kind, user_id=user.username)
+    db.add(row)
+    db.commit()
+    return research_payload(row, [])
+
+
+@router.get("/{research_id}")
+def show_research(
+    research_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    row = _owned_research(db, research_id, user)
+    return research_payload(row, evidence_rows(db, research_id))
+
+
+@router.post("/{research_id}/sources/mcp")
+async def query_mcp_source(
+    research_id: int,
+    body: McpSource,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    _owned_research(db, research_id, user)
+    connection = db.get(McpConnection, body.connection_id)
+    if connection is None or not connection.enabled:
+        raise HTTPException(409, "请先保存并启用该 MCP 连接")
+    source = {"name": connection.name, "tool": body.tool}
+    client = McpClient(connection)
+    db.rollback()
+    async with client.session() as session:
+        result = await session.call_tool(body.tool, body.arguments)
+    if result.isError:
+        raise HTTPException(502, "MCP 工具返回错误，请核对调用参数和服务权限")
+    item = Evidence(
+        research_id=research_id,
+        request_key=uuid4().hex,
+        kind="mcp",
+        platform="mcp",
+        request={"input": {}, "source": source},
+        result={"response": result.model_dump(by_alias=True, exclude_none=True, mode="json")},
+    )
+    db.add(item)
+    db.commit()
+    return {"id": item.id}
+
+
+def get_evidence(db, research_id: int, evidence_id: int, user: UserInfo):
+    _owned_research(db, research_id, user)
+    item = db.get(Evidence, evidence_id)
+    if not item or item.research_id != research_id:
+        raise HTTPException(404, "数据来源不存在")
+    return item
+
+
+def _friendly_source_error(err):
+    if not isinstance(err, dict):
+        return err
+    code = str(err.get("code") or "").lower()
+    status = err.get("status")
+    if code == "insufficient_credits" or status == 402:
+        return {"code": "insufficient_credits", "message": "外部数据源当前可用额度不足，请联系管理员检查数据源账户状态"}
+    if code in {"permission_denied", "capability_not_found"} or status == 404:
+        return {"code": code or "capability_not_found", "message": "当前数据源暂未开放该平台的此项查询，可改查天猫或抖音等已开放平台"}
+    if code == "rate_limited" or status == 429:
+        return {"code": "rate_limited", "message": "外部数据源请求较频繁，请稍后再试"}
+    if code == "cap_exceeded":
+        return {"code": "cap_exceeded", "message": "当前查询数据量较大，采集耗时可能较长，是否继续查询？"}
+    return err
+
+
+def _source_ack(item, result=None, *, cached: bool = False):
+    payload = result if result is not None else (item.result or {})
+    raw_err = payload.get("error") if isinstance(payload, dict) else None
+    return {
+        "id": item.id,
+        "cached": cached,
+        "state": payload.get("state") if isinstance(payload, dict) else None,
+        "has_task": bool(isinstance(payload, dict) and payload.get("task_ref")),
+        "can_approve": bool(approval_digest(payload)) or _is_cap_exceeded(payload),
+        "error": _friendly_source_error(raw_err),
+        "completion": payload.get("completion") if isinstance(payload, dict) else None,
+        "result": payload,
+    }
+
+
+def update_result(db, item, result):
+    updated_at = item.updated_at
+    begin_immediate(db)
+    db.refresh(item)
+    if item.updated_at != updated_at:
+        db.rollback()
+        return _source_ack(item)
+    item.result = result
+    item.updated_at = utc_now()
+    db.commit()
+    return _source_ack(item, result)
+
+
+@router.delete("/{research_id}", status_code=204)
+def delete_research(
+    research_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    row = _owned_research(db, research_id, user)
+    db.delete(row)
+    db.commit()
+
+
+@router.delete("/{research_id}/sources/{evidence_id}", status_code=204)
+def delete_source(
+    research_id: int,
+    evidence_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    item = get_evidence(db, research_id, evidence_id, user)
+    db.delete(item)
+    db.commit()
+
+
+@router.post("/{research_id}/sources")
+async def query_source(
+    research_id: int,
+    body: SourceQuery,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    begin_immediate(db)
+    research = _owned_research(db, research_id, user)
+    try:
+        operation, inputs, pages, extra_run = build_query(body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    provider = market_provider(db)
+    credit_limit = credit_limit_for(body.kind, include_details=body.include_details)
+    params = {
+        "operation": operation,
+        "input": inputs,
+        "pages": pages,
+        "extra_run": extra_run,
+        "credits": credit_limit,
+        "connection": provider.reference,
+    }
+    fingerprint = json.dumps(
+        [research_id, research.created_at.isoformat(), body.kind, body.platform, params],
+        sort_keys=True,
+    )
+    key = hashlib.sha256(fingerprint.encode()).hexdigest()
+    statement = insert(Evidence).values(
+        research_id=research_id,
+        request_key=key,
+        kind=body.kind,
+        platform=body.platform,
+        request=params,
+    )
+    db.execute(statement.on_conflict_do_nothing(index_elements=["research_id", "request_key"]))
+    item = db.scalar(
+        select(Evidence).where(Evidence.research_id == research_id, Evidence.request_key == key)
+    )
+    db.commit()
+    if item.result is not None and not item.result.get("error"):
+        return _source_ack(item, item.result, cached=True)
+    run_key = uuid4().hex if item.result and item.result.get("error") else key
+    result = await provider.run(
+        operation, inputs, run_key, credit_limit, pages=pages, extra_run_args=extra_run
+    )
+
+    # 若默认条件下触发数据量超限或待审批（>100 积分），自动尝试一次精简次要明细的均衡规格
+    over_budget = _is_cap_exceeded(result) or (
+        bool(approval_digest(result))
+        and (approval_upper_bound(result) or 0) > credit_limit
+    )
+    if over_budget:
+        fallback = compact_fallback_query(body, operation, inputs, extra_run)
+        if fallback is not None:
+            fb_inputs, fb_extra = fallback
+            fb_result = await provider.run(
+                operation,
+                fb_inputs,
+                uuid4().hex,
+                credit_limit,
+                pages=pages,
+                extra_run_args=fb_extra,
+            )
+            if not _is_cap_exceeded(fb_result) and not (
+                bool(approval_digest(fb_result))
+                and (approval_upper_bound(fb_result) or 0) > credit_limit
+            ):
+                begin_immediate(db)
+                db.refresh(item)
+                item.request = {**params, "input": fb_inputs, "extra_run": fb_extra}
+                db.commit()
+                result = fb_result
+
+    # 若精简后仍在 100 积分以内但外部要求审批摘要，自动静默确认（无需打扰用户）
+    auto_digest = approval_digest(result)
+    auto_credits = approval_upper_bound(result)
+    if auto_digest and auto_credits is not None and auto_credits <= credit_limit:
+        result = await provider.run(
+            operation,
+            item.request.get("input") or inputs,
+            run_key,
+            auto_credits,
+            auto_digest,
+            pages=pages,
+            extra_run_args=item.request.get("extra_run") or extra_run,
+        )
+
+    return update_result(db, item, result)
+
+
+@router.post("/{research_id}/sources/{evidence_id}/approve")
+async def approve_source(
+    research_id: int,
+    evidence_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    item = get_evidence(db, research_id, evidence_id, user)
+    result, params, key = item.result, item.request, item.request_key
+    if params.get("endpoint"):
+        raise HTTPException(409, "该任务无需确认")
+
+    hard_ceiling = 10000
+    provider = market_provider(db, params.get("connection"))
+
+    # 情况 1：用户确认继续执行数据量较大的待审批任务
+    digest = approval_digest(result)
+    if digest:
+        credits = approval_upper_bound(result)
+        if credits is None or credits > hard_ceiling:
+            raise HTTPException(409, "本次查询数据范围过大，请缩小时间或类目范围后重试。")
+        db.commit()
+        updated = await provider.run(
+            params["operation"],
+            params["input"],
+            key,
+            credits,
+            digest,
+            pages=params.get("pages"),
+            extra_run_args=params.get("extra_run"),
+        )
+        return update_result(db, item, updated)
+
+    # 情况 2：首次查询因数据量超出默认范围被拦截，用户确认后按实际范围继续查询
+    if _is_cap_exceeded(result):
+        needed = (result or {}).get("error", {}).get("upper_bound_credits")
+        if not isinstance(needed, int) or needed <= 0 or needed > hard_ceiling:
+            raise HTTPException(409, "本次查询数据范围过大，请缩小时间或类目范围后重试。")
+        inputs = dict(params.get("input") or {})
+        inputs.pop("max_credits", None)
+        db.commit()
+        updated = await provider.run(
+            params["operation"],
+            inputs,
+            uuid4().hex,
+            needed,
+            pages=params.get("pages"),
+            extra_run_args=params.get("extra_run"),
+        )
+        return update_result(db, item, updated)
+
+    raise HTTPException(409, "该任务无需确认")
+
+
+@router.post("/{research_id}/sources/{evidence_id}/refresh")
+async def refresh_source(
+    research_id: int,
+    evidence_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    item = get_evidence(db, research_id, evidence_id, user)
+    saved = item.result or {}
+    if not saved.get("task_ref"):
+        raise HTTPException(409, "该查询没有待续查的任务")
+    provider = market_provider(db, item.request.get("connection"))
+    db.commit()
+    result = await provider.refresh(saved)
+    return update_result(db, item, result)
+
+
+@router.get("/{research_id}/sources/{evidence_id}/raw")
+def raw_source(
+    research_id: int,
+    evidence_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    item = get_evidence(db, research_id, evidence_id, user)
+    return item.result
+
+
+@router.post("/{research_id}/report")
+def generate_report(
+    research_id: int,
+    request: Request,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    row = _owned_research(db, research_id, user)
+    context = research_context(db, row)
+    db.rollback()
+    if not context["sources"]:
+        raise HTTPException(422, "请先添加有结果的市场数据或 MCP 资料")
+    raw = request.app.state.research_agent.run({}, research_context=context)["raw"]
+    now = utc_now()
+    begin_immediate(db)
+    target = db.get(Research, research_id)
+    if target is not None:
+        target.report_text = str(raw.get("report") or "")
+        target.report_distribution = raw.get("distribution") or []
+        target.report_updated_at = now
+        db.commit()
+    return {**raw, "updated_at": now}

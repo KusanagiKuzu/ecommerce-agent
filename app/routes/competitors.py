@@ -1,0 +1,335 @@
+from datetime import UTC
+from typing import Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
+
+from app.auth.dependencies import get_current_user
+from app.auth.schemas import UserInfo
+from app.db.models import McpConnection, Watch, WatchProductSearch
+from app.db.session import begin_immediate
+from app.deps import get_db
+from app.integrations.kleardata import (
+    MCP_QUERY_CREDIT_LIMIT,
+    KlearData,
+    approval_digest,
+    approval_requested,
+    approval_upper_bound,
+    market_provider,
+)
+from app.integrations.market_platforms import load_market_platforms
+from app.integrations.mcp_client import McpError
+from app.services.competitors import (
+    WATCH_PRODUCT_URLS,
+    group_changes,
+    history_items,
+    product_identity,
+    watch_search_items,
+)
+
+router = APIRouter(
+    prefix="/api/competitors",
+    tags=["市场商品动态"],
+    dependencies=[Depends(get_current_user)],
+)
+
+
+class WatchCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    product_type: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=180)
+    url: str = Field(min_length=1, max_length=1000)
+
+
+class WatchUpdate(BaseModel):
+    active: bool
+
+
+class ProductSearch(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    keyword: str = Field(min_length=1, max_length=128)
+    platform: Literal["jd", "taobao", "tmall", "douyin"] = "jd"
+    request_id: UUID | None = None
+
+
+class AnalysisScope(BaseModel):
+    days: int = Field(default=7, ge=1, le=30)
+    product_type: str = Field(default="", max_length=120)
+
+
+def watch_payload(row):
+    last_error = row.last_error
+    if last_error == "服务未提供可保存的竞品字段":
+        last_error = "服务未提供可保存的商品字段"
+    return {
+        "id": row.id,
+        "name": row.name,
+        "product_type": row.product_type,
+        "url": row.url,
+        "platform": row.platform,
+        "product_id": row.product_id,
+        "active": row.active,
+        "last_error": last_error,
+    }
+
+
+def _identity(url):
+    try:
+        return product_identity(url)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _get_watch(db, watch_id):
+    row = db.get(Watch, watch_id)
+    if not row:
+        raise HTTPException(404, "关注的商品不存在")
+    return row
+
+
+def _watch_search_input(platform, keyword):
+    if platform == "taobao":
+        return "commerce.taobao.product.search", {"keyword": keyword, "tmall": False}
+    return "search_products", {"dataset": platform, "query": keyword, "limit": 10}
+
+
+@router.get("/product-search/platforms")
+async def watch_search_platforms(request: Request):
+    available = await load_market_platforms(request.app.state.sessions)
+    return [
+        {"value": value, "label": label}
+        for label, value in available.items()
+        if value in WATCH_PRODUCT_URLS
+    ]
+
+
+async def _create_watch_search(db, body, search_id):
+    sources = db.scalars(
+        select(McpConnection)
+        .where(McpConnection.enabled.is_(True))
+        .order_by(
+            McpConnection.market_source.desc(), McpConnection.priority, McpConnection.id
+        )
+    ).all()
+    db.commit()
+    if not sources:
+        raise HTTPException(409, "请先启用支持商品搜索的 MCP 连接。")
+    operation, inputs = _watch_search_input(body.platform, body.keyword)
+    is_task = body.platform == "taobao"
+    for source in sources:
+        provider = KlearData(source)
+        try:
+            if not await provider.supports_detail_requests():
+                continue
+            quote = await provider.run(
+                operation,
+                inputs if is_task else {**inputs, "dry_run": True},
+                f"watch-search-{search_id}" if is_task else f"watch-preview-{search_id}",
+                credits=0 if is_task else None,
+            )
+        except McpError:
+            continue
+        meta = quote.get("meta") or {}
+        credits = (
+            approval_upper_bound(quote)
+            if is_task
+            else (
+                meta.get("upper_bound_credits")
+                if isinstance(meta, dict) and meta.get("status") == "preview"
+                else None
+            )
+        )
+        if type(credits) is not int or credits <= 0 or (
+            is_task and not approval_digest(quote)
+        ):
+            continue
+        if credits > MCP_QUERY_CREDIT_LIMIT:
+            raise HTTPException(409, "本次搜索数据范围过大，请缩小搜索关键词后重试。")
+        reference = {
+            **provider.reference,
+            "platform": body.platform,
+            "quote": quote if is_task else None,
+        }
+        statement = (
+            insert(WatchProductSearch)
+            .values(
+                id=search_id,
+                keyword=body.keyword,
+                connection=reference,
+                credits=credits,
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+        db.execute(statement)
+        search = db.get(WatchProductSearch, search_id)
+        db.commit()
+        return search
+    raise HTTPException(502, "已启用的 MCP 暂不支持这个平台的商品搜索。")
+
+
+async def _run_watch_search(db, search, *, read_only=False):
+    if search.items is not None:
+        return {"items": search.items}
+    reference = search.connection
+    platform = reference.get("platform", "jd")
+    task_ref = reference.get("task_ref")
+    if not task_ref and read_only:
+        raise HTTPException(409, "商品搜索尚未启动。")
+    provider = market_provider(db, search.connection)
+    key = (
+        f"watch-search-{search.id}"
+        if "platform" in reference
+        else f"jd-watch-search-{search.id}"
+    )
+    operation, inputs = _watch_search_input(platform, search.keyword)
+    credits = search.credits
+    if credits > MCP_QUERY_CREDIT_LIMIT:
+        raise HTTPException(409, "本次搜索数据范围过大，请缩小搜索关键词后重试。")
+    db.commit()
+    if task_ref:
+        result = await provider.refresh({"task_ref": task_ref})
+    else:
+        quote = reference.get("quote")
+        result = await provider.run(
+            operation, inputs, key, credits=credits, digest=approval_digest(quote)
+        )
+        if quote and approval_requested(result):
+            ref = result.get("task_ref") or quote.get("task_ref")
+            renewed = await (
+                provider.task_status(ref)
+                if ref
+                else provider.find_approval(operation, key)
+            )
+            updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
+            if renewed.get("state") in {"queued", "running", "finished"}:
+                result = renewed
+            elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
+                result = await provider.run(
+                    operation, inputs, key, credits=updated, digest=digest
+                )
+        if result.get("task_ref") and result.get("state") == "finished":
+            result = await provider.refresh(result)
+    meta = result.get("meta")
+    meta = meta if isinstance(meta, dict) else {}
+    if approval_requested(result) or meta.get("approval_required"):
+        raise HTTPException(409, "本次搜索数据范围过大或需要额外授权，请缩小搜索关键词后重试。")
+    err = result.get("error")
+    if isinstance(err, dict) and (err.get("code") == "insufficient_credits" or err.get("status") == 402):
+        raise HTTPException(502, "外部数据源当前可用额度不足，请联系管理员检查数据源账户状态。")
+    if err or result.get("read_error") or meta.get("status") == "preview":
+        raise HTTPException(502, "外部数据源暂未返回可读取的商品搜索结果。")
+    pending = result.get("state") in {"queued", "running", "cancel_requested"} and bool(
+        result.get("task_ref")
+    )
+    if not pending and not any(
+        isinstance(result.get(field), list)
+        for field in ("data", "results", "result_pages")
+    ):
+        raise HTTPException(502, "MCP 暂未返回可读取的商品搜索结果。")
+    begin_immediate(db)
+    db.refresh(search)
+    if search.items is None:
+        if pending:
+            search.connection = {**reference, "task_ref": result["task_ref"]}
+        else:
+            search.items = watch_search_items(platform, result)
+    db.commit()
+    return (
+        {"search_id": search.id, "pending": True}
+        if search.items is None
+        else {"items": search.items}
+    )
+
+
+@router.post("/product-search")
+async def search_watch_products(body: ProductSearch, db=Depends(get_db)):
+    search_id = body.request_id.hex if body.request_id else uuid4().hex
+    search = db.get(WatchProductSearch, search_id) or await _create_watch_search(
+        db, body, search_id
+    )
+    if (
+        search.keyword != body.keyword
+        or search.connection.get("platform", "jd") != body.platform
+    ):
+        raise HTTPException(409, "搜索条件已更新，请重新提交搜索。")
+    return await _run_watch_search(db, search)
+
+
+@router.get("/product-search/{search_id}")
+async def watch_search_status(search_id: UUID, db=Depends(get_db)):
+    search = db.get(WatchProductSearch, search_id.hex)
+    if search is None:
+        raise HTTPException(404, "商品搜索不存在，请重新搜索。")
+    return await _run_watch_search(db, search, read_only=True)
+
+
+@router.get("")
+def list_watches(db=Depends(get_db)):
+    rows = db.scalars(select(Watch).order_by(Watch.id))
+    return [watch_payload(row) for row in rows]
+
+
+@router.get("/analysis")
+def competitor_analysis(scope: AnalysisScope = Depends(), db=Depends(get_db)):
+    return group_changes(db, **scope.model_dump())
+
+
+@router.post("/analysis/report")
+def competitor_analysis_report(
+    request: Request, scope: AnalysisScope = Depends(), db=Depends(get_db)
+):
+    comparison = group_changes(db, **scope.model_dump(), include_evidence=True)
+    if not comparison["totals"]["compared"]:
+        raise HTTPException(422, "选定范围内暂无可比较的商品快照，请等待后续定时采集")
+    db.rollback()
+    return {
+        "report": request.app.state.research_agent.analyze_competitors(
+            {"scope": scope.model_dump(), **comparison},
+            group=True,
+        )
+    }
+
+
+@router.post("")
+def create_watch(body: WatchCreate, db=Depends(get_db)):
+    platform, product_id = _identity(body.url)
+    statement = insert(Watch).values(
+        **body.model_dump(), platform=platform, product_id=product_id, active=True
+    )
+    db.execute(statement.on_conflict_do_nothing(index_elements=["platform", "product_id"]))
+    row = db.scalar(
+        select(Watch).where(Watch.platform == platform, Watch.product_id == product_id)
+    )
+    db.commit()
+    return watch_payload(row)
+
+
+@router.patch("/{watch_id}")
+def update_watch(watch_id: int, body: WatchUpdate, db=Depends(get_db)):
+    begin_immediate(db)
+    row = _get_watch(db, watch_id)
+    row.active = body.active
+    db.commit()
+    return watch_payload(row)
+
+
+@router.get("/{watch_id}/history")
+def watch_history(watch_id: int, db=Depends(get_db)):
+    row = _get_watch(db, watch_id)
+    items = history_items(db, row.id)
+    for item in items:
+        item["captured_at"] = item["captured_at"].replace(tzinfo=UTC)
+    return {"watch": watch_payload(row), "history": items}
+
+
+@router.post("/{watch_id}/report")
+def watch_report(watch_id: int, request: Request, db=Depends(get_db)):
+    report = watch_history(watch_id, db)
+    if not report["history"]:
+        raise HTTPException(422, "暂无商品快照，请等待定时采集")
+    report["history"] = report["history"][:25]
+    db.rollback()
+    return {"report": request.app.state.research_agent.analyze_competitors(report)}

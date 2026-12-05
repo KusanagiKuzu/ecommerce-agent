@@ -1,0 +1,436 @@
+import json
+import re
+from collections import Counter, defaultdict
+from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
+
+from app.agents.llm import EVIDENCE_RULES, ModelError
+from app.integrations.kleardata import DETAIL_OPERATIONS, REVIEW_OPERATIONS, SALES_DATASETS, native_records, records
+from app.metrics.calculator import growth, ratio
+from app.services.competitors import SHANGHAI
+
+def _month_span(start: str | None, end: str | None) -> int:
+    if not start or not end:
+        return 3
+    sy, sm = map(int, start.split("-"))
+    ey, em = map(int, end.split("-"))
+    return max(1, min(24, (ey - sy) * 12 + (em - sm) + 1))
+
+
+def build_query(body):
+    """构建默认控制在 100 积分以内的均衡查询规格（保宽时间/样本覆盖面，精简冗余明细条数）。"""
+    kind, platform = body.kind, body.platform
+    if kind in {"monthly", "ranking", "categories"}:
+        if platform not in SALES_DATASETS:
+            raise ValueError("月度销量接口覆盖天猫、京东和抖音")
+        if kind == "categories":
+            return (
+                "search_values",
+                {"dataset": platform, "field": body.field, "kw": body.keyword, "limit": 12},
+                None,
+                None,
+            )
+        if not body.scope:
+            raise ValueError("请先填写「类目名称」；不知道怎么填时，点击「帮我查类目」按钮查出后点选即可自动填入")
+        start, end = body.start, body.end
+        if bool(start) != bool(end) or (start and start > end):
+            raise ValueError("起止月份需成对填写，且结束月份不得早于开始月份")
+        months = _month_span(start, end)
+        inputs = {
+            "dataset": platform,
+            "metrics": ["units", "gmv"],
+            "time": {"start": start, "end": end} if start else {"last_complete_months": 3},
+            "filters": [{"field": body.field, "op": "eq", "value": body.scope}],
+            "group_by": ["month"] if kind == "monthly" else ["product_id"],
+            # 按实际月份数限制返回行数（原 1000 行会导致预估上限虚高 20 倍），榜单默认取头部 8 款代表商品
+            "limit": months if kind == "monthly" else 8,
+        }
+        if kind == "ranking":
+            inputs["order_by"] = [{"field": "units", "dir": "desc"}]
+        return "query_metrics", inputs, None, None
+    if kind == "social":
+        if platform not in {"xhs", "douyin"}:
+            raise ValueError("可以查询小红书和抖音的讨论样本")
+        inputs = {
+            "platform": platform,
+            "query": body.keyword,
+            "pages": 1,
+            "include_details": body.include_details,
+            "include_comments": body.include_details,
+        }
+        extra_run = None
+        if body.include_details:
+            # 搜索列表仍覆盖整页 20 篇帖子用于月度与话题统计，同时精选前 8 篇拉取完整正文与评论（约 85 积分 <= 100）
+            inputs["detail_item_limit"] = 8
+            inputs["max_comments"] = 30
+            extra_run = {
+                "include_details": True,
+                "max_detail_items": 8,
+                "include_comments": True,
+                "max_comment_items": 8,
+            }
+        return "search_social_content", inputs, 1, extra_run
+    if not body.product_id:
+        raise ValueError("请填写该平台的商品 ID")
+    if kind == "detail" and platform in DETAIL_OPERATIONS:
+        return DETAIL_OPERATIONS[platform], {"item_id": body.product_id}, None, None
+    if kind == "reviews" and platform in REVIEW_OPERATIONS:
+        key = "sku_id" if platform == "jd" else "product_id"
+        return REVIEW_OPERATIONS[platform], {key: body.product_id}, body.page, None
+    raise ValueError("此平台暂缺相应接口")
+
+
+def compact_fallback_query(body, operation: str, inputs: dict, extra_run: dict | None):
+    """当默认规格在大类目下仍轻微超出 100 积分时，自动缩减次要明细量以优先保住核心范围。"""
+    if body.start or body.end:
+        return None
+    if body.kind == "ranking":
+        # 榜单从近 3 个月缩至最近 1 个完整月 Top 6，保留核心竞品与价格带分布
+        return {**inputs, "time": {"last_complete_months": 1}, "limit": 6}, extra_run
+    if body.kind == "monthly":
+        # 月度趋势保留完整 3 个月跨度，仅查核心销量列（省去一半扫描与交付权重）
+        if inputs.get("metrics") == ["units", "gmv"]:
+            return {**inputs, "metrics": ["units"], "limit": 3}, extra_run
+    if body.kind == "social" and body.include_details:
+        # 仍保留 20 篇帖子搜索样本，将详情与评论精选数从 8 篇微调至 5 篇（约 55 积分）
+        next_inputs = {**inputs, "detail_item_limit": 5, "max_comments": 20}
+        next_extra = {
+            **(extra_run or {}),
+            "include_details": True,
+            "max_detail_items": 5,
+            "include_comments": True,
+            "max_comment_items": 5,
+        }
+        return next_inputs, next_extra
+    return None
+
+
+def _number(value):
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        number = Decimal(str(value).replace(",", ""))
+        return number if number.is_finite() and number >= 0 else None
+    except InvalidOperation:
+        return None
+
+
+def _month(value):
+    if isinstance(value, str) and re.match(r"^\d{4}-\d{2}(?:$|[-T ])", value):
+        return value[:7]
+    if isinstance(value, (int, str)) and str(value).isdigit():
+        try:
+            stamp = int(value)
+            if stamp > 100_000_000_000:
+                stamp /= 1000
+            if stamp > 1_000_000_000:
+                return datetime.fromtimestamp(stamp, UTC).astimezone(SHANGHAI).strftime("%Y-%m")
+        except (ValueError, OverflowError, OSError):
+            pass
+    return None
+
+
+def _consecutive(previous, current):
+    year, month = map(int, previous.split("-"))
+    return current == f"{year + (month == 12):04d}-{month % 12 + 1:02d}"
+
+
+def monthly_series(rows):
+    grouped = {}
+    for row in rows:
+        date = _month(row.get("month"))
+        if date:
+            grouped[date] = {
+                "month": date, "units": _number(row.get("units")), "gmv": _number(row.get("gmv")),
+            }
+    points = [grouped[month] for month in sorted(grouped)]
+    for index, point in enumerate(points):
+        previous = points[index - 1] if index else None
+        comparable = previous and _consecutive(previous["month"], point["month"])
+        for field in ("units", "gmv"):
+            point[f"{field}_mom"] = growth(point[field], previous[field]) if comparable else None
+    known = [item for item in points if item["units"] is not None]
+    return {
+        "points": points,
+        "peak": max(known, key=lambda row: row["units"]) if len(known) > 1 else None,
+        "low": min(known, key=lambda row: row["units"]) if len(known) > 1 else None,
+    }
+
+
+def product_price_bands(rows):
+    brackets = [(50, "¥0–49.99"), (100, "¥50–99.99"), (200, "¥100–199.99"), (500, "¥200–499.99")]
+    counts = Counter()
+    for row in rows:
+        units, sales = _number(row.get("units")), _number(row.get("gmv"))
+        if units and sales is not None:
+            average = sales / units
+            band = next((label for upper, label in brackets if average < upper), "¥500 及以上")
+            counts[band] += 1
+    total = sum(counts.values())
+    return [
+        {"band": label, "products": counts[label], "share": ratio(counts[label], total)}
+        for label in [*(label for _, label in brackets), "¥500 及以上"] if counts[label]
+    ]
+
+
+def social_posts(payload):
+    found = {}
+    pending = list(reversed(records(payload)))
+    while pending:
+        item = pending.pop()
+        for key in ("post", "content", "note", "video", "normalized", "data", "source_data"):
+            child = item.get(key)
+            if isinstance(child, dict):
+                pending.append(child)
+        for key in ("items", "notes", "videos", "posts", "data"):
+            children = item.get(key)
+            if isinstance(children, list):
+                pending.extend(child for child in children if isinstance(child, dict))
+        extended = item.get("extended_data") if isinstance(item.get("extended_data"), dict) else {}
+        identity = next(
+            (
+                node[key]
+                for key in ("note_id", "aweme_id", "video_id", "content_id", "content_ref", "url", "id")
+                for node in (item, extended)
+                if isinstance(node.get(key), (str, int)) and str(node.get(key)).strip()
+            ),
+            None,
+        )
+        if not identity or "comment_id" in item:
+            continue
+        title = item.get("title") or item.get("display_title") or ""
+        text = item.get("text") or item.get("desc") or item.get("description") or item.get("content")
+        if not isinstance(title, str) or (not title and not isinstance(text, str)):
+            continue
+        published = next(
+            (
+                node[key]
+                for node in (item, extended)
+                for key in ("published_at", "publish_time", "create_time", "created_at", "publish_date")
+                if node.get(key)
+            ),
+            None,
+        )
+        engagement = item.get("engagement") if isinstance(item.get("engagement"), dict) else {}
+        metrics = item.get("metrics") or item.get("statistics") or item.get("interact_info") or {}
+        if not isinstance(metrics, dict):
+            metrics = {}
+        comments = next(
+            (
+                _number(node[key])
+                for node in (engagement, metrics, item)
+                for key in ("comment_count", "comments_count", "comments")
+                if key in node and not isinstance(node[key], list) and _number(node[key]) is not None
+            ),
+            None,
+        )
+        likes = next(
+            (
+                _number(node[key])
+                for node in (engagement, metrics, item)
+                for key in ("like_count", "liked_count", "digg_count", "likes")
+                if key in node and _number(node[key]) is not None
+            ),
+            None,
+        )
+        raw_comments = item.get("comments") if isinstance(item.get("comments"), list) else []
+        comment_items = []
+        for entry in raw_comments[:10]:
+            if isinstance(entry, dict):
+                c_text = (
+                    entry.get("content")
+                    or entry.get("text")
+                    or entry.get("comment")
+                    or ""
+                )
+                if isinstance(c_text, str) and c_text.strip():
+                    comment_items.append(
+                        {
+                            "author": str(entry.get("author") or entry.get("user_name") or "").strip(),
+                            "text": c_text.strip()[:300],
+                            "likes": _number(
+                                entry.get("likes")
+                                if "likes" in entry
+                                else entry.get("like_count")
+                            ),
+                        }
+                    )
+            elif isinstance(entry, str) and entry.strip():
+                comment_items.append({"author": "", "text": entry.strip()[:300], "likes": None})
+        post = {
+            "id": str(identity),
+            "url": item.get("url") or item.get("share_url") or extended.get("url"),
+            "title": title[:300],
+            "text": text[:1300] if isinstance(text, str) else "",
+            "month": _month(published),
+            "comments": comments,
+            "likes": likes,
+            "comment_items": comment_items,
+        }
+        existing = found.get(str(identity))
+        if existing:
+            for key, value in post.items():
+                if key == "comment_items":
+                    if not existing.get("comment_items") and value:
+                        existing["comment_items"] = value
+                elif existing.get(key) in (None, "") and value not in (None, ""):
+                    existing[key] = value
+        else:
+            found[str(identity)] = post
+    return list(found.values())
+
+
+def discussion_series(posts, keyword):
+    counts = defaultdict(Counter)
+    terms = defaultdict(Counter)
+    for post in posts:
+        month = post["month"]
+        if not month:
+            continue
+        counts[month]["posts"] += 1
+        if post["comments"] is not None:
+            counts[month]["comment_total"] += post["comments"]
+            counts[month]["posts_with_comments_metric"] += 1
+        if post["likes"] is not None:
+            counts[month]["likes_total"] += post["likes"]
+        tags = re.findall(r"#([^#\s，。！？\[\]]{2,32})", post["title"] + " " + post["text"])
+        terms[month].update({tag.rstrip("#") for tag in tags if tag != keyword})
+    months = sorted(counts)
+    trends = []
+    term_growth = []
+    for index, month in enumerate(months):
+        previous = months[index - 1] if index and _consecutive(months[index - 1], month) else None
+        current = counts[month]
+        trends.append({
+            "month": month, **current,
+            "posts_mom": growth(current["posts"], counts[previous]["posts"]) if previous else None,
+        })
+        for term, n in terms[month].most_common(30):
+            prior = terms[previous][term] if previous else None
+            term_growth.append({
+                "month": month, "term": term, "count": n, "previous_count": prior,
+                "mom": growth(n, prior) if prior else None,
+            })
+    return {
+        "sample_posts": len(posts), "undated_posts": sum(post["month"] is None for post in posts),
+        "months": trends, "terms": term_growth[-90:],
+    }
+
+
+def native_detail(payload):
+    rows = native_records(payload)
+    if not rows:
+        return {}
+    product = rows[0]
+    model = product.get("model")
+    if isinstance(model, dict) and isinstance(model.get("product"), dict):
+        product = model["product"]
+        if isinstance(product.get("product_base"), dict):
+            product = {**product, **product["product_base"]}
+    return product
+
+
+def research_summary(evidences):
+    data = []
+    for item in evidences:
+        result = item.result or {}
+        rows = records(result)
+        normalized = rows
+        if item.kind == "mcp":
+            response = result.get("response", {})
+            normalized = response.get("structuredContent") or [
+                block["text"] for block in response.get("content", []) if block.get("type") == "text"
+            ]
+        elif item.kind == "monthly":
+            normalized = monthly_series(rows)
+        elif item.kind == "ranking":
+            normalized = {"items": rows, "price_bands": product_price_bands(rows)}
+        elif item.kind == "social":
+            posts = social_posts(result)
+            normalized = {
+                **discussion_series(posts, item.request["input"]["query"]),
+                "posts": sorted(posts, key=lambda post: post["likes"] or 0, reverse=True)[:35],
+            }
+        elif item.kind == "detail":
+            product = native_detail(result)
+            keys = ("title", "price", "promotion_price", "desc", "properties", "props", "attributes",
+                    "product_id", "num_iid", "sku", "skus", "selling_points", "highlights")
+            normalized = {key: product[key] for key in keys if product.get(key)}
+            for key in ("desc", "selling_points"):
+                if isinstance(normalized.get(key), str):
+                    normalized[key] = re.sub(r"<[^>]+>", " ", normalized[key])[:2000]
+        elif item.kind == "reviews":
+            rows = native_records(result)
+            rows = [entry for row in rows for entry in row.get("items", [row]) if isinstance(entry, dict)]
+            normalized = []
+            seen = set()
+            for row in rows:
+                content = row.get("content") or row.get("commentData") or row.get("review_content")
+                identifier = row.get("reviewId") or row.get("commentId") or content
+                if not isinstance(content, str) or not content.strip() or str(identifier) in seen:
+                    continue
+                seen.add(str(identifier))
+                normalized.append({
+                    "id": str(identifier)[:160], "text": content[:700],
+                    "rating": row.get("commentScore", row.get("rating")),
+                })
+        data.append({
+            "ref": f"数据{item.id}", "kind": item.kind, "platform": item.platform,
+            "input": item.request["input"], "meta": result.get("meta", {}),
+            "state": result.get("state"), "error": result.get("error") or result.get("read_error"),
+            "completion": result.get("completion"), "result_truncated": result.get("result_truncated"),
+            "data": normalized, **({"source": item.request["source"]} if item.kind == "mcp" else {}),
+        })
+    return data
+
+
+def development_report(llm, topic, sources):
+    samples = {}
+    for source in sources:
+        if source["kind"] == "detail" and source["data"]:
+            samples[source["ref"]] = source["data"]
+        if source["kind"] == "reviews":
+            for index, review in enumerate(source["data"][:45], 1):
+                samples[f"{source['ref']}-评{index}"] = review
+        if source["kind"] == "social":
+            for index, post in enumerate(source["data"]["posts"][:20], 1):
+                samples[f"{source['ref']}-帖{index}"] = post
+    content = llm.generate(
+        EVIDENCE_RULES + "生成中文商品开发文档。返回 JSON，字段 report 为 Markdown 报告，"
+        "themes 为数组，元素含 group、label、refs（样本编号数组）。group 可用卖点、款式规格、"
+        "材质工艺、买家痛点、社媒使用场景。仅从样本归类，分开买家原话和社媒感受。"
+        "报告给出新品机会、避坑清单及样本局限，主题数量与比例由程序统计。",
+        {"topic": topic, "samples": samples, "context": sources}, structured=True,
+    )
+    try:
+        answer = json.loads(content)
+        report, themes = answer["report"], answer.get("themes", [])
+        if not isinstance(report, str) or not report.strip() or not isinstance(themes, list):
+            raise ValueError("invalid research report")
+    except (TypeError, KeyError, ValueError) as exc:
+        raise ModelError("模型返回的商品开发报告格式无效") from exc
+    groups = {
+        "卖点": "product", "款式规格": "product", "材质工艺": "product",
+        "买家痛点": "review", "社媒使用场景": "post",
+    }
+    populations = {
+        "product": {key for key in samples if "-" not in key},
+        "review": {key for key in samples if "-评" in key},
+        "post": {key for key in samples if "-帖" in key},
+    }
+    themes_by_key = defaultdict(set)
+    for theme in themes:
+        if not isinstance(theme, dict) or not isinstance(theme.get("refs"), list):
+            continue
+        group, label = theme.get("group"), theme.get("label")
+        if not isinstance(group, str) or group not in groups or not isinstance(label, str):
+            continue
+        themes_by_key[group, label[:100]].update(
+            ref for ref in theme["refs"] if isinstance(ref, str) and ref in populations[groups[group]]
+        )
+    distribution = [
+        {"group": group, "label": label, "count": len(refs), "sample": len(populations[groups[group]]),
+         "share": ratio(len(refs), len(populations[groups[group]])), "refs": sorted(refs)}
+        for (group, label), refs in sorted(themes_by_key.items(), key=lambda item: -len(item[1])) if refs
+    ]
+    return {"report": report, "distribution": distribution}

@@ -1,0 +1,433 @@
+"""自动化任务调度器 —— 融合原版任务状态机（启用/停用/立即执行/计划管理）与北京时间日报生成及 MCP 关注商品自动采集。"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import datetime, time, timedelta
+from enum import Enum
+from hashlib import sha256
+from typing import Any, Callable
+
+from sqlalchemy import func, select, update
+
+from app.agents.llm import ModelError
+from app.db.models import (
+    DailyReport,
+    McpConnection,
+    StoreDaily,
+    Watch,
+    WatchPoll,
+    WatchProviderTask,
+    WatchSnapshot,
+    utc_now,
+)
+from app.db.session import begin_immediate
+from app.integrations.kleardata import (
+    DETAIL_OPERATIONS,
+    MCP_QUERY_CREDIT_LIMIT,
+    KlearData,
+    approval_requested,
+)
+from app.integrations.mcp_client import McpError
+from app.services.competitors import SHANGHAI, detail_snapshot
+from app.services.daily_analysis import diagnose_daily_report, run_daily_analysis
+
+logger = logging.getLogger(__name__)
+
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    SUCCESS = "success"
+    FAILED = "failed"
+    DISABLED = "disabled"
+
+
+class TaskType(str, Enum):
+    DAILY_ANALYSIS = "daily_analysis"
+    COMPETITOR_MONITOR = "competitor_monitor"
+
+
+class AutomationTask:
+    """可检视、可调度的后台自动化任务对象（原版 electric 逻辑）。"""
+
+    def __init__(
+        self,
+        task_id: str,
+        name: str,
+        task_type: TaskType,
+        schedule_time: time,
+        enabled: bool = True,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        self.task_id = task_id
+        self.name = name
+        self.task_type = task_type
+        self.schedule_time = schedule_time
+        self.enabled = enabled
+        self.config = config or {}
+        self.status = TaskStatus.PENDING if enabled else TaskStatus.DISABLED
+        self.last_run: datetime | None = None
+        self.next_run: datetime | None = None
+        self.last_result: dict[str, Any] | None = None
+        self.run_count = 0
+        self.error_count = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "name": self.name,
+            "task_type": self.task_type.value,
+            "schedule_time": self.schedule_time.strftime("%H:%M"),
+            "enabled": self.enabled,
+            "config": self.config,
+            "status": self.status.value,
+            "last_run": self.last_run.isoformat() if self.last_run else None,
+            "next_run": self.next_run.isoformat() if self.next_run else None,
+            "last_result": self.last_result,
+            "run_count": self.run_count,
+            "error_count": self.error_count,
+        }
+
+
+class AutomationScheduler:
+    """统一自动化调度器：按北京时间执行每日经营日报分析与外部关注商品快照轮询，同时支持手动控制。"""
+
+    def __init__(self, sessions, settings, operations_agent=None) -> None:
+        self.sessions = sessions
+        self.engine = sessions.kw["bind"]
+        self.settings = settings
+        self.operations_agent = operations_agent
+        self.competitor_day = None
+        self.detail_capabilities: dict[tuple[int, str], bool] = {}
+        self.tasks: dict[str, AutomationTask] = {}
+        self.handlers: dict[TaskType, Callable] = {
+            TaskType.DAILY_ANALYSIS: self._handle_daily_task,
+            TaskType.COMPETITOR_MONITOR: self._handle_competitor_task,
+        }
+        self._init_default_tasks()
+
+    def _init_default_tasks(self) -> None:
+        daily_time = time(self.settings.daily_hour, 0)
+        enabled = bool(self.settings.scheduler_enabled)
+        self.add_task(
+            AutomationTask(
+                task_id="daily_analysis",
+                name="每日经营日报与异常诊断",
+                task_type=TaskType.DAILY_ANALYSIS,
+                schedule_time=daily_time,
+                enabled=enabled,
+                config={"timezone": "Asia/Shanghai"},
+            )
+        )
+        self.add_task(
+            AutomationTask(
+                task_id="competitor_monitor",
+                name="关注商品每日快照采集",
+                task_type=TaskType.COMPETITOR_MONITOR,
+                schedule_time=daily_time,
+                enabled=enabled,
+                config={"timezone": "Asia/Shanghai"},
+            )
+        )
+
+    def add_task(self, task: AutomationTask) -> None:
+        self.tasks[task.task_id] = task
+        self._update_next_run(task)
+
+    def get_task(self, task_id: str) -> AutomationTask | None:
+        return self.tasks.get(task_id)
+
+    def get_all_tasks(self) -> list[dict[str, Any]]:
+        return [task.to_dict() for task in self.tasks.values()]
+
+    def enable_task(self, task_id: str) -> None:
+        if task_id in self.tasks:
+            self.tasks[task_id].enabled = True
+            self.tasks[task_id].status = TaskStatus.PENDING
+            self._update_next_run(self.tasks[task_id])
+
+    def disable_task(self, task_id: str) -> None:
+        if task_id in self.tasks:
+            self.tasks[task_id].enabled = False
+            self.tasks[task_id].status = TaskStatus.DISABLED
+
+    def _update_next_run(self, task: AutomationTask) -> None:
+        now = datetime.now(SHANGHAI)
+        scheduled = datetime.combine(now.date(), task.schedule_time, tzinfo=SHANGHAI)
+        if scheduled <= now:
+            scheduled = scheduled + timedelta(days=1)
+        task.next_run = scheduled
+
+    async def trigger_task(self, task_id: str) -> dict[str, Any]:
+        task = self.get_task(task_id)
+        if task is None:
+            raise LookupError("任务不存在")
+        task.status = TaskStatus.RUNNING
+        task.last_run = datetime.now(SHANGHAI)
+        try:
+            handler = self.handlers[task.task_type]
+            result = await handler(task.config)
+            task.status = TaskStatus.SUCCESS
+            task.last_result = result
+            task.run_count += 1
+            return {"success": True, "result": result}
+        except Exception as exc:
+            task.status = TaskStatus.FAILED
+            task.last_result = {"error": str(exc)}
+            task.error_count += 1
+            return {"success": False, "error": str(exc)}
+        finally:
+            self._update_next_run(task)
+
+    async def _handle_daily_task(self, _config: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(SHANGHAI)
+        day = now.date()
+        daily = None
+        with self.sessions.begin() as db:
+            begin_immediate(db)
+            latest = db.scalar(select(func.max(StoreDaily.day)).where(StoreDaily.day <= day))
+            if latest and not db.get(DailyReport, latest):
+                daily = run_daily_analysis(db, latest)
+        if daily and daily["alerts"] and self.operations_agent:
+            try:
+                await asyncio.to_thread(self._diagnose_daily, latest, daily)
+            except ModelError as exc:
+                logger.warning("日报 Agent 诊断失败：%s", exc)
+        return {
+            "latest_day": latest.isoformat() if latest else None,
+            "generated": daily is not None,
+        }
+
+    async def _handle_competitor_task(self, _config: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now(SHANGHAI)
+        await self._poll_day_watches(now.date())
+        return {"day": now.date().isoformat(), "polled": True}
+
+    async def run(self) -> None:
+        while True:
+            try:
+                await self.tick(datetime.now(SHANGHAI))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("定时运营任务失败")
+            await asyncio.sleep(300)
+
+    async def tick(self, now: datetime) -> None:
+        if now.hour < self.settings.daily_hour:
+            return
+        day = now.date()
+        daily = None
+        daily_task = self.tasks.get("daily_analysis")
+        comp_task = self.tasks.get("competitor_monitor")
+
+        with self.sessions.begin() as db:
+            begin_immediate(db)
+            latest = None
+            if daily_task is None or daily_task.enabled:
+                latest = db.scalar(select(func.max(StoreDaily.day)).where(StoreDaily.day < day))
+                if latest and not db.get(DailyReport, latest):
+                    daily = run_daily_analysis(db, latest)
+            pending = (
+                Watch.active.is_(True),
+                Watch.id.not_in(
+                    select(WatchPoll.watch_id).where(
+                        WatchPoll.day == day, WatchPoll.done.is_(True)
+                    )
+                ),
+            )
+            work = (
+                db.scalars(select(Watch).where(*pending).order_by(Watch.id)).all()
+                if (comp_task is None or comp_task.enabled)
+                else []
+            )
+            sources = (
+                db.scalars(
+                    select(McpConnection)
+                    .where(McpConnection.enabled.is_(True))
+                    .order_by(
+                        McpConnection.market_source.desc(),
+                        McpConnection.priority,
+                        McpConnection.id,
+                    )
+                ).all()
+                if work
+                else []
+            )
+
+        if daily is not None:
+            if daily_task:
+                daily_task.last_run = now
+                daily_task.status = TaskStatus.SUCCESS
+                daily_task.run_count += 1
+                daily_task.last_result = {"day": latest.isoformat(), "alerts": len(daily["alerts"])}
+            if daily["alerts"] and self.operations_agent:
+                try:
+                    await asyncio.to_thread(self._diagnose_daily, latest, daily)
+                except ModelError as exc:
+                    logger.warning("日报 Agent 诊断失败：%s", exc)
+
+        if not sources:
+            return
+
+        if self.competitor_day != day:
+            self.detail_capabilities.clear()
+            self.competitor_day = day
+
+        problem = "已启用的 MCP 中暂无已适配的商品详情工具"
+        for source in sources:
+            key = (source.id, source.revision)
+            provider = KlearData(source)
+            try:
+                if key not in self.detail_capabilities:
+                    self.detail_capabilities[key] = await provider.supports_detail_requests()
+            except McpError as exc:
+                problem = str(exc)
+                continue
+            if self.detail_capabilities[key]:
+                await self.poll_watches(day, provider, work)
+                if comp_task:
+                    comp_task.last_run = now
+                    comp_task.status = TaskStatus.SUCCESS
+                    comp_task.run_count += 1
+                    comp_task.last_result = {"day": day.isoformat(), "watches": len(work)}
+                return
+
+        with self.sessions.begin() as db:
+            db.execute(update(Watch).where(*pending).values(last_error=problem))
+
+    async def _poll_day_watches(self, day) -> None:
+        pending = (
+            Watch.active.is_(True),
+            Watch.id.not_in(
+                select(WatchPoll.watch_id).where(
+                    WatchPoll.day == day, WatchPoll.done.is_(True)
+                )
+            ),
+        )
+        with self.sessions() as db:
+            work = db.scalars(select(Watch).where(*pending).order_by(Watch.id)).all()
+            sources = (
+                db.scalars(
+                    select(McpConnection)
+                    .where(McpConnection.enabled.is_(True))
+                    .order_by(
+                        McpConnection.market_source.desc(),
+                        McpConnection.priority,
+                        McpConnection.id,
+                    )
+                ).all()
+                if work
+                else []
+            )
+        for source in sources:
+            provider = KlearData(source)
+            if await provider.supports_detail_requests():
+                await self.poll_watches(day, provider, work)
+                return
+
+    def _diagnose_daily(self, day, report) -> None:
+        with self.sessions() as db:
+            diagnose_daily_report(db, day, report, self.operations_agent)
+
+    async def poll_watches(self, day, provider, work) -> None:
+        for watch in work:
+            claim = utc_now()
+            with self.sessions.begin() as db:
+                begin_immediate(db)
+                source = db.get(McpConnection, provider.reference["id"])
+                if (
+                    source is None
+                    or not source.enabled
+                    or source.revision != provider.reference["revision"]
+                ):
+                    return
+                poll = db.get(WatchPoll, (day, watch.id))
+                current = db.get(Watch, watch.id)
+                if not current or not current.active:
+                    continue
+                if poll is None:
+                    poll = WatchPoll(day=day, watch_id=watch.id)
+                    db.add(poll)
+                    db.flush()
+                if poll.done:
+                    continue
+                if poll.claimed_at and claim - poll.claimed_at < timedelta(minutes=2):
+                    continue
+                task = db.get(WatchProviderTask, (day, watch.id))
+                if task is None:
+                    task = WatchProviderTask(
+                        day=day,
+                        watch_id=watch.id,
+                        connection=provider.reference,
+                        result={},
+                    )
+                    db.add(task)
+                elif task.connection != provider.reference:
+                    current.last_error = "该次自动采集仍绑定创建任务时的 MCP 连接"
+                    continue
+                payload = task.result
+                poll.claimed_at = claim
+
+            key = sha256(
+                f"{self.engine.url.database}:{provider.reference}:watch:{watch.platform}:{watch.product_id}:{day}".encode()
+            ).hexdigest()
+            inputs = {"item_id": watch.product_id}
+            try:
+                if not payload:
+                    payload = await provider.run(
+                        DETAIL_OPERATIONS[watch.platform],
+                        inputs,
+                        key,
+                        credits=MCP_QUERY_CREDIT_LIMIT,
+                    )
+                elif payload.get("task_ref"):
+                    payload = await provider.refresh(payload)
+                if payload.get("state") == "finished" and "result_pages" not in payload:
+                    payload = await provider.refresh(payload)
+                error = payload.get("error") or payload.get("read_error")
+                pending = payload.get("state") in {"queued", "running", "cancel_requested"}
+                approval_required = approval_requested(payload)
+                fields = (
+                    detail_snapshot(payload)
+                    if not pending and not error and not approval_required
+                    else {}
+                )
+                if approval_required:
+                    problem = "MCP 需要额外授权后才能采集"
+                elif isinstance(error, dict):
+                    problem = error.get("code") or error.get("message")
+                elif error:
+                    problem = "市场数据 MCP 返回错误"
+                elif pending:
+                    problem = "MCP 正在采集，下次定时检查时续查"
+                else:
+                    problem = None
+                done = approval_required or (not pending and not payload.get("read_error"))
+            except McpError as exc:
+                fields, problem, done = {}, str(exc), False
+
+            with self.sessions.begin() as db:
+                begin_immediate(db)
+                poll = db.get(WatchPoll, (day, watch.id))
+                row = db.get(Watch, watch.id)
+                if not poll or not row or poll.claimed_at != claim:
+                    continue
+                task = db.get(WatchProviderTask, (day, watch.id))
+                task.result = payload
+                row.last_error = (
+                    None if fields else str(problem or "服务未提供可保存的商品字段")[:500]
+                )
+                if fields:
+                    db.add(
+                        WatchSnapshot(
+                            watch_id=watch.id,
+                            source="mcp",
+                            source_ref=key,
+                            data=fields,
+                            raw=payload,
+                        )
+                    )
+                poll.claimed_at = None
+                poll.done = done

@@ -1,0 +1,1117 @@
+import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
+import { mountResearch } from "./selection-workbench.js?v=3";
+import { mountMcp } from "./mcp-settings.js";
+
+const loadMarket = mountResearch($(".research[data-kind='market']"));
+const loadConsumers = mountResearch($(".research[data-kind='consumer']"));
+let conversation = "";
+let historyRequest = 0;
+let sessionListRequest = 0;
+let pendingTimer;
+const chatWorkspace = $(".chat-workspace");
+const chatHistoryToggle = $("#chat-history-toggle");
+const chatHistoryBackdrop = $("#chat-history-backdrop");
+const chatHistoryPanel = $("#chat-history-drawer");
+const watchLabels = { price: "价格", promotion: "促销", main_image: "主图", selling_points: "卖点", title: "标题" };
+
+// ── 用户身份、修改密码与管理员用户管理 ──
+const userMenuBtn = $("#sidebar-user-menu");
+const userPopover = $("#sidebar-user-popover");
+const passwordModal = $("#password-modal");
+const adminModal = $("#admin-modal");
+
+function syncUserBadge(user) {
+  if (!user) return;
+  const display = user.display_name || user.displayName || user.username || "用户";
+  const role = user.role || "user";
+  $("#sidebar-user-name").textContent = display;
+  $("#sidebar-user-role").textContent = role === "admin" ? "系统管理员" : "团队成员";
+  $("#sidebar-user-avatar").textContent = String(display).trim().charAt(0).toUpperCase() || "U";
+  const isAdmin = role === "admin";
+  $$("[data-admin-only]").forEach(node => { node.hidden = !isAdmin; });
+}
+
+syncUserBadge(window.currentUser);
+
+function setUserPopover(open) {
+  userPopover.hidden = !open;
+  userMenuBtn.setAttribute("aria-expanded", String(open));
+}
+
+userMenuBtn.addEventListener("click", event => {
+  event.stopPropagation();
+  setUserPopover(userPopover.hidden);
+});
+document.addEventListener("click", event => {
+  if (!userPopover.hidden && !event.target.closest(".sidebar-user-wrap")) {
+    setUserPopover(false);
+  }
+});
+
+function openDialog(dialog) {
+  setUserPopover(false);
+  status(dialog, "");
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  else dialog.setAttribute("open", "");
+}
+
+function closeDialog(dialog) {
+  if (typeof dialog.close === "function") dialog.close();
+  else dialog.removeAttribute("open");
+}
+
+$$("[data-close-modal]").forEach(btn => {
+  btn.addEventListener("click", () => closeDialog($("#" + btn.dataset.closeModal)));
+});
+[passwordModal, adminModal].forEach(dialog => {
+  dialog?.addEventListener("click", event => {
+    if (event.target === dialog) closeDialog(dialog);
+  });
+});
+
+$("#open-password-modal").addEventListener("click", () => {
+  $("#password-form").reset();
+  openDialog(passwordModal);
+});
+$("#logout-btn").addEventListener("click", () => window.logout?.());
+
+submit($("#password-form"), async form => {
+  const { old_password, new_password, confirm_password } = fields(form);
+  if (new_password !== confirm_password) throw new Error("两次输入的新密码不一致");
+  await api("/api/auth/change-password", "POST", { old_password, new_password });
+  form.reset();
+  setTimeout(() => closeDialog(passwordModal), 700);
+  return "密码已更新";
+});
+
+async function loadAdminUsers() {
+  const container = $("#admin-users-container");
+  const statusNode = $("#admin-users-status");
+  status(statusNode, "");
+  const users = await api("/api/auth/admin/users");
+  const currentUsername = window.currentUser?.username;
+  container.replaceChildren(table(
+    ["账号", "显示名称", "角色", "状态", "最近登录", "操作"],
+    users.map(user => {
+      const roleTag = el("span", user.role === "admin" ? "管理员" : "普通成员", {
+        class: `badge-pill ${user.role === "admin" ? "admin" : "info"}`,
+      });
+      const stateTag = el("span", user.is_active ? "正常" : "已停用", {
+        class: `badge-pill ${user.is_active ? "ok" : "off"}`,
+      });
+      const actions = el("div", null, { class: "form-actions" });
+      if (user.username !== currentUsername) {
+        const toggleBtn = button(user.is_active ? "停用" : "启用", () => void busy(statusNode, toggleBtn, async () => {
+          await api(`/api/auth/admin/users/${encodeURIComponent(user.username)}`, "PATCH", { is_active: !user.is_active });
+          await loadAdminUsers();
+          return `账号 ${user.username} 已${user.is_active ? "停用" : "启用"}`;
+        }));
+        actions.append(toggleBtn);
+      }
+      const resetBtn = button("重置密码", () => {
+        const nextPassword = window.prompt(`为用户「${user.username}」设置新密码（至少 6 位）：`);
+        if (nextPassword == null) return;
+        if (nextPassword.trim().length < 6) {
+          status(statusNode, "新密码长度至少 6 位", true);
+          return;
+        }
+        void busy(statusNode, resetBtn, async () => {
+          await api(`/api/auth/admin/users/${encodeURIComponent(user.username)}`, "PATCH", { password: nextPassword.trim() });
+          return `已重置 ${user.username} 的登录密码`;
+        });
+      });
+      actions.append(resetBtn);
+      return [
+        user.username,
+        user.display_name || user.username,
+        roleTag,
+        stateTag,
+        user.last_login ? timestamp(user.last_login) : "从未登录",
+        actions,
+      ];
+    }),
+  ));
+}
+
+async function openAdminModal() {
+  openDialog(adminModal);
+  try {
+    await loadAdminUsers();
+  } catch (error) {
+    status($("#admin-users-status"), error.message, true);
+  }
+}
+
+$("#open-admin-modal").addEventListener("click", () => void openAdminModal());
+$("#nav-admin-users").addEventListener("click", () => void openAdminModal());
+
+submit($("#admin-create-user-form"), async form => {
+  const payload = fields(form);
+  const res = await api("/api/auth/admin/users", "POST", payload);
+  form.reset();
+  await loadAdminUsers();
+  return res.message || "账号创建成功";
+});
+
+// ── AI 助手对话与实时流式输出 ──
+function friendlyChatToolName(raw) {
+  const text = String(raw || "").trim();
+  const lower = text.toLowerCase();
+  if (!text) return "数据分析";
+  if (lower.includes("search_values")) return "平台类目与品牌检索";
+  if (lower.includes("query_metrics")) return "平台销量与大盘趋势";
+  if (lower.includes("search_social")) return "社媒讨论与口碑";
+  if (lower.includes("product.detail") || lower.includes("get_product_detail")) return "商品详情信息";
+  if (lower.includes("review")) return "买家评价数据";
+  if (lower.includes("search_products")) return "平台商品搜索";
+  if (lower.includes("connection_status")) return "数据源连接状态";
+  if (lower.includes("local_overview") || lower.includes("store_overview")) return "店铺经营概览";
+  if (lower.includes("local_sku") || lower.includes("sku")) return "商品经营明细";
+  if (lower.includes("alert")) return "经营异常告警";
+  if (lower.includes("watch")) return "关注商品动态";
+  if (lower.includes("discover")) return "平台数据目录";
+  if (lower.includes("task")) return "查询进度同步";
+  if (lower.includes("run")) return "市场数据查询";
+  return text.replace(/kleardata\s*·\s*/i, "").replace(/MCP\d*\s*/gi, "").trim() || "市场数据";
+}
+
+function sendChatChoice(message, field, id) {
+  const form = $("#chat-form");
+  const send = $("#chat-send");
+  if (send.disabled) return;
+  if (id) form.dataset[field] = id;
+  form.elements.message.value = message;
+  form.requestSubmit(send);
+}
+
+function renderMessages(history, { preserveScroll = false } = {}) {
+  const target = $("#chat-messages");
+  const scrollTop = target.scrollTop;
+  const nearBottom = target.scrollHeight - scrollTop - target.clientHeight < 48;
+  target.replaceChildren();
+  if (!history.length) {
+    target.append($("#chat-welcome-template").content.cloneNode(true));
+    return;
+  }
+  for (const entry of history) {
+    const bubble = el("article", null, { class: `chat-message ${entry.role}` });
+    const avatar = el("span", entry.role === "user" ? "你" : "AI", { class: "message-avatar", "aria-hidden": "true" });
+    const content = el("div", null, { class: "message-content" });
+    if (entry.role === "assistant" && entry.rendered) {
+      const markdown = el("div", null, { class: "chat-markdown" });
+      markdown.innerHTML = entry.rendered;
+      for (const grid of markdown.querySelectorAll("table")) {
+        const wrap = el("div", null, { class: "chat-table-scroll", tabindex: "0", role: "region", "aria-label": "回复中的数据表" });
+        grid.before(wrap);
+        wrap.append(grid);
+      }
+      content.append(markdown);
+    } else content.textContent = entry.content;
+    if (entry.confirm_cost) {
+      const action = el("div", null, { class: "chat-cost-confirmation" });
+      const confirm = button("确认查询",
+        () => sendChatChoice("确认执行", "quoteId", entry.quote_id), "primary-button chat-confirm-cost");
+      action.append(confirm);
+      content.append(action);
+    }
+    if (entry.data_options?.length) {
+      const choices = el("div", null, { class: "chat-data-options", role: "group", "aria-label": "数据查询选项" });
+      for (const choice of entry.data_options) {
+        choices.append(button(choice, () => sendChatChoice(choice, "dataChoiceId", entry.data_choice_id)));
+      }
+      content.append(choices);
+    }
+    if (entry.sources?.length) {
+      const labels = [...new Set(entry.sources.map(source => {
+        const raw = source.title || source.ref || "";
+        return friendlyChatToolName(raw);
+      }).filter(Boolean))];
+      if (labels.length) {
+        content.append(el("small", "数据来源：" + labels.join(" · ")));
+      }
+    }
+    bubble.append(avatar, content);
+    target.append(bubble);
+  }
+  target.scrollTop = !preserveScroll || nearBottom ? target.scrollHeight : scrollTop;
+}
+
+function appendStreamingTurn(userText) {
+  const target = $("#chat-messages");
+  $(".chat-welcome", target)?.remove();
+  const userBubble = el("article", null, { class: "chat-message user" });
+  userBubble.append(
+    el("span", "你", { class: "message-avatar", "aria-hidden": "true" }),
+    el("div", userText, { class: "message-content" }),
+  );
+  const aiBubble = el("article", null, { class: "chat-message assistant is-streaming" });
+  const aiContent = el("div", null, { class: "message-content" });
+  const toolBadge = el("div", null, { class: "chat-tool-badge", hidden: "" });
+  const streamText = el("div", "", { class: "chat-stream-text" });
+  aiContent.append(toolBadge, streamText);
+  aiBubble.append(
+    el("span", "AI", { class: "message-avatar", "aria-hidden": "true" }),
+    aiContent,
+  );
+  target.append(userBubble, aiBubble);
+  target.scrollTop = target.scrollHeight;
+  return {
+    setTool(label) {
+      if (label) {
+        toolBadge.textContent = label;
+        toolBadge.hidden = false;
+      } else {
+        toolBadge.hidden = true;
+      }
+    },
+    appendToken(chunk) {
+      const nearBottom = target.scrollHeight - target.scrollTop - target.clientHeight < 72;
+      streamText.textContent += chunk;
+      if (nearBottom) target.scrollTop = target.scrollHeight;
+    },
+  };
+}
+
+function updateActiveSession() {
+  $$(".chat-session-item").forEach(item => {
+    const active = item.dataset.conversation === conversation;
+    item.classList.toggle("is-active", active);
+    item.setAttribute("aria-pressed", String(active));
+  });
+}
+
+async function loadChat() {
+  const revision = ++sessionListRequest;
+  const [sessions, market, consumer, watches] = await Promise.all([
+    api("/chat/sessions"), api("/api/research?kind=market"), api("/api/research?kind=consumer"),
+    api("/api/competitors"),
+  ]);
+  if (revision !== sessionListRequest) return;
+  const sessionList = $("#chat-session-list");
+  const scrollTop = sessionList.scrollTop;
+  sessionList.replaceChildren(...sessions.map(item => {
+    const entry = button("", () => {
+      void switchConversation(item.id).catch(error =>
+        renderMessages([{ role: "assistant", content: error.message }]));
+    }, "chat-session-item");
+    entry.dataset.conversation = item.id;
+    const meta = el("div", null, { class: "chat-session-meta" });
+    meta.append(
+      el("small", timestamp(item.updated_at)),
+      item.message_count ? el("small", `${item.message_count} 条`) : el("small", ""),
+    );
+    entry.append(el("span", item.title), meta);
+    const remove = button("删除", () => {
+      if (conversation === item.id && $("#chat-send").disabled) {
+        status(chatHistoryPanel, "当前会话正在生成回复，请稍后删除。");
+        return;
+      }
+      if (!window.confirm(`删除会话「${item.title}」及其中的聊天记录？此操作无法撤回。`)) return;
+      void busy(chatHistoryPanel, remove, async () => {
+        await api(`/chat/sessions/${item.id}`, "DELETE");
+        if (conversation === item.id) await switchConversation("");
+        await loadChat();
+        return "会话已删除。";
+      });
+    }, "ghost-button chat-session-delete");
+    remove.setAttribute("aria-label", `删除会话 ${item.title}`);
+    const row = el("div", null, { class: "chat-session-row" });
+    row.append(entry, remove);
+    return row;
+  }));
+  if (!sessions.length) sessionList.append(el("p", "暂无会话记录", { class: "chat-history-empty" }));
+  updateActiveSession();
+  sessionList.scrollTop = scrollTop;
+  options($("#chat-research"), [...market, ...consumer].map(item => [item.id, item.topic]), "不指定");
+  options($("#chat-watch"), watches.map(item => [item.id, `${platform(item.platform)} · ${item.name}`]), "不指定");
+}
+
+async function switchConversation(id) {
+  conversation = id;
+  setChatHistory(false);
+  updateActiveSession();
+  const revision = ++historyRequest;
+  clearTimeout(pendingTimer);
+  renderMessages([]);
+  if (id) {
+    const history = await api(`/chat/history?conversation_id=${id}`);
+    if (revision === historyRequest) {
+      renderMessages(history);
+      pollPending(history, id, revision);
+    }
+  }
+}
+
+function pollPending(history, id, revision, delay = 2) {
+  const messages = history.flatMap(entry => entry.pending_id ? [entry.pending_id] : []);
+  if (!messages.length || revision !== historyRequest) return;
+  pendingTimer = setTimeout(async () => {
+    if (revision !== historyRequest) return;
+    try {
+      const states = await Promise.all(messages.map(message_id =>
+        api("/chat/pending", "POST", { conversation_id: id, message_id })));
+      if (revision !== historyRequest) return;
+      if (states.some(state => !state.pending)) {
+        const latest = await api(`/chat/history?conversation_id=${id}`);
+        if (revision === historyRequest) {
+          renderMessages(latest, { preserveScroll: true });
+          pollPending(latest, id, revision);
+        }
+      } else {
+        pollPending(history, id, revision, Math.max(2, ...states.map(state => state.retry_after || 3)));
+      }
+    } catch {
+      pollPending(history, id, revision, 10);
+    }
+  }, delay * 1000);
+}
+
+function setChatHistory(open) {
+  const wasOpen = chatWorkspace.classList.contains("is-history-open");
+  chatWorkspace.classList.toggle("is-history-open", open);
+  chatHistoryToggle.setAttribute("aria-expanded", String(open));
+  chatHistoryBackdrop.hidden = !open;
+  $("#chat").inert = open;
+  if (open) $("#chat-history-close").focus();
+  else if (wasOpen && chatHistoryToggle.getClientRects().length) chatHistoryToggle.focus();
+}
+
+chatHistoryToggle.addEventListener("click", () => setChatHistory(true));
+$("#chat-history-close").addEventListener("click", () => setChatHistory(false));
+chatHistoryBackdrop.addEventListener("click", () => setChatHistory(false));
+document.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || $("#page-chat").hidden) return;
+  if (chatWorkspace.classList.contains("is-history-open")) setChatHistory(false);
+  else {
+    const materials = $(".chat-materials[open]");
+    if (!materials) return;
+    materials.open = false;
+    $("summary", materials).focus();
+  }
+});
+
+$("#chat-messages").addEventListener("click", event => {
+  const question = event.target.closest("[data-question]")?.dataset.question;
+  if (question) {
+    $("#chat-input").value = question;
+    $("#chat-input").focus();
+  }
+});
+$("#chat-new-session").addEventListener("click", () => {
+  void switchConversation("");
+  $("#chat-input").focus();
+});
+$("#chat-history-refresh").addEventListener("click", event =>
+  void busy($(".chat-history-panel"), event.currentTarget, loadChat));
+renderMessages([]);
+submit($("#chat-form"), async form => {
+  const data = fields(form);
+  if (form.dataset.quoteId) {
+    data.quote_id = Number(form.dataset.quoteId);
+    delete form.dataset.quoteId;
+  }
+  if (form.dataset.dataChoiceId) {
+    data.data_choice_id = Number(form.dataset.dataChoiceId);
+    delete form.dataset.dataChoiceId;
+  }
+  const revision = historyRequest;
+  if (conversation) data.conversation_id = conversation;
+  if (!data.report_date) delete data.report_date;
+  for (const key of ["research_id", "watch_id"]) {
+    if (data[key]) data[key] = Number(data[key]);
+    else delete data[key];
+  }
+  const names = {
+    agent_status: "查询 Agent 状态",
+    mcp_status: "检查 MCP 连接",
+    mcp_raw: "读取上次 MCP 结果",
+    product_listing: "生成并评分商品文案",
+    product_research: "整理研究资料",
+    ops_diagnosis: "多 Agent 协同诊断经营异常",
+    competitor_review: "分析关注商品的变化",
+    amazon_quote: "检查外部查询条件",
+    shopee_quote: "确认 Shopee 查询范围",
+    market_search_quote: "准备商品查询范围",
+    amazon_confirm_prompt: "读取待确认查询",
+    data_clarification: "确认查询范围",
+    amazon_execute: "执行已确认的查询",
+    amazon_progress: "读取查询结果",
+  };
+  const liveTurn = appendStreamingTurn(data.message);
+  form.elements.message.value = "";
+  const result = await chatRequest(data, event => {
+    if (revision !== historyRequest) return;
+    if (event.type === "tool_start") {
+      const label = `正在查询 · ${names[event.tool] || friendlyChatToolName(event.tool)}`;
+      liveTurn.setTool(label);
+      status(form, `${label}…`);
+    }
+    if (event.type === "tool_end") {
+      liveTurn.setTool("已取得数据，正在汇总结论…");
+      status(form, "正在整理结果…");
+    }
+    if (event.type === "token" && event.content) {
+      liveTurn.setTool("");
+      liveTurn.appendToken(event.content);
+    }
+  });
+  if (revision !== historyRequest) {
+    await loadChat();
+    return;
+  }
+  conversation = result.conversation_id;
+  await loadChat();
+  await switchConversation(conversation);
+});
+
+// ── 运营总览与异常任务状态流转 ──
+function changeText(field, value) {
+  if (field !== "main_image") return field === "price" ? `¥${value}` : value;
+  try {
+    const url = new URL(value);
+    if (["https:", "http:"].includes(url.protocol)) {
+      return el("a", "查看主图", { href: url.href, target: "_blank", rel: "noopener noreferrer" });
+    }
+  } catch { /* omit an invalid image URL */ }
+  return "—";
+}
+
+const daySelect = $("#daily-date");
+const dailyOutput = $("#daily-output");
+const diagnosisOutput = $("#daily-diagnosis");
+const dailyDiagnose = $("#daily-diagnose");
+const dailyReset = $("#daily-reset");
+let dailyRevision = 0;
+
+const severityMeta = {
+  high: ["高风险", "high"],
+  medium: ["中风险", "warn"],
+  low: ["低风险", "info"],
+};
+const alertStatusOptions = [
+  ["pending", "待处理"],
+  ["processing", "处理中"],
+  ["done", "已处理"],
+  ["reviewed", "已复盘"],
+  ["ignored", "忽略"],
+];
+
+function renderDaily(report, alertTasks = []) {
+  dailyOutput.replaceChildren();
+  diagnosisOutput.replaceChildren();
+  dailyDiagnose.disabled = !report;
+  dailyReset.disabled = !report;
+  const tiles = {
+    alerts: report?.alerts.length, units: report?.summary.units,
+    sales: report?.summary.sales == null ? null : `¥${fmt(report.summary.sales)}`,
+    stock: report?.alerts.filter(item => item.code === "stock").length,
+  };
+  for (const [tile, value] of Object.entries(tiles)) {
+    $(`[data-tile="${tile}"]`).textContent = value == null ? "-" : tile === "sales" ? value : fmt(value);
+  }
+  if (!report) {
+    dailyOutput.append(empty(daySelect.value ? "该日期尚未生成日报。" : "导入经营数据后可生成日报。"));
+    return;
+  }
+  if (report.agent_analysis?.report) diagnosisOutput.append(output(report.agent_analysis.report));
+  if (report.agent_error) diagnosisOutput.append(el("p", report.agent_error, { class: "error-text" }));
+  const summary = report.summary;
+  const brief = el("div", null, { class: "report-brief" });
+  for (const item of [
+    `销量较前一日 ${pct(summary.units_change)}`,
+    `销售额较前一日 ${pct(summary.sales_change)}`,
+    `访客 ${fmt(summary.visitors)}`,
+    `转化率 ${pct(summary.conversion)}`,
+    `退款率 ${pct(summary.refund_rate)}`,
+  ]) {
+    brief.append(el("span", item));
+  }
+  dailyOutput.append(brief, el("h3", "异常提醒与闭环跟进"), empty(
+    `基准期为 ${report.baseline_start} 起的前七日。触发销量、访客、转化率、退款率或库存阈值时自动生成异常任务。`
+  ));
+
+  const taskMap = new Map(
+    alertTasks.map(task => [`${task.store}::${task.sku}::${task.alert_type}`, task])
+  );
+
+  if (report.alerts.length) {
+    dailyOutput.append(table(
+      ["店铺", "SKU", "级别", "异常", "当前", "基准", "AI 归因 / 评价", "处理状态"],
+      report.alerts.map(item => {
+        const task = taskMap.get(`${item.store}::${item.sku}::${item.code}`);
+        const sevKey = task?.severity || item.severity || "medium";
+        const [sevLabel, sevClass] = severityMeta[sevKey] || ["关注", "warn"];
+        const sevBadge = el("span", sevLabel, { class: `badge-pill ${sevClass}` });
+        const noteText = task?.ai_cause
+          || (item.reviews || []).map(review => `${review.day} ${review.text}`).join("；")
+          || "—";
+        let statusCell = "—";
+        if (task?.id) {
+          const sel = el("select", null, { class: "alert-status-select", "aria-label": `${item.sku} 异常处理状态` });
+          for (const [val, label] of alertStatusOptions) {
+            const opt = new Option(label, val, false, (task.status || "pending") === val);
+            sel.append(opt);
+          }
+          sel.addEventListener("change", async () => {
+            sel.disabled = true;
+            try {
+              await api(`/alerts/${task.id}`, "PATCH", { status: sel.value });
+            } catch (err) {
+              status($("#daily-form"), err.message, true);
+            } finally {
+              sel.disabled = false;
+            }
+          });
+          statusCell = sel;
+        }
+        return [
+          item.store,
+          item.sku,
+          sevBadge,
+          item.label,
+          item.code === "stock" ? `${fmt(item.stock)} 件 / ${fmt(item.value)} 天` : pct(item.value),
+          item.code === "stock" ? `${item.reference} 天` : pct(item.reference),
+          noteText,
+          statusCell,
+        ];
+      }),
+    ));
+  } else {
+    dailyOutput.append(empty("当前数据未触发异常。"));
+  }
+
+  dailyOutput.append(el("h3", "商品经营明细"), table(
+    ["店铺", "SKU", "销量", "销量较前日", "销售额", "访客", "订单", "转化率", "退款率", "库存", "可售天数"],
+    report.metrics.map(item => [item.store, item.sku, fmt(item.units), pct(item.units_change), fmt(item.sales),
+      fmt(item.visitors), fmt(item.orders), pct(item.conversion), pct(item.refund_rate), fmt(item.stock), fmt(item.stock_days)]),
+  ));
+  if (report.competitor_changes.length) {
+    dailyOutput.append(el("h3", "同期相关商品变动"), table(["商品类型", "商品", "快照", "变动字段"],
+      report.competitor_changes.map(item => [item.product_type, item.name, item.snapshot_id,
+        Object.keys(item.changes).map(field => watchLabels[field]).join("、")])));
+  }
+  dailyOutput.append(button("导出日报数据", () => download(`运营日报-${report.day}.json`, JSON.stringify(report, null, 2))));
+}
+
+async function loadDaily() {
+  const ticket = ++dailyRevision;
+  const day = daySelect.value;
+  if (!day) {
+    renderDaily(null);
+    return;
+  }
+  try {
+    const [report, tasks] = await Promise.all([
+      api(`/reports/daily?day=${day}`),
+      api(`/alerts?day=${day}`).catch(() => []),
+    ]);
+    if (ticket === dailyRevision) renderDaily(report, tasks);
+  } catch (error) {
+    if (ticket === dailyRevision) {
+      renderDaily(null);
+      dailyOutput.replaceChildren(empty(error.message));
+    }
+  }
+}
+
+async function loadDates() {
+  const days = await api("/reports/dates");
+  options(daySelect, days.map(day => [day, day]), days.length ? undefined : "暂无经营日期");
+  await loadDaily();
+}
+
+submit($("#operations-upload"), async form => {
+  const data = await api("/imports/operations", "POST", new FormData(form));
+  form.reset();
+  await loadDates();
+  return `已导入 ${fmt(data.rows)} 条商品经营数据，涉及 ${data.days.length} 天。`;
+});
+$("#download-template").addEventListener("click", () => download("经营表模板.csv",
+  "\uFEFF日期,店铺,SKU,销量,销售额,访客数,订单数,退款订单数,可售库存,评价摘要\r\n", "text/csv;charset=utf-8"));
+daySelect.addEventListener("change", () => void loadDaily());
+submit($("#daily-form"), async () => {
+  const day = daySelect.value;
+  if (!day) throw new Error("请先导入经营数据");
+  const report = await api(`/jobs/daily-run?day=${day}`, "POST");
+  const tasks = await api(`/alerts?day=${day}`).catch(() => []);
+  if (daySelect.value === day) {
+    ++dailyRevision;
+    renderDaily(report, tasks);
+  }
+});
+dailyReset.addEventListener("click", () => {
+  const day = daySelect.value;
+  if (!day || !window.confirm(`确定清空 ${day} 已生成的日报与异常记录？（原始导入经营数据将保留）`)) return;
+  void busy($("#daily-form"), dailyReset, async () => {
+    await api(`/jobs/daily-run?day=${day}`, "DELETE");
+    if (daySelect.value === day) {
+      ++dailyRevision;
+      renderDaily(null);
+    }
+    return `已清空 ${day} 的分析结果，可重新生成日报。`;
+  });
+});
+dailyDiagnose.addEventListener("click", () => void busy($("#daily-form"), null, async () => {
+  dailyDiagnose.disabled = true;
+  const day = daySelect.value;
+  try {
+    const result = await api(`/reports/daily/diagnose?day=${day}`, "POST");
+    const tasks = await api(`/alerts?day=${day}`).catch(() => []);
+    if (day === daySelect.value) {
+      await loadDaily();
+      if (!tasks.length && result.report) diagnosisOutput.replaceChildren(output(result.report));
+    }
+  } finally {
+    if (day === daySelect.value) dailyDiagnose.disabled = false;
+  }
+}));
+
+// ── 商品文案生成、8 维质量评分与关键词覆盖率 ──
+function renderListingQuality(draft) {
+  const panel = $("#draft-quality-panel");
+  const quality = draft.quality_score;
+  const coverage = draft.keyword_coverage;
+  if (!quality && !coverage) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+  panel.replaceChildren();
+  panel.hidden = false;
+
+  if (quality) {
+    const scoreNum = quality.total_score ?? quality.overall_score ?? 0;
+    const head = el("div", null, { class: "quality-score-head" });
+    const scoreWrap = el("div", null, { class: "quality-score-number" });
+    scoreWrap.append(
+      el("strong", `${scoreNum}`),
+      el("span", "/ 100 分"),
+      el("span", `等级 ${quality.grade || "B"}`, { class: "badge-pill admin" }),
+    );
+    const covVal = coverage?.coverage_rate;
+    const covRate = covVal != null
+      ? `目标词覆盖率 ${covVal > 1 ? fmt(covVal) + "%" : pct(covVal)}`
+      : "";
+    head.append(scoreWrap, el("span", covRate, { class: "hint" }));
+    panel.append(head);
+
+    if (Array.isArray(quality.dimensions) && quality.dimensions.length) {
+      const dims = el("div", null, { class: "quality-dims" });
+      for (const dim of quality.dimensions) {
+        const box = el("div", null, { class: "quality-dim-item" });
+        box.append(el("span", dim.label || dim.key), el("strong", `${dim.score}`));
+        dims.append(box);
+      }
+      panel.append(dims);
+    }
+  }
+
+  if (coverage?.details && Object.keys(coverage.details).length) {
+    const chips = el("div", null, { class: "keyword-chips" });
+    for (const [kw, info] of Object.entries(coverage.details)) {
+      const locs = (info.locations || []).join("/") || "未命中";
+      chips.append(
+        el("span", `${kw} · ${locs}`, { class: `keyword-chip ${info.covered ? "is-hit" : "is-miss"}` })
+      );
+    }
+    panel.append(chips);
+  }
+
+  if (quality?.suggestions?.length) {
+    const ul = el("ul", null, { class: "quality-suggestions" });
+    for (const tip of quality.suggestions) ul.append(el("li", tip));
+    panel.append(ul);
+  }
+}
+
+submit($("#copy-form"), async form => {
+  const draft = await api("/api/copy", "POST", fields(form));
+  $("#draft-title").value = draft.title || "";
+  $("#draft-bullets").value = (draft.bullets || []).join("\n");
+  $("#draft-description").value = draft.description || "";
+  $("#draft-search-terms").value = draft.search_terms || "";
+  $("#copy-draft").disabled = $("#export-draft").disabled = false;
+  renderListingQuality(draft);
+  const scoreNum = draft.quality_score?.total_score ?? draft.quality_score?.overall_score;
+  return scoreNum != null ? `文案已生成（质量评分 ${scoreNum} 分 · ${draft.quality_score.grade} 级）` : "文案已生成";
+});
+function draftText() {
+  const parts = [
+    "标题", $("#draft-title").value,
+    "", "主要卖点", $("#draft-bullets").value,
+    "", "详情正文", $("#draft-description").value,
+  ];
+  if ($("#draft-search-terms").value.trim()) {
+    parts.push("", "推荐搜索词", $("#draft-search-terms").value.trim());
+  }
+  return parts.join("\n");
+}
+$("#copy-draft").addEventListener("click", event => void busy($("#copy-output"), event.target, async () => {
+  await navigator.clipboard.writeText(draftText());
+  return "已复制当前草稿";
+}));
+$("#export-draft").addEventListener("click", () => download("商品文案.txt", draftText()));
+
+// ── 市场商品动态与关注商品监控 ──
+const watches = $("#watches");
+const watchHistory = $("#watch-history");
+const watchAutomation = $("#watch-automation-form");
+const watchForm = $("#watch-form");
+const watchProductSearch = $("#watch-product-search");
+const watchProductResults = $("#watch-product-results");
+const watchAnalysis = $("#watch-analysis-form");
+const watchAnalysisSummary = $("#watch-analysis-summary");
+const watchAnalysisReport = $("#watch-analysis-report");
+const generateWatchAnalysis = $("button[type=submit]", watchAnalysis);
+let watchItems = [];
+let selectedWatch = null;
+let watchRevision = 0;
+let analysisRevision = 0;
+let analysisReady = false;
+let productSearchRevision = 0;
+let pendingProductSearch;
+
+async function loadWatchSearchPlatforms() {
+  const submitButton = $("button[type='submit']", watchProductSearch);
+  submitButton.disabled = true;
+  try {
+    const platforms = await api("/api/competitors/product-search/platforms");
+    const select = watchProductSearch.elements.platform;
+    options(select, platforms.map(item => [item.value, item.label]), platforms.length ? null : "暂无可搜索平台");
+    if (!select.value && platforms.length) select.value = platforms[0].value;
+    submitButton.disabled = !platforms.length;
+    status(watchProductSearch, platforms.length ? "" : "请启用支持商品搜索的 MCP 连接。");
+  } catch (error) {
+    status(watchProductSearch, [404, 405].includes(error.status)
+      ? "当前后端尚未加载商品搜索接口。请重启后端，再刷新页面。"
+      : "暂时无法读取可搜索平台，请检查后端和 MCP 连接。", true);
+  }
+}
+
+function useWatchProduct(item) {
+  const controls = watchForm.elements;
+  controls.name.value = item.name;
+  controls.product_type.value = item.product_type;
+  controls.url.value = item.url;
+  status(watchForm, `已选中${platform(item.platform)}商品 ${item.sku}。`);
+  (controls.product_type.value ? $("button[type='submit'], button:not([type])", watchForm) : controls.product_type).focus();
+}
+
+function renderWatchProducts(items) {
+  watchProductResults.replaceChildren();
+  if (!items.length) {
+    watchProductResults.append(empty("没有匹配到可关注的商品。"));
+    return;
+  }
+  const results = table(["商品", "商品编号", "商品类型", ""], items.map(item => [
+    el("a", item.name, { href: item.url, target: "_blank", rel: "noopener noreferrer" }),
+    item.sku, item.product_type || "—", button("选用此商品", () => useWatchProduct(item)),
+  ]));
+  results.tabIndex = 0;
+  results.setAttribute("role", "region");
+  results.setAttribute("aria-label", "商品搜索结果");
+  watchProductResults.append(results);
+}
+
+submit(watchProductSearch, async form => {
+  const revision = ++productSearchRevision;
+  const { keyword, platform: selectedPlatform } = fields(form);
+  const criteria = JSON.stringify([selectedPlatform, keyword.trim()]);
+  if (pendingProductSearch?.criteria !== criteria) {
+    pendingProductSearch = { criteria, request_id: crypto.randomUUID() };
+  }
+  watchProductResults.replaceChildren();
+  let result;
+  try {
+    result = await api("/api/competitors/product-search", "POST", {
+      keyword, platform: selectedPlatform, request_id: pendingProductSearch.request_id,
+    });
+  } catch (error) {
+    if ([404, 405].includes(error.status)) {
+      throw new Error("当前后端尚未加载商品搜索接口。请重启后端，再刷新页面。");
+    }
+    throw error;
+  }
+  for (let attempt = 0; result.pending && revision === productSearchRevision && attempt < 12; attempt++) {
+    status(watchProductSearch, "正在读取商品搜索结果…");
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    result = await api(`/api/competitors/product-search/${result.search_id}`);
+  }
+  if (revision !== productSearchRevision) return;
+  if (result.pending) return "搜索还在运行。再次点击「搜索商品」可读取这次搜索的结果。";
+  pendingProductSearch = null;
+  renderWatchProducts(result.items);
+});
+
+async function showWatch(id) {
+  selectedWatch = id;
+  const revision = ++watchRevision;
+  const result = await api(`/api/competitors/${id}/history`);
+  if (revision !== watchRevision) return;
+  const item = result.watch;
+  watchHistory.replaceChildren(el("h3", `${item.name} 的采集历史`));
+  if (!result.history.length) watchHistory.append(empty("暂无快照。定时任务会通过已启用的适配连接查询商品详情。"));
+  else {
+    const body = [];
+    for (const snapshot of result.history) {
+      for (const [field, value] of Object.entries(snapshot.fields)) {
+        const origin = { browser: "浏览器", kleardata: "MCP", mcp: "MCP" }[snapshot.source] || snapshot.source;
+        const previous = snapshot.changes[field]?.before ?? (snapshot.compared_fields?.includes(field) ? value : null);
+        body.push([snapshot.id, timestamp(snapshot.captured_at), origin,
+          watchLabels[field] || field, previous == null ? "—" : changeText(field, previous),
+          changeText(field, value)]);
+      }
+    }
+    watchHistory.append(table(["快照", "采集时间", "来源", "字段", "上次值", "本次值"], body));
+    const actions = el("div", null, { class: "form-actions" });
+    const resultBox = el("div");
+    const generate = button("生成变动报告", () => void busy(actions, generate, async () => {
+      const result = await api(`/api/competitors/${id}/report`, "POST");
+      resultBox.replaceChildren(output(result.report), button("导出报告", () => download("商品变动报告.md", result.report)));
+    }));
+    actions.append(generate, el("span", null, { class: "status" }));
+    watchHistory.append(actions, resultBox);
+  }
+}
+
+function renderWatches() {
+  const { product_type } = fields(watchAnalysis);
+  const items = watchItems.filter(item => !product_type || item.product_type === product_type);
+  if (!items.some(item => item.id === selectedWatch)) {
+    selectedWatch = null;
+    ++watchRevision;
+    watchHistory.replaceChildren();
+  }
+  if (!items.length) {
+    watches.replaceChildren(empty(watchItems.length ? "当前筛选范围内没有关注商品。" : "还没有关注商品。"));
+    return;
+  }
+  watches.replaceChildren(table(["商品类型", "商品", "平台", "状态", ""], items.map(item => {
+    const actions = el("div", null, { class: "form-actions" });
+    const history = button("查看变化", () => void busy(actions, history, () => showWatch(item.id)));
+    const toggle = button(item.active ? "暂停" : "启用", () => void busy(actions, toggle, async () => {
+      await api(`/api/competitors/${item.id}`, "PATCH", { active: !item.active });
+      await loadWatches();
+    }));
+    actions.append(history, toggle, el("span", null, { class: "status" }));
+    return [item.product_type, el("a", item.name, { href: item.url, target: "_blank", rel: "noopener noreferrer" }),
+      platform(item.platform), item.last_error || (item.active ? "关注中" : "已暂停"), actions];
+  })));
+}
+
+async function loadWatchAnalysis() {
+  const revision = ++analysisRevision;
+  analysisReady = false;
+  generateWatchAnalysis.disabled = true;
+  watchAnalysisReport.replaceChildren();
+  watchAnalysisSummary.replaceChildren(empty("正在读取采集记录…"));
+  status(watchAnalysis);
+  const params = new URLSearchParams(fields(watchAnalysis));
+  let data;
+  try {
+    data = await api(`/api/competitors/analysis?${params}`);
+  } catch (error) {
+    if (revision === analysisRevision) {
+      watchAnalysisSummary.replaceChildren();
+      status(watchAnalysis, error.message, true);
+    }
+    return;
+  }
+  if (revision !== analysisRevision) return;
+  const { totals, groups } = data;
+  analysisReady = totals.compared > 0;
+  generateWatchAnalysis.disabled = !analysisReady;
+  if (!totals.tracked) {
+    watchAnalysisSummary.replaceChildren(empty(watchItems.length ? "当前筛选范围内没有可分析的关注商品。"
+      : "添加关注商品后，可以按商品类型查看变化。"));
+    return;
+  }
+  const metrics = el("div", null, { class: "watch-analysis-metrics" });
+  for (const [label, key] of [["关注商品", "tracked"], ["周期内有快照", "observed"], ["可比较商品", "compared"], ["有变动商品", "changed"]]) {
+    const metric = el("div");
+    metric.append(el("span", label), el("strong", fmt(totals[key])));
+    metrics.append(metric);
+  }
+  watchAnalysisSummary.replaceChildren(metrics);
+  if (!analysisReady) {
+    watchAnalysisSummary.append(empty(totals.observed
+      ? "已有采集记录。定时任务再次采到同一商品的同一字段后，即可比较变化。"
+      : "所选周期暂无快照。定时采集完成后，结果会显示在这里。"));
+    return;
+  }
+  const changedFields = ["price", "promotion", "main_image", "selling_points", "title"];
+  watchAnalysisSummary.append(table(
+    ["商品类型", "关注数", "可比较", "有变动", ...changedFields.map(field => `${watchLabels[field]}变动`)],
+    groups.map(row => [row.product_type, row.tracked, row.compared, row.changed,
+      ...changedFields.map(field => row.fields[field])]),
+  ));
+  watchAnalysisSummary.append(empty("各列按发生该类变动的商品数统计。同一个商品可计入多个字段。"));
+}
+
+watchAnalysis.addEventListener("change", () => {
+  renderWatches();
+  void loadWatchAnalysis();
+});
+watchAnalysis.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!analysisReady) return;
+  const revision = analysisRevision;
+  void busy(watchAnalysis, generateWatchAnalysis, async () => {
+    const params = new URLSearchParams(fields(watchAnalysis));
+    const result = await api(`/api/competitors/analysis/report?${params}`, "POST");
+    if (revision !== analysisRevision) return;
+    watchAnalysisReport.replaceChildren(output(result.report), button("导出分组报告", () => download("市场商品动态分析.md", result.report)));
+  }).finally(() => { if (revision === analysisRevision) generateWatchAnalysis.disabled = !analysisReady; });
+});
+
+async function loadWatches() {
+  const [items, connections] = await Promise.all([api("/api/competitors"), api("/api/settings/mcp")]);
+  watchItems = items;
+  const types = [...new Set(items.map(item => item.product_type))].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  options(watchAnalysis.elements.product_type, types.map(value => [value, value]), "全部类型");
+  const selected = connections.find(connection => connection.market_source);
+  options(watchAutomation.elements.connection_id, connections.filter(connection => connection.enabled || connection.market_source)
+    .map(connection => [connection.id, connection.enabled ? connection.name : `${connection.name}（已停用）`]), "自动选择");
+  watchAutomation.elements.connection_id.value = selected?.id ?? "";
+  renderWatches();
+  await Promise.all([loadWatchAnalysis(), selectedWatch ? showWatch(selectedWatch) : null]);
+}
+
+submit(watchAutomation, async form => {
+  await api("/api/settings/mcp/automation", "PUT", {
+    connection_id: Number(form.elements.connection_id.value) || null,
+  });
+  await Promise.all([loadRuntimeStatus(), loadWatches()]);
+  return "已保存数据源";
+});
+
+submit(watchForm, async form => {
+  const item = await api("/api/competitors", "POST", fields(form));
+  form.reset();
+  watchAnalysis.elements.product_type.value = "";
+  selectedWatch = item.id;
+  await loadWatches();
+  return "已添加关注。已启用的适配连接会按计划查询该商品。";
+});
+
+function referToMcpResult(result) {
+  const form = $("#chat-form");
+  const materials = form.elements.materials;
+  const title = `MCP 工具结果 · ${result.source} / ${result.tool}\n`;
+  const prefix = materials.value ? "\n\n" + title : title;
+  const room = materials.maxLength - materials.value.length - prefix.length;
+  location.hash = "#assistant";
+  $("details", form).open = true;
+  if (room < 25) {
+    $(".status", form).textContent = "附加资料已满，清理后可再引用工具结果。";
+    return;
+  }
+  const content = JSON.stringify(result.data, null, 2);
+  const input = content.length > room ? content.slice(0, room - 12) + "\n（已截取）" : content;
+  materials.value += prefix + input;
+}
+
+const loadMcp = mountMcp(loadRuntimeStatus, referToMcpResult);
+const loaders = { assistant: loadChat, market: loadMarket, consumer: loadConsumers, operations: loadDates,
+  competitors: () => Promise.all([loadWatches(), loadWatchSearchPlatforms()]), settings: loadMcp };
+const panelAliases = { chat: "assistant", overview: "operations", "product-dynamics": "competitors",
+  "ai-selection": "consumer", "listing-optimization": "copy" };
+const sidebar = $("#sidebar");
+const menuButton = $("#sidebar-toggle");
+const backdrop = $("#sidebar-dismiss");
+const mobile = window.matchMedia("(max-width: 960px)");
+
+function setSidebar(open) {
+  const visible = mobile.matches && open;
+  sidebar.classList.toggle("is-open", visible);
+  sidebar.inert = mobile.matches && !visible;
+  backdrop.hidden = !visible;
+  menuButton.setAttribute("aria-expanded", String(visible));
+}
+
+menuButton.addEventListener("click", () => setSidebar(!sidebar.classList.contains("is-open")));
+backdrop.addEventListener("click", () => setSidebar(false));
+sidebar.addEventListener("click", event => {
+  if (event.target.closest("a")) setSidebar(false);
+});
+mobile.addEventListener("change", () => {
+  setSidebar(false);
+  setChatHistory(false);
+});
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && sidebar.classList.contains("is-open")) {
+    setSidebar(false);
+    menuButton.focus();
+  }
+});
+$$(".nav-section-header").forEach(buttonNode => {
+  buttonNode.addEventListener("click", () => {
+    const collapsed = buttonNode.closest(".nav-section").classList.toggle("collapsed");
+    buttonNode.setAttribute("aria-expanded", String(!collapsed));
+    $("#" + buttonNode.getAttribute("aria-controls")).inert = collapsed;
+  });
+});
+
+function navigate() {
+  const panels = $$("[data-panel]");
+  const hash = location.hash.slice(1);
+  if (hash === "knowledge") {
+    location.replace("/rag");
+    return;
+  }
+  const requested = panelAliases[hash] || hash;
+  const region = panels.find(node => node.dataset.panel === requested) || panels[0];
+  const page = region.dataset.panel;
+  panels.forEach(node => {
+    node.hidden = node !== region;
+    node.classList.toggle("is-visible", node === region);
+  });
+  $$(".nav-item[data-page]").forEach(node => {
+    const active = node.dataset.page === page;
+    node.classList.toggle("is-active", active);
+    if (active) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  });
+  setSidebar(false);
+  window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  const label = region.getAttribute("aria-label");
+  $("#page-title").textContent = label;
+  $("#overview-date-control").hidden = page !== "operations";
+  document.title = `${label} · 电商运营台`;
+  $(".load-error", region)?.remove();
+  if (loaders[page]) void loaders[page]().catch(error => {
+    region.prepend(el("p", error.message, { class: "load-error error-text" }));
+  });
+}
+
+window.addEventListener("hashchange", navigate);
+navigate();
+void loadRuntimeStatus();
+
+async function loadRuntimeStatus() {
+  try {
+    const config = await api("/api/status");
+    if (config.user) syncUserBadge(config.user);
+    $("#connections").textContent = "SQLite 已连接";
+    $(".workspace-status").classList.add("is-connected");
+    $("#chat-status").textContent = config.model ? "模型已配置" : "模型待配置";
+    $("#chat-status").classList.toggle("is-unconfigured", !config.model);
+    if (Number.isInteger(config.mcp_enabled)) {
+      const mcpStatus = $("#chat-mcp-status");
+      mcpStatus.textContent = config.mcp_enabled ? `MCP 已启用 ${config.mcp_enabled} 个` : "MCP 未启用";
+      mcpStatus.hidden = false;
+    }
+    if (config.scheduler) $("#schedule-info").textContent = `每天北京时间 ${config.daily_hour}:00 后生成上一经营日的日报，也可手动生成。`;
+    const mode = $("#watch-mode");
+    if (config.auto_competitor) {
+      mode.textContent = `每天北京时间 ${config.daily_hour}:00 后，由已适配的 MCP 为每件启用的关注商品最多采集一条快照。`;
+    } else if (config.scheduler) {
+      mode.textContent = "启用已适配商品详情查询的 MCP 后，系统会按日自动采集。";
+    } else {
+      mode.textContent = "定时任务已关闭。启用后可自动采集关注商品。";
+    }
+  } catch (error) {
+    $("#connections").textContent = error.message;
+    $(".workspace-status").classList.remove("is-connected");
+  }
+}

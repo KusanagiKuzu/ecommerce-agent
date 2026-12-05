@@ -1,0 +1,243 @@
+import re
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal, InvalidOperation
+from urllib.parse import parse_qs, urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+from app.db.models import Watch, WatchSnapshot, utc_now
+
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+WATCH_FIELDS = ("price", "promotion", "main_image", "selling_points", "title")
+
+
+def local_day_bounds(day: date):
+    start = datetime.combine(day, time.min, SHANGHAI).astimezone(UTC).replace(tzinfo=None)
+    return start, start + timedelta(days=1)
+
+
+def product_identity(url: str) -> tuple[str, str]:
+    url_data = urlsplit(url)
+    host = url_data.hostname or ""
+    query = parse_qs(url_data.query)
+    product_id = query.get("id", [None])[0]
+    if url_data.scheme not in {"http", "https"} or url_data.username or url_data.password:
+        raise ValueError("请输入有效商品链接")
+    if host in {"detail.tmall.com", "chaoshi.detail.tmall.com", "detail.tmall.hk"}:
+        platform = "tmall"
+    elif host == "item.taobao.com":
+        platform = "taobao"
+    elif host in {"item.jd.com", "item.m.jd.com"}:
+        platform = "jd"
+        product_id = url_data.path.rsplit("/", 1)[-1].split(".")[0]
+    elif host in {"haohuo.jinritemai.com", "haohuo.douyin.com", "www.douyin.com"}:
+        platform = "douyin"
+        found = re.search(r"/(?:product(?:/detail)?|views/product/item2)/(\d+)", url_data.path)
+        product_id = (found[1] if found else None) or query.get("product_id", [product_id])[0]
+    else:
+        raise ValueError("支持天猫、淘宝、京东和抖音商城标准商品链接")
+    if not product_id or not re.fullmatch(r"\d{1,100}", product_id):
+        raise ValueError("商品链接中缺少商品 ID")
+    return platform, product_id
+
+
+WATCH_PRODUCT_URLS = {
+    "jd": "https://item.jd.com/{}.html",
+    "tmall": "https://detail.tmall.com/item.htm?id={}",
+    "taobao": "https://item.taobao.com/item.htm?id={}",
+    "douyin": "https://haohuo.jinritemai.com/views/product/item2?id={}",
+}
+
+
+def watch_search_items(platform, payload):
+    from app.integrations.kleardata import native_records
+
+    def value(row, keys, limit):
+        return next((row[key].strip()[:limit] for key in keys
+                     if isinstance(row.get(key), str) and row[key].strip()), "")
+
+    items = {}
+    pending = list(reversed(native_records(payload)))
+    while pending and len(items) < 10:
+        row = pending.pop()
+        for key in ("item", "product", "data", "result", "products", "items", "resultList", "source_data"):
+            child = row.get(key)
+            if isinstance(child, dict):
+                pending.append(child)
+            elif isinstance(child, list):
+                pending.extend(reversed([item for item in child if isinstance(item, dict)]))
+        keys = ("sku_id", "skuId", "sku", "product_id") if platform == "jd" else (
+            "product_id", "item_id", "itemId", "num_iid", "goods_id", "goodsId",
+        )
+        sku = next((str(row[key]) for key in keys
+                    if type(row.get(key)) in {str, int} and re.fullmatch(r"[0-9]{1,100}", str(row[key]))), None)
+        actual_platform = platform
+        url = value(row, ("product_url", "item_url", "url", "link", "detail_url"), 1000)
+        if url:
+            try:
+                found_platform, found_sku = product_identity(url)
+            except ValueError:
+                pass
+            else:
+                if found_platform != platform and {found_platform, platform} != {"taobao", "tmall"}:
+                    continue
+                if not sku or sku == found_sku:
+                    actual_platform, sku = found_platform, found_sku
+        if sku is None:
+            continue
+        items.setdefault((actual_platform, sku), {
+            "platform": actual_platform,
+            "sku": sku,
+            "url": WATCH_PRODUCT_URLS[actual_platform].format(sku),
+            "name": value(row, ("title", "product_title", "product_name", "name"), 180) or f"商品 {sku}",
+            "product_type": value(row, ("category_l3", "category_l2", "category_l1", "category_name"), 120),
+        })
+    return list(items.values())
+
+
+def _clean_image(value: str) -> str:
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return ""
+    if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.username:
+        return value[:1000]
+    return ""
+
+
+def snapshot_data(fields: dict) -> dict:
+    result = {}
+    for key in WATCH_FIELDS:
+        value = fields.get(key)
+        if value is None:
+            continue
+        if key == "main_image":
+            value = _clean_image(str(value))
+        elif key == "price":
+            try:
+                amount = Decimal(str(value).strip())
+                if not amount.is_finite() or not 0 <= amount <= Decimal("999999999999.99"):
+                    continue
+                value = format(amount.quantize(Decimal(".01")), "f")
+            except InvalidOperation:
+                continue
+        else:
+            value = " ".join(str(value).split())[:1500]
+        if value:
+            result[key] = value
+    return result
+
+
+def history_items(db, watch_id: int, *, min_time=None, max_time=None, limit: int | None = 100):
+    query = select(WatchSnapshot).where(WatchSnapshot.watch_id == watch_id)
+    if max_time:
+        query = query.where(WatchSnapshot.captured_at < max_time)
+    descending = query.order_by(WatchSnapshot.captured_at.desc(), WatchSnapshot.id.desc())
+    recent = descending.where(WatchSnapshot.captured_at >= min_time) if min_time else descending
+    snapshots = list(reversed(db.scalars(recent.limit(limit)).all()))
+    if not snapshots:
+        return []
+    oldest = snapshots[0]
+    previous = {}
+    if min_time or len(snapshots) == limit:
+        earlier = descending.where(
+            (WatchSnapshot.captured_at < oldest.captured_at)
+            | ((WatchSnapshot.captured_at == oldest.captured_at) & (WatchSnapshot.id < oldest.id))
+        )
+        for row in db.scalars(earlier.execution_options(yield_per=100)):
+            for field, value in row.data.items():
+                previous.setdefault(field, value)
+            if len(previous) == len(WATCH_FIELDS):
+                break
+    output = []
+    for item in snapshots:
+        changes = {}
+        compared_fields = []
+        for field, value in item.data.items():
+            before = previous.get(field)
+            # Ignore volatile URL queries used by image CDNs.
+            identity = lambda url: urlunsplit((*urlsplit(url)[:3], "", ""))
+            different = before != value
+            if field == "main_image" and before:
+                different = identity(before) != identity(value)
+            if before is not None:
+                compared_fields.append(field)
+                if different:
+                    changes[field] = {"before": before, "after": value}
+            previous[field] = value
+        output.append({
+            "id": item.id, "captured_at": item.captured_at, "source": item.source,
+            "fields": item.data, "changes": changes, "compared_fields": compared_fields,
+        })
+    return list(reversed(output))
+
+
+def group_changes(db, *, product_type, days, include_evidence=False):
+    end = utc_now()
+    start = end - timedelta(days=days)
+    query = select(Watch).order_by(Watch.product_type, Watch.id)
+    if product_type:
+        query = query.where(Watch.product_type == product_type)
+
+    def counts():
+        return {"tracked": 0, "observed": 0, "compared": 0, "changed": 0,
+                "fields": dict.fromkeys(WATCH_FIELDS, 0)}
+
+    groups = {}
+    totals = counts()
+    evidence = []
+    for watch in db.scalars(query):
+        key = watch.product_type
+        if key not in groups:
+            groups[key] = {"product_type": key, **counts()}
+        history = history_items(db, watch.id, min_time=start, max_time=end, limit=None)
+        comparable = [item for item in history if item["compared_fields"]]
+        changed_fields = {field for item in comparable for field in item["changes"]}
+        for stats in (groups[key], totals):
+            stats["tracked"] += 1
+            stats["observed"] += bool(history)
+            stats["compared"] += bool(comparable)
+            stats["changed"] += bool(changed_fields)
+            for field in changed_fields:
+                stats["fields"][field] += 1
+        if include_evidence:
+            evidence.extend({
+                "snapshot_id": item["id"], "captured_at": item["captured_at"].replace(tzinfo=UTC),
+                "name": watch.name, "product_type": watch.product_type,
+                "source": item["source"], "changes": item["changes"], "compared_fields": item["compared_fields"],
+            } for item in comparable)
+    report = {
+        "days": days, "from": start.replace(tzinfo=UTC), "to": end.replace(tzinfo=UTC),
+        "totals": totals, "groups": list(groups.values()),
+    }
+    if include_evidence:
+        evidence.sort(key=lambda item: (bool(item["changes"]), item["captured_at"], item["snapshot_id"]), reverse=True)
+        report.update(evidence=evidence[:25], comparable_snapshots=len(evidence))
+    return report
+
+
+def detail_snapshot(payload: dict) -> dict:
+    from app.analysis.research import native_detail
+
+    value = native_detail(payload)
+    images = next((value[key] for key in ("item_imgs", "images", "main_images", "image_urls")
+                   if value.get(key)), [])
+    image = images[0] if isinstance(images, list) and images else ""
+    if isinstance(image, dict):
+        image = image.get("url")
+    price = next((value[key] for key in ("sale_price", "current_price", "price")
+                  if value.get(key) is not None), None)
+    if isinstance(price, dict):
+        price = price.get("amount") or price.get("value")
+    promotions = value.get("promotion") or value.get("promotions") or value.get("promotion_text")
+    if not promotions and value.get("promotions") == []:
+        promotions = "无活动"
+    if not promotions and value.get("promotion_price") not in (None, "", price):
+        promotions = f"促销价 ¥{value['promotion_price']}"
+    return snapshot_data({
+        "title": value.get("title") or value.get("name") or value.get("product_title"),
+        "price": price, "main_image": value.get("main_image") or value.get("pic_url") or image,
+        "promotion": promotions,
+        "selling_points": value.get("selling_points") or value.get("highlights") or value.get("subtitle"),
+    })

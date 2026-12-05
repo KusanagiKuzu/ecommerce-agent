@@ -1,0 +1,362 @@
+"""聊天 Agent 本地数据库查询工具集（同时支持 LangChain ToolNode 与原生 JSON Schema 调用）。"""
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func, select
+
+from app.db.models import AlertTask, DailyReport, StoreDaily, Watch
+from app.metrics.calculator import calculate_daily_metrics, growth, known_sum, ratio
+from app.services.competitors import history_items
+
+LOCAL_TOOLS = {
+    "query_sku_list": "列出已导入的商品 SKU 和店铺，可用 keyword 模糊查找。",
+    "query_sales": "查询本地经营表里的日销量和销售额，返回所选周期合计、日环比及热销 SKU。",
+    "query_traffic": "查询本地经营表里的访客、订单和转化率。",
+    "query_inventory": "读取本地经营表里每件商品最近一次库存记录及可售天数。",
+    "query_alerts": "按日期范围与处理状态读取本地经营告警任务（转化、退款、库存、销量异常）。",
+    "query_returns": "查询已导入的退款订单、退款率和商品真实评价摘要。",
+    "query_competitor_watches": "查询当前关注的外部市场商品及其最近快照变动记录。",
+}
+
+
+def tool_schema(name: str) -> dict[str, Any]:
+    if name == "query_competitor_watches":
+        return {
+            "type": "object",
+            "properties": {
+                "keyword": {"type": "string", "maxLength": 100},
+                "product_type": {"type": "string", "maxLength": 120},
+            },
+            "additionalProperties": False,
+        }
+    properties: dict[str, Any] = {"store": {"type": "string", "maxLength": 100}}
+    if name == "query_sku_list":
+        properties["keyword"] = {"type": "string", "maxLength": 100}
+    else:
+        properties.update(
+            sku={"type": "string", "maxLength": 100},
+            days={"type": "integer", "minimum": 1, "maximum": 90},
+        )
+        if name == "query_alerts":
+            properties["status"] = {
+                "type": "string",
+                "enum": ["", "pending", "processing", "done", "reviewed", "ignored"],
+            }
+    return {"type": "object", "properties": properties, "additionalProperties": False}
+
+
+class ChatTools:
+    """本地经营与关注商品数据库查询工具集合。"""
+
+    def __init__(self, sessions):
+        self.sessions = sessions
+
+    def query_sku_list(self, keyword: str = "", store: str = "") -> dict[str, Any]:
+        query = (
+            select(StoreDaily.store, StoreDaily.sku)
+            .distinct()
+            .order_by(StoreDaily.store, StoreDaily.sku)
+        )
+        if keyword:
+            query = query.where(
+                StoreDaily.sku.icontains(keyword, autoescape=True)
+                | StoreDaily.store.icontains(keyword, autoescape=True)
+            )
+        if store:
+            query = query.where(StoreDaily.store == store)
+        with self.sessions() as db:
+            rows = db.execute(query.limit(101)).all()
+        return {
+            "items": [{"store": row.store, "sku": row.sku} for row in rows[:100]],
+            "truncated": len(rows) > 100,
+        }
+
+    def _get_rows(self, sku: str, days: int, store: str):
+        query = select(StoreDaily)
+        if sku:
+            query = query.where(func.lower(StoreDaily.sku) == sku.lower())
+        if store:
+            query = query.where(StoreDaily.store == store)
+        with self.sessions() as db:
+            end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
+            if end is None:
+                return {}, []
+            start = end - timedelta(days=days - 1)
+            rows = db.scalars(
+                query.where(StoreDaily.day.between(start, end)).order_by(
+                    StoreDaily.day, StoreDaily.id
+                )
+            ).all()
+        return {"start": start, "end": end, "sku": sku or None, "store": store or None}, rows
+
+    def query_sales(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
+        scope, rows = self._get_rows(sku, days, store)
+        by_day = defaultdict(list)
+        by_sku = defaultdict(list)
+        for row in rows:
+            by_day[row.day].append(row)
+            by_sku[row.store, row.sku].append(row)
+        previous = None
+        data = []
+        for day, items in by_day.items():
+            point: dict[str, Any] = {
+                "day": day,
+                "units": known_sum(items, "units"),
+                "sales": known_sum(items, "sales"),
+            }
+            if previous and day - previous["day"] == timedelta(days=1):
+                point["units_change"] = growth(point["units"], previous["units"])
+                point["sales_change"] = growth(point["sales"], previous["sales"])
+            data.append(point)
+            previous = point
+        products = [
+            {
+                "store": shop,
+                "sku": product,
+                "units": known_sum(series, "units"),
+                "sales": known_sum(series, "sales"),
+            }
+            for (shop, product), series in by_sku.items()
+        ]
+        return {
+            "scope": scope,
+            "rows": data,
+            "total_units": known_sum(rows, "units"),
+            "total_sales": known_sum(rows, "sales"),
+            "top_skus": {
+                metric: sorted(
+                    (row for row in products if row[metric] is not None),
+                    key=lambda row: row[metric],
+                    reverse=True,
+                )[:10]
+                for metric in ("units", "sales")
+            },
+        }
+
+    def query_traffic(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
+        scope, rows = self._get_rows(sku, days, store)
+        matched = [row for row in rows if row.orders is not None and row.visitors is not None]
+        return {
+            "scope": scope,
+            "visitors": known_sum(rows, "visitors"),
+            "orders": known_sum(rows, "orders"),
+            "conversion": ratio(known_sum(matched, "orders"), known_sum(matched, "visitors")),
+            "comparable_records": len(matched),
+        }
+
+    def query_inventory(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
+        scope, rows = self._get_rows(sku, days, store)
+        by_product = defaultdict(list)
+        for row in rows:
+            by_product[row.store, row.sku].append(row)
+        latest = []
+        for series in by_product.values():
+            snapshot = next((row for row in reversed(series) if row.stock is not None), None)
+            if snapshot is None:
+                continue
+            _, metrics = calculate_daily_metrics(
+                snapshot.day, [row for row in series if row.day <= snapshot.day]
+            )
+            latest.append(
+                {
+                    "store": snapshot.store,
+                    "sku": snapshot.sku,
+                    "stock": snapshot.stock,
+                    "day": snapshot.day,
+                    "stock_days": metrics[0]["stock_days"],
+                }
+            )
+        return {"scope": scope, "items": latest[:100], "truncated": len(latest) > 100}
+
+    def query_returns(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
+        scope, rows = self._get_rows(sku, days, store)
+        matched = [row for row in rows if row.refunds is not None and row.orders is not None]
+        return {
+            "scope": scope,
+            "refunds": known_sum(rows, "refunds"),
+            "refund_rate": ratio(known_sum(matched, "refunds"), known_sum(matched, "orders")),
+            "reviews": [
+                {"day": row.day, "store": row.store, "sku": row.sku, "note": row.review}
+                for row in reversed(rows)
+                if row.review
+            ][:20],
+        }
+
+    def query_alerts(
+        self, sku: str = "", days: int = 7, store: str = "", status: str = ""
+    ) -> dict[str, Any]:
+        with self.sessions() as db:
+            latest_task_day = db.scalar(select(func.max(AlertTask.date)))
+            if latest_task_day is not None:
+                start = latest_task_day - timedelta(days=days - 1)
+                stmt = select(AlertTask).where(AlertTask.date.between(start, latest_task_day))
+                if sku:
+                    stmt = stmt.where(func.lower(AlertTask.sku) == sku.lower())
+                if store:
+                    stmt = stmt.where(AlertTask.store == store)
+                if status:
+                    stmt = stmt.where(AlertTask.status == status)
+                task_rows = db.scalars(
+                    stmt.order_by(AlertTask.date.desc(), AlertTask.severity.desc(), AlertTask.id)
+                    .limit(101)
+                ).all()
+                items = [
+                    {
+                        "id": row.id,
+                        "day": row.date,
+                        "store": row.store,
+                        "sku": row.sku,
+                        "code": row.alert_type,
+                        "severity": row.severity,
+                        "reason": row.reason,
+                        "status": row.status,
+                        "agent_summary": (row.agent_result or {}).get("summary", ""),
+                    }
+                    for row in task_rows[:100]
+                ]
+                return {
+                    "scope": {
+                        "start": start,
+                        "end": latest_task_day,
+                        "store": store,
+                        "sku": sku,
+                        "status": status or "all",
+                    },
+                    "items": items,
+                    "truncated": len(task_rows) > 100,
+                }
+
+            end = db.scalar(select(func.max(DailyReport.day)))
+            if end is None:
+                return {"items": [], "scope": {}}
+            start = end - timedelta(days=days - 1)
+            reports = db.scalars(
+                select(DailyReport)
+                .where(DailyReport.day.between(start, end))
+                .order_by(DailyReport.day.desc())
+            )
+            items = [
+                {**alert, "day": row.day}
+                for row in reports
+                for alert in (row.data or {}).get("alerts", [])
+                if (not sku or alert["sku"].casefold() == sku.casefold())
+                and (not store or alert["store"] == store)
+                and (not status or alert.get("status", "pending") == status)
+            ]
+        return {
+            "scope": {"start": start, "end": end, "store": store, "sku": sku},
+            "items": items[:100],
+            "truncated": len(items) > 100,
+        }
+
+    def query_competitor_watches(
+        self, keyword: str = "", product_type: str = ""
+    ) -> dict[str, Any]:
+        with self.sessions() as db:
+            stmt = select(Watch).order_by(Watch.id)
+            if keyword:
+                stmt = stmt.where(
+                    Watch.name.icontains(keyword, autoescape=True)
+                    | Watch.product_type.icontains(keyword, autoescape=True)
+                )
+            if product_type:
+                stmt = stmt.where(Watch.product_type == product_type)
+            watches = db.scalars(stmt.limit(30)).all()
+            items = []
+            for watch in watches:
+                history = history_items(db, watch.id, limit=3)
+                items.append(
+                    {
+                        "id": watch.id,
+                        "name": watch.name,
+                        "product_type": watch.product_type,
+                        "platform": watch.platform,
+                        "active": watch.active,
+                        "recent_snapshots": [
+                            {
+                                "snapshot_id": h["id"],
+                                "captured_at": h["captured_at"],
+                                "fields": h["fields"],
+                                "changes": h["changes"],
+                            }
+                            for h in history
+                        ],
+                    }
+                )
+        return {"items": items, "count": len(items)}
+
+
+def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
+    """将 ChatTools 方法封装为 LangChain @tool 对象，供 LangGraph ToolNode 执行。"""
+    try:
+        from langchain_core.tools import tool
+    except ModuleNotFoundError:
+        return []
+
+    def _json_str(data: Any) -> str:
+        return json.dumps(data, ensure_ascii=False, default=str)
+
+    @tool
+    def query_sku_list(keyword: str = "", store: str = "") -> str:
+        """列出本地已导入的商品 SKU 和店铺，可按 keyword 或 store 过滤。"""
+        return _json_str(chat_tools.query_sku_list(keyword=keyword, store=store))
+
+    @tool
+    def query_sales(sku: str = "", days: int = 7, store: str = "") -> str:
+        """查询本地经营表日销量、销售额、环比变化及热销 SKU。参数: sku, days(1-90), store。"""
+        return _json_str(
+            chat_tools.query_sales(sku=sku, days=max(1, min(90, days)), store=store)
+        )
+
+    @tool
+    def query_traffic(sku: str = "", days: int = 7, store: str = "") -> str:
+        """查询本地经营表访客数、成交订单数与转化率。参数: sku, days(1-90), store。"""
+        return _json_str(
+            chat_tools.query_traffic(sku=sku, days=max(1, min(90, days)), store=store)
+        )
+
+    @tool
+    def query_inventory(sku: str = "", days: int = 7, store: str = "") -> str:
+        """查询本地每件商品最近一次可售库存及可售天数。参数: sku, days(1-90), store。"""
+        return _json_str(
+            chat_tools.query_inventory(sku=sku, days=max(1, min(90, days)), store=store)
+        )
+
+    @tool
+    def query_alerts(
+        sku: str = "", days: int = 7, store: str = "", status: str = ""
+    ) -> str:
+        """查询本地经营异常告警任务。status 可选 pending/processing/done/reviewed/ignored。"""
+        return _json_str(
+            chat_tools.query_alerts(
+                sku=sku, days=max(1, min(90, days)), store=store, status=status
+            )
+        )
+
+    @tool
+    def query_returns(sku: str = "", days: int = 7, store: str = "") -> str:
+        """查询本地退款订单数、退款率及近期买家评价摘要。参数: sku, days(1-90), store。"""
+        return _json_str(
+            chat_tools.query_returns(sku=sku, days=max(1, min(90, days)), store=store)
+        )
+
+    @tool
+    def query_competitor_watches(keyword: str = "", product_type: str = "") -> str:
+        """查询已添加关注的外部市场商品及最近采集快照的价格、促销、卖点变化。"""
+        return _json_str(
+            chat_tools.query_competitor_watches(keyword=keyword, product_type=product_type)
+        )
+
+    return [
+        query_sku_list,
+        query_sales,
+        query_traffic,
+        query_inventory,
+        query_alerts,
+        query_returns,
+        query_competitor_watches,
+    ]

@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
+from markdown_it import MarkdownIt
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    ConversationContext,
+    ConversationMessage,
+    ConversationSession,
+    MemoryItem,
+    utc_now,
+)
+from app.db.session import begin_immediate
+from app.memory.short_term import InMemoryShortTermMemory
+
+MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table").disable("image")
+TOOL_MARKUP = re.compile(
+    r"<\s*/?\s*(?:(?:[|｜]\s*)+DSML\b|tool_calls\b|function_calls\b)", re.IGNORECASE
+)
+QUOTE_FOLLOWUP = re.compile(
+    r"(?:继续|继续查询|继续执行|下一步|用默认的?|按默认的?|怎么确认(?:费用)?|如何确认(?:费用)?)[。！？?!]?"
+)
+
+
+def _has_tool_markup(content: Any) -> bool:
+    return isinstance(content, str) and TOOL_MARKUP.search(content) is not None
+
+
+def _is_quote_followup(message: str) -> bool:
+    return bool(QUOTE_FOLLOWUP.fullmatch(message.strip()))
+
+
+def _history(conversation_id: str):
+    return (
+        select(ConversationMessage)
+        .where(ConversationMessage.conversation_id == conversation_id)
+        .order_by(ConversationMessage.id.desc())
+    )
+
+
+def reference(source: dict) -> dict:
+    return {"ref": source["ref"], "title": source.get("title") or source.get("name")}
+
+
+def active_quote_id(workflow: dict, rows: list[ConversationMessage]) -> int | None:
+    quote_id = workflow.get("amazon_quote_message_id")
+    if not quote_id or not workflow.get("amazon_quotes"):
+        return None
+    for row in rows:
+        if row.id == quote_id:
+            return quote_id
+        if row.role == "user" and not _is_quote_followup(row.content):
+            break
+    return None
+
+
+class MemoryVectorSink:
+    """记忆向量化预留接口。"""
+
+    def enqueue(self, memory_item: MemoryItem) -> None:
+        return None
+
+
+class MemoryService:
+    """统一管理长期记忆（SQLite 正本）、短期记忆（Redis / 内存）以及会话工作流上下文。"""
+
+    def __init__(
+        self,
+        *,
+        session_factory: Callable[[], Session] | None = None,
+        short_term=None,
+        vector_sink: MemoryVectorSink | None = None,
+        user_id: str = "default",
+    ) -> None:
+        self.session_factory = session_factory
+        self.short_term = short_term or InMemoryShortTermMemory()
+        self.vector_sink = vector_sink or MemoryVectorSink()
+        self.user_id = user_id
+
+    # ── 原 electric 标准接口 ──
+
+    def record_user_message(
+        self, conversation_id: str, content: str, *, user_id: str | None = None
+    ) -> None:
+        uid = user_id or self.user_id
+        self._record_message(conversation_id, "user", content, user_id=uid)
+        self.short_term.append_recent_message(conversation_id, "user", content)
+        self._extract_explicit_memory(content, user_id=uid)
+
+    def record_assistant_message(
+        self,
+        conversation_id: str,
+        content: str,
+        *,
+        sources: list[dict] | None = None,
+        user_id: str | None = None,
+    ) -> int | None:
+        if not content.strip():
+            return None
+        msg_id = self._record_message(
+            conversation_id,
+            "assistant",
+            content,
+            sources=sources,
+            user_id=user_id or self.user_id,
+        )
+        self.short_term.append_recent_message(conversation_id, "assistant", content)
+        return msg_id
+
+    def record_tool_message(
+        self,
+        conversation_id: str,
+        *,
+        tool_name: str,
+        content: str = "",
+        tool_result: dict | None = None,
+        user_id: str | None = None,
+    ) -> None:
+        self._record_message(
+            conversation_id,
+            "tool",
+            content[:3000],
+            tool_name=tool_name,
+            tool_result=tool_result,
+            sources=[{"ref": "工具", "title": tool_name}],
+            user_id=user_id or self.user_id,
+        )
+
+    def build_context(
+        self,
+        conversation_id: str,
+        *,
+        user_id: str | None = None,
+        memory_limit: int = 8,
+        recent_limit: int = 8,
+    ) -> str:
+        """构建拼入大模型提示词的可信记忆文本（长期偏好 + 短期最近对话）。"""
+        uid = user_id or self.user_id
+        sections: list[str] = []
+        memories = self._list_long_term_memories(limit=memory_limit, user_id=uid)
+        if memories:
+            sections.append("【长期记忆】")
+            sections.extend(f"- {item.content}" for item in memories)
+
+        recent_messages = self.short_term.get_recent_messages(conversation_id, limit=recent_limit)
+        if not recent_messages and self.session_factory is not None:
+            with self.session_factory() as db:
+                rows = db.scalars(
+                    _history(conversation_id)
+                    .where(ConversationMessage.role != "tool")
+                    .limit(recent_limit)
+                ).all()
+                recent_messages = [
+                    {"role": r.role, "content": r.content[:1500]}
+                    for r in reversed(rows)
+                    if r.role != "assistant" or not _has_tool_markup(r.content)
+                ]
+
+        if recent_messages:
+            sections.append("【最近对话】")
+            for message in recent_messages:
+                role = _role_label(message.get("role", ""))
+                content = str(message.get("content", "")).strip()
+                if content:
+                    sections.append(f"{role}：{content[:1500]}")
+
+        return "\n".join(sections)
+
+    def set_sellersprite_raw(self, conversation_id: str, raw_data: str) -> None:
+        self.short_term.set_sellersprite_raw(conversation_id, raw_data)
+
+    def get_sellersprite_raw(self, conversation_id: str) -> str | None:
+        return self.short_term.get_sellersprite_raw(conversation_id)
+
+    # ── 融合会话列表、历史消息与工作流状态接口 ──
+
+    def _visible_user_ids(self, user_id: str | None) -> set[str]:
+        uid = user_id or self.user_id
+        if uid in {"admin", "default"}:
+            return {uid, "default"}
+        return {uid}
+
+    def list_conversation_sessions(
+        self,
+        db: Session | None = None,
+        *,
+        user_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        if db is None:
+            if self.session_factory is None:
+                return []
+            with self.session_factory() as session:
+                return self.list_conversation_sessions(session, user_id=user_id, limit=limit)
+
+        allowed_users = self._visible_user_ids(user_id)
+        rows = db.execute(
+            select(
+                ConversationSession,
+                func.count(ConversationMessage.id).label("message_count"),
+            )
+            .outerjoin(
+                ConversationMessage,
+                (ConversationMessage.conversation_id == ConversationSession.id)
+                & (ConversationMessage.role != "tool"),
+            )
+            .where(ConversationSession.user_id.in_(allowed_users))
+            .group_by(ConversationSession.id)
+            .order_by(ConversationSession.updated_at.desc(), ConversationSession.created_at.desc())
+            .limit(limit)
+        ).all()
+
+        return [
+            {
+                "id": chat_session.id,
+                "title": chat_session.title or chat_session.id,
+                "summary": chat_session.summary or "",
+                "message_count": int(message_count or 0),
+                "created_at": chat_session.created_at,
+                "updated_at": chat_session.updated_at,
+            }
+            for chat_session, message_count in rows
+        ]
+
+    def list_conversation_messages(
+        self,
+        db_or_id: Session | str,
+        conversation_id: str | None = None,
+        *,
+        user_id: str | None = None,
+        limit: int = 200,
+    ) -> list[dict]:
+        if isinstance(db_or_id, str):
+            conv_id = db_or_id
+            if self.session_factory is None:
+                return []
+            with self.session_factory() as session:
+                return self.list_conversation_messages(
+                    session, conv_id, user_id=user_id, limit=limit
+                )
+
+        db = db_or_id
+        assert conversation_id is not None
+        chat_session = db.get(ConversationSession, conversation_id)
+        if chat_session is not None and user_id is not None:
+            if chat_session.user_id not in self._visible_user_ids(user_id):
+                raise HTTPException(status_code=404, detail="会话不存在")
+
+        rows = db.scalars(
+            _history(conversation_id).where(ConversationMessage.role != "tool").limit(limit)
+        ).all()
+        context = db.get(ConversationContext, conversation_id)
+        workflow = context.data if context else {}
+        pending = workflow.get("amazon_followups", {})
+        quote_id = active_quote_id(workflow, rows)
+        clarification = workflow.get("data_clarification")
+        messages = []
+        for row in reversed(rows):
+            if row.role == "assistant" and _has_tool_markup(row.content):
+                messages.append(
+                    {
+                        "id": row.id,
+                        "role": row.role,
+                        "content": "这条回复生成异常，请重新发送问题。",
+                        "sources": [],
+                    }
+                )
+                continue
+            row_sources = row.sources or []
+            item: dict[str, Any] = {
+                "id": row.id,
+                "role": row.role,
+                "content": row.content,
+                "sources": [reference(source) for source in row_sources if isinstance(source, dict) and "ref" in source],
+                "tool_name": row.tool_name,
+                "created_at": row.created_at.isoformat() if row.created_at else "",
+            }
+            if row.role == "assistant":
+                item["rendered"] = MARKDOWN.render(row.content)
+                if str(row.id) in pending:
+                    item["pending_id"] = row.id
+                if row is rows[0] and quote_id:
+                    item["confirm_cost"] = True
+                    item["quote_id"] = quote_id
+                if (
+                    row is rows[0]
+                    and clarification
+                    and row.id == workflow.get("data_choice_message_id")
+                ):
+                    item["data_choice_id"] = row.id
+                    item["data_options"] = clarification["options"]
+                    if clarification["stage"] == "platform" and "platforms" not in clarification:
+                        item["data_options"] = [*item["data_options"], "更新平台列表"]
+            raw = [source for source in row_sources if isinstance(source, dict) and source.get("raw")]
+            if raw:
+                item["tool_results"] = raw
+            messages.append(item)
+        return messages
+
+    def build_turn_context(
+        self, db: Session, conversation_id: str, *, user_id: str | None = None
+    ) -> dict[str, Any]:
+        uid = user_id or self.user_id
+        rows = db.scalars(
+            _history(conversation_id).where(ConversationMessage.role != "tool").limit(12)
+        ).all()
+        previous = rows[0].id if rows else None
+        history = [
+            {"role": row.role, "content": row.content[:4500]}
+            for row in reversed(rows)
+            if row.role != "assistant" or not _has_tool_markup(row.content)
+        ]
+        allowed_users = self._visible_user_ids(uid)
+        preferences = list(
+            db.scalars(
+                select(MemoryItem.content)
+                .where(MemoryItem.scope == "user", MemoryItem.entity_id.in_(allowed_users))
+                .order_by(MemoryItem.updated_at.desc(), MemoryItem.id.desc())
+                .limit(8)
+            )
+        )
+        context = db.get(ConversationContext, conversation_id)
+        workflow = context.data if context else {}
+        return {
+            "history": history,
+            "preferences": preferences,
+            "workflow_context": workflow,
+            "prior_id": previous,
+            "active_quote_id": active_quote_id(workflow, rows),
+            "active_data_choice": previous
+            if previous == workflow.get("data_choice_message_id")
+            else None,
+        }
+
+    def get_mcp_raw(self, db: Session, conversation_id: str) -> list[dict]:
+        candidates = db.scalars(
+            _history(conversation_id).where(ConversationMessage.role == "assistant").limit(100)
+        )
+        for row in candidates:
+            if not _has_tool_markup(row.content):
+                results = [
+                    source
+                    for source in (row.sources or [])
+                    if isinstance(source, dict)
+                    and str(source.get("ref", "")).startswith("MCP")
+                    and source.get("raw")
+                ]
+                if results:
+                    return results
+        cached = self.get_sellersprite_raw(conversation_id)
+        if cached:
+            return [{"ref": "MCP1", "title": "最近一次 MCP 原始数据", "raw": cached}]
+        return []
+
+    def record_turn(
+        self,
+        db: Session,
+        conversation_id: str,
+        *,
+        existing: bool,
+        prior_id: int | None,
+        user_message: str,
+        materials: str,
+        result: dict[str, Any],
+        user_id: str | None = None,
+    ) -> None:
+        uid = user_id or self.user_id
+        now = utc_now()
+        begin_immediate(db)
+        if existing:
+            session_row = db.get(ConversationSession, conversation_id)
+            if session_row is None:
+                raise HTTPException(404, "该会话已删除")
+            latest = db.scalar(
+                _history(conversation_id)
+                .with_only_columns(ConversationMessage.id)
+                .where(ConversationMessage.role != "tool")
+                .limit(1)
+            )
+            if latest != prior_id:
+                raise HTTPException(409, "会话已有新回复，请刷新后再发")
+            session_row.updated_at = now
+            if session_row.user_id == "default" and uid != "default":
+                session_row.user_id = uid
+        else:
+            db.add(
+                ConversationSession(
+                    id=conversation_id,
+                    user_id=uid,
+                    title=_build_title(user_message),
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            db.flush()
+
+        content = f"{user_message}\n\n附加资料\n{materials}" if materials else user_message
+        db.add(
+            ConversationMessage(
+                conversation_id=conversation_id,
+                role="user",
+                content=content,
+                sources=[],
+                created_at=now,
+            )
+        )
+        self.short_term.append_recent_message(conversation_id, "user", content)
+
+        for tool in result.get("tool_results", []):
+            tool_name = str(tool.get("name") or "tool")
+            tool_text = str(tool.get("content") or "")[:3000]
+            db.add(
+                ConversationMessage(
+                    conversation_id=conversation_id,
+                    role="tool",
+                    content=tool_text,
+                    tool_name=tool_name,
+                    tool_result={"preview": tool_text},
+                    sources=[{"ref": "工具", "title": tool_name}],
+                    created_at=now,
+                )
+            )
+
+        sources = result.get("sources") or []
+        answer = ConversationMessage(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=result["answer"],
+            sources=sources,
+            created_at=now,
+        )
+        db.add(answer)
+        self.short_term.append_recent_message(conversation_id, "assistant", result["answer"])
+
+        for source in sources:
+            if isinstance(source, dict) and str(source.get("ref", "")).startswith("MCP") and source.get("raw"):
+                self.set_sellersprite_raw(conversation_id, str(source["raw"]))
+
+        updated = result.get("context_update")
+        if updated:
+            context = db.get(ConversationContext, conversation_id)
+            if context is None:
+                context = ConversationContext(conversation_id=conversation_id, data={})
+                db.add(context)
+            if "amazon_quotes" in updated or "data_clarification" in updated or "amazon_followup" in updated:
+                db.flush()
+                updated = dict(updated)
+            if "amazon_quotes" in updated:
+                updated = {
+                    **updated,
+                    "amazon_quote_message_id": answer.id if updated["amazon_quotes"] else None,
+                }
+            if "data_clarification" in updated:
+                updated["data_choice_message_id"] = (
+                    answer.id if updated["data_clarification"] else None
+                )
+            followup = updated.pop("amazon_followup", None)
+            if followup:
+                updated["amazon_followups"] = {
+                    **context.data.get("amazon_followups", {}),
+                    str(answer.id): followup,
+                }
+            context.data = jsonable_encoder({**context.data, **updated})
+
+        self._save_explicit_memory_in_tx(db, user_message, user_id=uid, now=now)
+        db.commit()
+
+    def delete_conversation_session(
+        self, db: Session, conversation_id: str, *, user_id: str | None = None
+    ) -> None:
+        begin_immediate(db)
+        session_row = db.get(ConversationSession, conversation_id)
+        if session_row and (
+            user_id is None or session_row.user_id in self._visible_user_ids(user_id)
+        ):
+            db.delete(session_row)
+        db.commit()
+        self.short_term.clear_conversation(conversation_id)
+
+    def pending_job(self, db: Session, conversation_id: str, message_id: int):
+        context = db.get(ConversationContext, conversation_id)
+        return context.data.get("amazon_followups", {}).get(str(message_id)) if context else None
+
+    def finish_pending(
+        self, db: Session, conversation_id: str, message_id: int, result: dict
+    ) -> None:
+        begin_immediate(db)
+        context = db.get(ConversationContext, conversation_id)
+        pending = dict(context.data.get("amazon_followups", {})) if context else {}
+        if pending.pop(str(message_id), None) is not None:
+            row = db.get(ConversationMessage, message_id)
+            if row is not None:
+                row.content = result["summary"]
+                row.sources = result.get("sources", [])
+            context.data = {**context.data, "amazon_followups": pending}
+        db.commit()
+
+    # ── 内部持久化辅助 ──
+
+    def _record_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        *,
+        tool_name: str | None = None,
+        tool_result: dict | None = None,
+        sources: list[dict] | None = None,
+        user_id: str = "default",
+    ) -> int | None:
+        if self.session_factory is None:
+            return None
+        now = utc_now()
+        with self.session_factory() as session:
+            chat_session = session.get(ConversationSession, conversation_id)
+            if chat_session is None:
+                chat_session = ConversationSession(
+                    id=conversation_id,
+                    user_id=user_id,
+                    title=_build_title(content),
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(chat_session)
+                session.flush()
+            else:
+                chat_session.updated_at = now
+                if not chat_session.title:
+                    chat_session.title = _build_title(content)
+
+            message = ConversationMessage(
+                conversation_id=conversation_id,
+                role=role,
+                content=content,
+                sources=sources or [],
+                tool_name=tool_name,
+                tool_result=tool_result,
+                created_at=now,
+            )
+            session.add(message)
+            session.commit()
+            session.refresh(message)
+            return message.id
+
+    def _extract_explicit_memory(self, content: str, *, user_id: str = "default") -> None:
+        if self.session_factory is None:
+            return
+        now = utc_now()
+        with self.session_factory() as session:
+            saved = self._save_explicit_memory_in_tx(session, content, user_id=user_id, now=now)
+            session.commit()
+            if saved is not None:
+                session.refresh(saved)
+                self.vector_sink.enqueue(saved)
+
+    def _save_explicit_memory_in_tx(
+        self, db: Session, content: str, *, user_id: str, now
+    ) -> MemoryItem | None:
+        memory_text = _extract_memory_text(content)
+        if not memory_text:
+            return None
+        existing = db.scalar(
+            select(MemoryItem).where(
+                MemoryItem.scope == "user",
+                MemoryItem.entity_type == "user",
+                MemoryItem.entity_id == user_id,
+                MemoryItem.content == memory_text,
+            )
+        )
+        if existing is not None:
+            existing.updated_at = now
+            return existing
+
+        memory_item = MemoryItem(
+            scope="user",
+            entity_type="user",
+            entity_id=user_id,
+            memory_type="preference",
+            content=memory_text,
+            source="user_explicit",
+            confidence=1.0,
+            vector_status="pending",
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(memory_item)
+        return memory_item
+
+    def _list_long_term_memories(
+        self, *, limit: int, user_id: str | None = None
+    ) -> list[MemoryItem]:
+        if self.session_factory is None:
+            return []
+        allowed_users = self._visible_user_ids(user_id)
+        with self.session_factory() as session:
+            return list(
+                session.scalars(
+                    select(MemoryItem)
+                    .where(MemoryItem.scope == "user", MemoryItem.entity_id.in_(allowed_users))
+                    .order_by(MemoryItem.updated_at.desc(), MemoryItem.id.desc())
+                    .limit(limit)
+                ).all()
+            )
+
+
+def _extract_memory_text(content: str) -> str:
+    text = content.strip()
+    patterns = [
+        r"^(?:请(?:你)?\s*)?记住\s*[:：]?\s*(.+)",
+        r"^(?:请(?:你)?\s*)?以后默认\s*[:：]?\s*(.+)",
+        r"^(?:请(?:你)?\s*)?我的偏好\s*[:：]?\s*(.+)",
+    ]
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE | re.DOTALL)
+        if match:
+            return match.group(1).strip()[:1000]
+    return ""
+
+
+def _build_title(content: str) -> str:
+    title = " ".join(content.strip().split())
+    return title[:80]
+
+
+def _role_label(role: str) -> str:
+    if role == "user":
+        return "用户"
+    if role == "assistant":
+        return "助手"
+    if role == "tool":
+        return "工具"
+    return role or "消息"

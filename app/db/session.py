@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import URL, Connection, Engine, make_url
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+
+def build_session_factory(database_url: str | URL) -> sessionmaker[Session]:
+    url = make_url(database_url)
+    if url.drivername not in {"sqlite", "sqlite+pysqlite"}:
+        raise ValueError("DATABASE_URL 需指定 SQLite，例如 sqlite:///electric_agent.db")
+    memory = not url.database or url.database == ":memory:"
+    options = {"poolclass": StaticPool} if memory else {}
+    engine = create_engine(
+        url,
+        connect_args={"timeout": 15, "check_same_thread": False},
+        **options,
+    )
+
+    @event.listens_for(engine, "connect")
+    def enable_foreign_keys(connection, _):
+        connection.execute("PRAGMA foreign_keys = ON").close()
+
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def begin_immediate(db: Session) -> None:
+    """Reserve the SQLite writer slot before reading state that the transaction will update."""
+    db.execute(text("BEGIN IMMEDIATE"))
+
+
+def ensure_mcp_settings_schema(connection: Connection) -> None:
+    """兼容旧版 electric_agent.db 并无损补齐新增字段。"""
+    ensure_sqlite_dev_schema(connection)
+
+
+def ensure_sqlite_dev_schema(target: Engine | Connection) -> None:
+    if isinstance(target, Engine):
+        if target.dialect.name != "sqlite":
+            return
+        with target.begin() as connection:
+            _apply_sqlite_migrations(connection)
+        return
+    if target.dialect.name != "sqlite":
+        return
+    _apply_sqlite_migrations(target)
+
+
+def _apply_sqlite_migrations(connection: Connection) -> None:
+    # mcp_connections
+    _add_column_if_missing(
+        connection, "mcp_connections", "priority", "INTEGER NOT NULL DEFAULT 10"
+    )
+    _add_column_if_missing(
+        connection, "mcp_connections", "capabilities", "JSON NOT NULL DEFAULT '{}'"
+    )
+
+    # daily_reports
+    _add_column_if_missing(
+        connection, "daily_reports", "summary", "VARCHAR(2048) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "daily_reports", "risk_count", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        connection, "daily_reports", "pending_count", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        connection, "daily_reports", "report_data", "JSON NOT NULL DEFAULT '{}'"
+    )
+
+    # research
+    _add_column_if_missing(
+        connection, "research", "user_id", "VARCHAR(64) NOT NULL DEFAULT 'default'"
+    )
+    _add_column_if_missing(
+        connection, "research", "report_text", "TEXT"
+    )
+    _add_column_if_missing(
+        connection, "research", "report_distribution", "JSON NOT NULL DEFAULT '[]'"
+    )
+    _add_column_if_missing(
+        connection, "research", "report_updated_at", "DATETIME"
+    )
+
+    # knowledge_documents
+    _add_column_if_missing(
+        connection, "knowledge_documents", "file_type", "VARCHAR(32) NOT NULL DEFAULT 'file'"
+    )
+    _add_column_if_missing(
+        connection, "knowledge_documents", "source_url", "VARCHAR(1024) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "knowledge_documents", "chunk_count", "INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_column_if_missing(
+        connection, "knowledge_documents", "vector_indexed", "BOOLEAN NOT NULL DEFAULT 0"
+    )
+
+    # conversation_sessions
+    _add_column_if_missing(
+        connection, "conversation_sessions", "user_id", "VARCHAR(128) NOT NULL DEFAULT 'default'"
+    )
+    _add_column_if_missing(
+        connection, "conversation_sessions", "summary", "TEXT NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "conversation_sessions", "metadata_json", "JSON NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        connection,
+        "conversation_sessions",
+        "created_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+    if "created_at" in _table_columns(connection, "conversation_sessions"):
+        connection.execute(
+            text(
+                "UPDATE conversation_sessions "
+                "SET created_at = COALESCE(updated_at, CURRENT_TIMESTAMP) "
+                "WHERE created_at IS NULL OR created_at = '1970-01-01 00:00:00'"
+            )
+        )
+
+    # conversation_messages
+    _add_column_if_missing(
+        connection, "conversation_messages", "sources", "JSON NOT NULL DEFAULT '[]'"
+    )
+    _add_column_if_missing(
+        connection, "conversation_messages", "tool_name", "VARCHAR(128)"
+    )
+    _add_column_if_missing(
+        connection, "conversation_messages", "tool_result", "JSON"
+    )
+    _add_column_if_missing(
+        connection, "conversation_messages", "metadata_json", "JSON NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        connection,
+        "conversation_messages",
+        "created_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+    if "created_at" in _table_columns(connection, "conversation_messages"):
+        connection.execute(
+            text(
+                "UPDATE conversation_messages "
+                "SET created_at = CURRENT_TIMESTAMP "
+                "WHERE created_at IS NULL OR created_at = '1970-01-01 00:00:00'"
+            )
+        )
+
+    # alert_tasks & sku_metrics_daily
+    _add_column_if_missing(
+        connection, "alert_tasks", "store", "VARCHAR(100) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "alert_tasks", "rule_context", "JSON NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        connection, "sku_metrics_daily", "store", "VARCHAR(100) NOT NULL DEFAULT ''"
+    )
+
+    # memory_items 旧表主键为 content 时迁移为完整长期记忆表
+    memory_cols = _table_columns(connection, "memory_items")
+    if memory_cols and "id" not in memory_cols:
+        rows = connection.execute(
+            text("SELECT content, updated_at FROM memory_items")
+        ).all()
+        connection.execute(text("DROP TABLE memory_items"))
+        from app.db.models import MemoryItem
+
+        MemoryItem.__table__.create(connection)
+        for content, updated_at in rows:
+            connection.execute(
+                text(
+                    "INSERT INTO memory_items "
+                    "(scope, entity_type, entity_id, memory_type, content, source, "
+                    "confidence, vector_status, metadata_json, created_at, updated_at) "
+                    "VALUES ('user', 'user', 'default', 'preference', :content, "
+                    "'user_explicit', 1.0, 'pending', '{}', :ts, :ts)"
+                ),
+                {"content": content, "ts": updated_at},
+            )
+
+
+def _table_columns(connection: Connection, table_name: str) -> set[str]:
+    return {
+        row[1]
+        for row in connection.execute(text(f"PRAGMA table_info({table_name})")).all()
+    }
+
+
+def _add_column_if_missing(
+    connection: Connection, table_name: str, column_name: str, definition: str
+) -> None:
+    existing_columns = _table_columns(connection, table_name)
+    if existing_columns and column_name not in existing_columns:
+        connection.execute(
+            text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
+        )

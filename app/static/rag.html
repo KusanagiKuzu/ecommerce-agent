@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>业务知识库 · 电商运营台</title>
+  <script src="/static/auth-check.js"></script>
+  <link rel="stylesheet" href="/static/theme.css" />
+  <link rel="stylesheet" href="/static/rag.css?v=3" />
+  <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
+  <script src="/static/rag.js?v=3" type="module"></script>
+</head>
+<body>
+  <aside class="sider">
+    <div class="sider-logo">
+      <div class="logo-mark"><img src="/static/brand.svg" alt="" /></div>
+      <span>业务知识库</span>
+    </div>
+    <nav class="sider-menu" aria-label="知识库导航">
+      <div class="sider-label">问答与检索</div>
+      <button class="menu-item active" data-view="search" type="button" aria-pressed="true">
+        <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#assistant"></use></svg>
+        智能问答与检索
+      </button>
+      <div class="sider-label">资料入库</div>
+      <button class="menu-item" data-view="upload" type="button" aria-pressed="false">
+        <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#upload"></use></svg>
+        上传与资料管理
+      </button>
+      <button class="menu-item" data-view="import" type="button" aria-pressed="false">
+        <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#folder"></use></svg>
+        文件夹与公众号导入
+      </button>
+      <div class="menu-divider"></div>
+      <a class="menu-item" href="/">
+        <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#arrow-left"></use></svg>
+        返回运营台
+      </a>
+    </nav>
+    <div class="sider-foot"><span class="dot"></span><span id="rag-mode-label">混合知识库</span></div>
+  </aside>
+
+  <main class="main-area">
+    <div class="topbar">
+      <h1 id="panel-title">智能问答与检索</h1>
+      <div class="topbar-right">
+        <span class="badge" id="stat-badge">— 份资料</span>
+        <nav class="rag-mobile-nav" aria-label="知识库导航">
+          <button class="btn btn-outline active" data-view="search" type="button" aria-pressed="true">问答</button>
+          <button class="btn btn-outline" data-view="upload" type="button" aria-pressed="false">文档</button>
+          <button class="btn btn-outline" data-view="import" type="button" aria-pressed="false">导入</button>
+          <a class="btn btn-outline" href="/">返回</a>
+        </nav>
+      </div>
+    </div>
+
+    <section class="content" data-rag-panel="search">
+      <div class="chat-wrap">
+        <div class="rag-mode-switch" role="group" aria-label="检索方式">
+          <button type="button" class="mode-btn active" data-query-mode="chat" aria-pressed="true">AI 知识问答</button>
+          <button type="button" class="mode-btn" data-query-mode="chunks" aria-pressed="false">原文片段检索</button>
+          <button type="button" class="btn btn-outline rag-clear-btn" id="clear-rag-chat">清空对话</button>
+        </div>
+        <div class="chat-messages" id="knowledge-results" aria-live="polite">
+          <div class="chat-empty" id="rag-empty-state">
+            <div class="hero"><svg class="ui-icon" width="30" height="30" aria-hidden="true"><use href="/static/icons.svg#library"></use></svg></div>
+            <h3>提问或检索你的业务知识库</h3>
+            <p>严格依据已入库的商品手册、平台规范、SOP 或复盘资料回答，并自动标注出处片段。</p>
+          </div>
+        </div>
+        <form id="knowledge-search" class="chat-input-bar">
+          <div class="chat-input-wrap">
+            <button type="button" class="ico-btn" data-view="upload" aria-label="上传文档" title="上传文档">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#paperclip"></use></svg>
+            </button>
+            <textarea id="question-input" name="q" placeholder="输入业务问题（AI 归纳回答）或切换到「原文片段检索」…" aria-label="问题或搜索词" rows="1" maxlength="2000" required></textarea>
+            <button class="ico-btn send-btn" type="submit" aria-label="发送" title="发送">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#send"></use></svg>
+            </button>
+          </div>
+          <p class="status status-line"></p>
+        </form>
+      </div>
+    </section>
+
+    <section class="content rag-upload" data-rag-panel="upload" hidden>
+      <form id="knowledge-upload" class="panel-card">
+        <div class="icon-circle">
+          <svg class="ui-icon" width="26" height="26" aria-hidden="true"><use href="/static/icons.svg#upload"></use></svg>
+        </div>
+        <h3>上传文档到知识库</h3>
+        <p>支持 PDF、Word（.docx）、Markdown、TXT、CSV 和 XLSX，自动完成 SHA-256 去重与分段索引。</p>
+        <div class="rag-upload-actions">
+          <input name="file" type="file" aria-label="选择资料" accept=".txt,.md,.docx,.pdf,.csv,.xlsx" required />
+          <button class="btn btn-primary" type="submit">加入知识库</button>
+        </div>
+        <div class="status status-line"></div>
+      </form>
+      <section class="panel-card rag-documents">
+        <div class="rag-doc-header">
+          <h3>已入库资料</h3>
+          <span class="rag-doc-sub" id="chunk-stat">共 0 个知识片段</span>
+        </div>
+        <p class="status status-line" id="doc-list-status"></p>
+        <ul id="documents"></ul>
+      </section>
+    </section>
+
+    <section class="content rag-upload" data-rag-panel="import" hidden>
+      <form id="folder-import-form" class="panel-card rag-form-card">
+        <div class="icon-circle">
+          <svg class="ui-icon" width="26" height="26" aria-hidden="true"><use href="/static/icons.svg#folder"></use></svg>
+        </div>
+        <h3>批量导入本地文件夹</h3>
+        <p>递归扫描指定目录下的 Markdown、TXT、PDF、DOCX、CSV 与 XLSX 文档，自动跳过已入库文件。</p>
+        <div class="rag-inline-input">
+          <input name="folder_path" type="text" placeholder="例如：D:\运营资料\SOP手册" aria-label="本地文件夹绝对路径" required />
+          <button class="btn btn-primary" type="submit">开始批量导入</button>
+        </div>
+        <div class="status status-line"></div>
+      </form>
+
+      <form id="wechat-import-form" class="panel-card rag-form-card">
+        <div class="icon-circle">
+          <svg class="ui-icon" width="26" height="26" aria-hidden="true"><use href="/static/icons.svg#link"></use></svg>
+        </div>
+        <h3>导入微信公众号文章</h3>
+        <p>粘贴公开可访问的 `https://mp.weixin.qq.com/s/...` 文章链接，提取正文并写入知识库。</p>
+        <div class="rag-inline-input">
+          <input name="url" type="url" placeholder="https://mp.weixin.qq.com/s/..." aria-label="微信公众号文章链接" required />
+          <button class="btn btn-primary" type="submit">解析并入库</button>
+        </div>
+        <div class="status status-line"></div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

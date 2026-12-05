@@ -1,0 +1,330 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    JSON,
+    Date,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# ==================== 用户认证 ====================
+
+
+class User(Base):
+    """企业用户 —— 管理员预设账号，不开放自主注册。"""
+
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    hashed_password: Mapped[str] = mapped_column(String(256))
+    display_name: Mapped[str] = mapped_column(String(64), default="")
+    role: Mapped[str] = mapped_column(String(16), default="user")  # admin / user
+    is_active: Mapped[bool] = mapped_column(default=True)
+    feishu_open_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    last_login: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+# ==================== 经营监控与异常任务 ====================
+
+
+class StoreDaily(Base):
+    __tablename__ = "store_daily"
+    __table_args__ = (UniqueConstraint("day", "store", "sku"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    day: Mapped[date] = mapped_column(Date, index=True)
+    store: Mapped[str] = mapped_column(String(100), index=True)
+    sku: Mapped[str] = mapped_column(String(100), index=True)
+    units: Mapped[int | None]
+    sales: Mapped[Decimal | None] = mapped_column(Numeric(15, 2))
+    visitors: Mapped[int | None]
+    orders: Mapped[int | None]
+    refunds: Mapped[int | None]
+    stock: Mapped[int | None]
+    review: Mapped[str | None] = mapped_column(Text)
+
+
+class SkuMetricsDaily(Base):
+    __tablename__ = "sku_metrics_daily"
+    __table_args__ = (
+        UniqueConstraint("store", "sku", "date", name="uq_metrics_daily_store_sku_date"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(100), default="", index=True)
+    sku: Mapped[str] = mapped_column(String(128), index=True)
+    date: Mapped[date] = mapped_column(Date, index=True)
+    metrics: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class AlertTask(Base):
+    __tablename__ = "alert_tasks"
+    __table_args__ = (
+        UniqueConstraint("date", "store", "sku", "alert_type", name="uq_alert_date_store_sku_type"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    date: Mapped[date] = mapped_column(Date, index=True)
+    store: Mapped[str] = mapped_column(String(100), default="", index=True)
+    sku: Mapped[str] = mapped_column(String(128), index=True)
+    alert_type: Mapped[str] = mapped_column(String(64), index=True)
+    severity: Mapped[str] = mapped_column(String(16), default="medium")
+    reason: Mapped[str] = mapped_column(String(512), default="")
+    rule_context: Mapped[dict] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    agent_result: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class DailyReport(Base):
+    __tablename__ = "daily_reports"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    summary: Mapped[str] = mapped_column(String(2048), default="")
+    risk_count: Mapped[int] = mapped_column(Integer, default=0)
+    pending_count: Mapped[int] = mapped_column(Integer, default=0)
+    report_data: Mapped[dict] = mapped_column(JSON, default=dict)
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+# ==================== 市场商品动态 & 竞品监控 ====================
+
+
+class Watch(Base):
+    __tablename__ = "competitor_watches"
+    __table_args__ = (UniqueConstraint("platform", "product_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(120), default="")
+    product_type: Mapped[str] = mapped_column(String(120))
+    name: Mapped[str] = mapped_column(String(180))
+    platform: Mapped[str] = mapped_column(String(20))
+    product_id: Mapped[str] = mapped_column(String(120))
+    url: Mapped[str] = mapped_column(String(1000), default="")
+    active: Mapped[bool] = mapped_column(default=True)
+    last_error: Mapped[str | None] = mapped_column(String(500))
+
+
+class WatchSnapshot(Base):
+    __tablename__ = "competitor_snapshots"
+    __table_args__ = (UniqueConstraint("watch_id", "source_ref"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    watch_id: Mapped[int] = mapped_column(
+        ForeignKey("competitor_watches.id", ondelete="CASCADE"), index=True
+    )
+    captured_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    source: Mapped[str] = mapped_column(String(20))
+    source_ref: Mapped[str | None] = mapped_column(String(150))
+    data: Mapped[dict] = mapped_column(JSON)
+    raw: Mapped[dict | None] = mapped_column(JSON)
+
+
+class WatchProductSearch(Base):
+    __tablename__ = "competitor_product_searches"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    keyword: Mapped[str] = mapped_column(String(128))
+    connection: Mapped[dict] = mapped_column(JSON)
+    credits: Mapped[int]
+    items: Mapped[list[dict] | None] = mapped_column(JSON)
+
+
+class WatchPoll(Base):
+    __tablename__ = "competitor_polls"
+
+    day: Mapped[date] = mapped_column(primary_key=True)
+    watch_id: Mapped[int] = mapped_column(
+        ForeignKey("competitor_watches.id", ondelete="CASCADE"), primary_key=True
+    )
+    credits: Mapped[int] = mapped_column(default=0)
+    done: Mapped[bool] = mapped_column(default=False)
+    claimed_at: Mapped[datetime | None]
+
+
+class WatchProviderTask(Base):
+    __tablename__ = "watch_provider_tasks"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ("day", "watch_id"),
+            ("competitor_polls.day", "competitor_polls.watch_id"),
+            ondelete="CASCADE",
+        ),
+    )
+
+    day: Mapped[date] = mapped_column(primary_key=True)
+    watch_id: Mapped[int] = mapped_column(primary_key=True)
+    connection: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+# ==================== 市场趋势与商品开发研究 ====================
+
+
+class Research(Base):
+    __tablename__ = "research"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    kind: Mapped[str] = mapped_column(String(20))
+    topic: Mapped[str] = mapped_column(String(180))
+    report_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    report_distribution: Mapped[list] = mapped_column(JSON, default=list)
+    report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class Evidence(Base):
+    __tablename__ = "research_evidence"
+    __table_args__ = (UniqueConstraint("research_id", "request_key"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    research_id: Mapped[int] = mapped_column(
+        ForeignKey("research.id", ondelete="CASCADE"), index=True
+    )
+    request_key: Mapped[str] = mapped_column(String(64))
+    kind: Mapped[str] = mapped_column(String(20))
+    platform: Mapped[str] = mapped_column(String(20))
+    request: Mapped[dict] = mapped_column(JSON)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+# ==================== MCP 对接 ====================
+
+
+class McpConnection(Base):
+    __tablename__ = "mcp_connections"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True)
+    endpoint: Mapped[str] = mapped_column(Text)
+    transport: Mapped[str] = mapped_column(String(24))
+    api_key: Mapped[str] = mapped_column(Text, default="")
+    headers: Mapped[dict] = mapped_column(JSON, default=dict)
+    enabled: Mapped[bool] = mapped_column(default=True)
+    priority: Mapped[int] = mapped_column(default=10, server_default="10")
+    capabilities: Mapped[dict] = mapped_column(JSON, default=dict, server_default="{}")
+    market_source: Mapped[bool] = mapped_column(default=False)
+    watch_daily_credits: Mapped[int] = mapped_column(default=0)
+    revision: Mapped[str] = mapped_column(String(32))
+
+
+# ==================== 业务知识库 (RAG) ====================
+
+
+class KnowledgeDocument(Base):
+    __tablename__ = "knowledge_documents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(255))
+    digest: Mapped[str] = mapped_column(String(64), unique=True)
+    file_type: Mapped[str] = mapped_column(String(32), default="file")
+    source_url: Mapped[str] = mapped_column(String(1024), default="")
+    chunk_count: Mapped[int] = mapped_column(Integer, default=0)
+    vector_indexed: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(default=utc_now)
+
+
+class KnowledgeChunk(Base):
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (UniqueConstraint("document_id", "position"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    document_id: Mapped[int] = mapped_column(
+        ForeignKey("knowledge_documents.id", ondelete="CASCADE"), index=True
+    )
+    position: Mapped[int]
+    content: Mapped[str] = mapped_column(Text)
+
+
+# ==================== 会话与长短期记忆 ====================
+
+
+class ConversationSession(Base):
+    """聊天会话正本。"""
+
+    __tablename__ = "conversation_sessions"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(128), default="default", index=True)
+    title: Mapped[str] = mapped_column(String(256), default="")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now, index=True
+    )
+
+
+class ConversationMessage(Base):
+    """聊天消息与工具调用摘要。"""
+
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversation_sessions.id", ondelete="CASCADE"), index=True
+    )
+    role: Mapped[str] = mapped_column(String(32), index=True)
+    content: Mapped[str] = mapped_column(Text, default="")
+    sources: Mapped[list] = mapped_column(JSON, default=list)
+    tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    tool_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+
+
+class ConversationContext(Base):
+    """会话内多轮工作流上下文（报价确认、平台追问、文案草稿、研究上下文）。"""
+
+    __tablename__ = "conversation_contexts"
+
+    conversation_id: Mapped[str] = mapped_column(
+        ForeignKey("conversation_sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    data: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+class MemoryItem(Base):
+    """长期记忆正本；向量库只保存它的可检索副本。"""
+
+    __tablename__ = "memory_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    scope: Mapped[str] = mapped_column(String(32), default="user", index=True)
+    entity_type: Mapped[str] = mapped_column(String(64), default="user", index=True)
+    entity_id: Mapped[str] = mapped_column(String(128), default="default", index=True)
+    memory_type: Mapped[str] = mapped_column(String(64), default="preference", index=True)
+    content: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(String(64), default="user_explicit", index=True)
+    confidence: Mapped[float] = mapped_column(Float, default=1.0)
+    vector_status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now, index=True
+    )

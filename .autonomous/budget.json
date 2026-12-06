@@ -3,6 +3,14 @@
   "cadence_hours": 5,
   "max_slices_per_run": 1,
   "max_fix_retries": 2,
+  "max_consecutive_slice_failures": 2,
+  "subagent_timeouts_seconds": {
+    "codebase-researcher": 180,
+    "feature-developer": 480,
+    "qa-verifier": 240,
+    "code-reviewer": 180
+  },
+  "test_command_timeout_seconds": 60,
   "allow_paid_mcp_in_auto": false,
   "target_branch": "feat/autonomous-dev",
   "auto_push": true,

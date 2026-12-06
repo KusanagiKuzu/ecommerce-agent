@@ -31,6 +31,7 @@ FINANCE_FORMULAS: dict[str, str] = {
     "net_profit": "sales - refund_amount - product_cost - ad_spend - platform_fee - logistics_fee",
     "net_margin": "net_profit / sales",
     "ad_roi": "sales / ad_spend",
+    "breakeven_roi": "1 / gross_margin",
     "acos": "ad_spend / sales",
     "refund_rate": "refund_amount / sales",
 }
@@ -220,6 +221,9 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
             "net_profit": None,
             "net_margin": None,
             "ad_roi": None,
+            "breakeven_roi": None,
+            "loss_making_ad_warning": False,
+            "ad_roi_status": "insufficient_data",
             "acos": None,
             "refund_rate": None,
             "missing_fields": [],
@@ -272,6 +276,20 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
 
     net_margin = ratio(net_profit, sales)
     ad_roi = ratio(sales, ad_spend)
+    if gross_margin is not None and gross_margin > Decimal("0"):
+        breakeven_roi = (Decimal("1") / gross_margin).quantize(
+            Decimal("0.000001"), rounding=ROUND_HALF_UP
+        )
+    else:
+        breakeven_roi = None
+
+    if ad_roi is not None and breakeven_roi is not None:
+        loss_making_ad_warning = ad_roi < breakeven_roi
+        ad_roi_status = "loss_making" if loss_making_ad_warning else "healthy"
+    else:
+        loss_making_ad_warning = False
+        ad_roi_status = "insufficient_data"
+
     acos = ratio(ad_spend, sales)
     refund_rate = ratio(refund_amount, sales)
 
@@ -301,6 +319,9 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
         "net_profit": net_profit,
         "net_margin": net_margin,
         "ad_roi": ad_roi,
+        "breakeven_roi": breakeven_roi,
+        "loss_making_ad_warning": loss_making_ad_warning,
+        "ad_roi_status": ad_roi_status,
         "acos": acos,
         "refund_rate": refund_rate,
         "missing_fields": missing_fields,

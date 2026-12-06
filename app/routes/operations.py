@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import csv
+from collections import defaultdict
 from datetime import date, datetime, timedelta
+from io import StringIO
 from typing import Literal
 from zipfile import BadZipFile
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -17,17 +19,57 @@ from app.db.models import DailyReport, StoreDaily
 from app.db.repository import (
     delete_daily_run_outputs,
     list_alerts,
+    list_finance_rows,
     list_metrics,
     update_alert_status,
     upsert_operating_rows,
 )
 from app.db.session import begin_immediate
 from app.deps import get_db
-from app.importers.tabular import MAX_UPLOAD_BYTES, read_operating_rows
+from app.importers.tabular import MAX_UPLOAD_BYTES, VALID_PLATFORMS, read_operating_rows
+from app.metrics.calculator import calculate_finance_metrics
 from app.services.competitors import SHANGHAI
 from app.services.daily_analysis import diagnose_daily_report, run_daily_analysis
 
 router = APIRouter(tags=["经营监控"])
+
+OPERATIONS_TEMPLATE_HEADERS = [
+    "日期",
+    "店铺",
+    "SKU",
+    "平台",
+    "销量",
+    "销售额",
+    "商品成本",
+    "推广费",
+    "平台佣金",
+    "物流费",
+    "退款金额",
+    "访客数",
+    "订单数",
+    "退款订单数",
+    "可售库存",
+    "评价摘要",
+]
+
+OPERATIONS_TEMPLATE_SAMPLE = [
+    "2026-03-01",
+    "示例旗舰店",
+    "SKU-DEMO-001",
+    "tmall",
+    "20",
+    "2000.00",
+    "800.00",
+    "300.00",
+    "100.00",
+    "60.00",
+    "80.00",
+    "500",
+    "22",
+    "1",
+    "150",
+    "示例评价：发货快包装完好",
+]
 
 
 class AlertStatusPatch(BaseModel):
@@ -59,6 +101,128 @@ def import_operations(
                 run_daily_analysis(db, day)
     db.commit()
     return {"rows": len(rows), "days": days}
+
+
+@router.get("/imports/operations/template")
+def download_operations_template(
+    _: UserInfo = Depends(get_current_user),
+):
+    buf = StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(OPERATIONS_TEMPLATE_HEADERS)
+    writer.writerow(OPERATIONS_TEMPLATE_SAMPLE)
+    payload = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="operations-template.csv"',
+        },
+    )
+
+
+@router.get("/operations/finance/overview")
+def finance_overview(
+    days: int = Query(30, ge=1, le=365),
+    platform: str | None = None,
+    store: str | None = None,
+    _: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    norm_platform = (platform or "").strip().lower() or None
+    if norm_platform is not None and norm_platform not in VALID_PLATFORMS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的平台：{platform}，仅支持 {', '.join(sorted(VALID_PLATFORMS))}",
+        )
+    norm_store = (store or "").strip() or None
+    try:
+        rows, available_platforms, date_range = list_finance_rows(
+            db, days=days, store=norm_store, platform=norm_platform
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    summary = calculate_finance_metrics(rows)
+
+    by_day = defaultdict(list)
+    by_platform = defaultdict(list)
+    for row in rows:
+        by_day[row.day].append(row)
+        plat_key = (row.platform or "unknown").strip().lower() or "unknown"
+        by_platform[plat_key].append(row)
+
+    daily = []
+    for day_key in sorted(by_day.keys()):
+        day_metrics = calculate_finance_metrics(by_day[day_key])
+        daily.append(
+            {
+                "date": day_key.isoformat(),
+                "row_count": day_metrics["row_count"],
+                "sales": day_metrics["sales"],
+                "product_cost": day_metrics["product_cost"],
+                "ad_spend": day_metrics["ad_spend"],
+                "platform_fee": day_metrics["platform_fee"],
+                "logistics_fee": day_metrics["logistics_fee"],
+                "refund_amount": day_metrics["refund_amount"],
+                "gross_profit": day_metrics["gross_profit"],
+                "gross_margin": day_metrics["gross_margin"],
+                "net_profit": day_metrics["net_profit"],
+                "net_margin": day_metrics["net_margin"],
+                "ad_roi": day_metrics["ad_roi"],
+                "breakeven_roi": day_metrics["breakeven_roi"],
+                "loss_making_ad_warning": day_metrics["loss_making_ad_warning"],
+                "ad_roi_status": day_metrics["ad_roi_status"],
+                "acos": day_metrics["acos"],
+                "refund_rate": day_metrics["refund_rate"],
+                "missing_fields": day_metrics["missing_fields"],
+                "is_complete": day_metrics["is_complete"],
+            }
+        )
+
+    platform_items = []
+    for plat_key in sorted(by_platform.keys()):
+        plat_metrics = calculate_finance_metrics(by_platform[plat_key])
+        platform_items.append(
+            {
+                "platform": plat_key,
+                "row_count": plat_metrics["row_count"],
+                "sales": plat_metrics["sales"],
+                "product_cost": plat_metrics["product_cost"],
+                "ad_spend": plat_metrics["ad_spend"],
+                "platform_fee": plat_metrics["platform_fee"],
+                "logistics_fee": plat_metrics["logistics_fee"],
+                "refund_amount": plat_metrics["refund_amount"],
+                "gross_profit": plat_metrics["gross_profit"],
+                "gross_margin": plat_metrics["gross_margin"],
+                "net_profit": plat_metrics["net_profit"],
+                "net_margin": plat_metrics["net_margin"],
+                "ad_roi": plat_metrics["ad_roi"],
+                "breakeven_roi": plat_metrics["breakeven_roi"],
+                "loss_making_ad_warning": plat_metrics["loss_making_ad_warning"],
+                "ad_roi_status": plat_metrics["ad_roi_status"],
+                "acos": plat_metrics["acos"],
+                "refund_rate": plat_metrics["refund_rate"],
+                "missing_fields": plat_metrics["missing_fields"],
+                "missing_row_counts": plat_metrics["missing_row_counts"],
+                "is_complete": plat_metrics["is_complete"],
+                "missing_notice": plat_metrics["missing_notice"],
+            }
+        )
+
+    return {
+        "summary": summary,
+        "daily": daily,
+        "by_platform": platform_items,
+        "available_platforms": available_platforms,
+        "filters": {
+            "days": days,
+            "platform": norm_platform,
+            "store": norm_store,
+            "start": date_range[0].isoformat() if date_range else None,
+            "end": date_range[1].isoformat() if date_range else None,
+        },
+    }
 
 
 @router.get("/reports/dates")

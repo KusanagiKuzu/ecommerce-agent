@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=9" />
+    <link rel="stylesheet" href="/static/workbench.css?v=10" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=13" type="module"></script>
+    <script src="/static/app.js?v=14" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -133,6 +133,43 @@
         <button id="sidebar-dismiss" type="button" aria-label="关闭导航" hidden></button>
 
         <div class="page is-visible" id="page-overview" data-panel="operations" aria-label="运营总览">
+          <section class="panel business-panel finance-dashboard-panel" aria-label="财务利润看板">
+            <div class="finance-dashboard-head">
+              <div class="section-heading">
+                <h2>财务利润与保本 ROI 看板</h2>
+                <p class="hint">按平台汇总最近 30 天确定性财务指标，缺失成本/费用字段将明确提示且不按 0 估算。</p>
+              </div>
+              <div class="finance-toolbar">
+                <label class="field finance-filter-field" for="finance-platform-filter">
+                  <span>平台筛选</span>
+                  <select id="finance-platform-filter" aria-label="财务看板平台筛选">
+                    <option value="">全部平台</option>
+                    <option value="tmall">天猫 (tmall)</option>
+                    <option value="taobao">淘宝 (taobao)</option>
+                    <option value="jd">京东 (jd)</option>
+                    <option value="pdd">拼多多 (pdd)</option>
+                    <option value="douyin">抖音 (douyin)</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div id="finance-warning-banner" class="finance-warning-banner" role="alert" hidden></div>
+            <div id="finance-notice-banner" class="finance-notice-banner" hidden></div>
+            <div id="finance-kpi-grid" class="finance-kpi-grid" aria-live="polite"></div>
+            <div class="finance-trend-section">
+              <div class="finance-trend-header">
+                <h3>营收-利润-广告费趋势</h3>
+                <div class="finance-chart-legend" aria-label="图表图例">
+                  <span class="legend-item legend-sales"><i aria-hidden="true"></i>销售额</span>
+                  <span class="legend-item legend-gross"><i aria-hidden="true"></i>毛利</span>
+                  <span class="legend-item legend-net"><i aria-hidden="true"></i>净利</span>
+                  <span class="legend-item legend-ad"><i aria-hidden="true"></i>广告费</span>
+                </div>
+              </div>
+              <div id="finance-trend-chart" class="finance-chart-wrap" aria-live="polite"></div>
+            </div>
+          </section>
+
           <section class="summary-grid" aria-label="经营摘要">
             <article class="metric-tile tile-risk">
               <div class="tile-icon"><svg class="ui-icon" width="24" height="24" aria-hidden="true"><use href="/static/icons.svg#alert"></use></svg></div>

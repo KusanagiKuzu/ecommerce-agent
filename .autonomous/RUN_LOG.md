@@ -164,3 +164,15 @@
   - `tests/test_static_design_system.py`: 新增 5 个静态资源完整性与主题契约离线单测
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；77/77 离线单测在 `25.290s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P2-S5`（满足自动续推门禁，继续推进本轮第 2 个切片）
+
+
+## [RUN-010 / Slice 2] 2026-12-07 02:05 (Asia/Shanghai) — Slice P2-S5
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/metrics/calculator.py` & `app/agents/tools.py`: `calculate_finance_metrics` 新增确定性 `Decimal` `breakeven_roi`（`1 / gross_margin`）、`loss_making_ad_warning`（`ad_roi < breakeven_roi`）与 `ad_roi_status`；`FINANCE_FORMULAS` 与 `_build_finance_report` 透传新字段
+  - `app/db/repository.py` & `app/routes/operations.py`: 新增 `list_finance_rows`、`GET /operations/finance/overview`（汇总、按日升序趋势、按平台汇总及非法平台 400 校验）与 `GET /imports/operations/template`（UTF-8 BOM CSV 含 `平台` 与 6 个财务列及示例行）
+  - `app/static/index.html` & `app/static/app.js` & `app/static/workbench.css`: `#page-overview` 新增 `#finance-platform-filter`、`#finance-warning-banner`、`#finance-notice-banner`、`#finance-kpi-grid`（`tabular-nums`，缺失明确标注而非假 `0`）、原生 `document.createElementNS` SVG `#finance-trend-chart`；`#download-template` 接入 `/imports/operations/template`；递增 `workbench.css?v=10`、`app.js?v=14`
+  - `tests/test_finance_tools.py` & `tests/test_static_design_system.py` & `tests/test_operations_finance.py`: 扩充并新增财务接口、模板下载、保本 ROI 与 SVG/XSS 契约离线单测
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；82/82 离线单测在 `27.289s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P2-S6`（满足自动续推门禁，继续推进本轮第 3 个切片）

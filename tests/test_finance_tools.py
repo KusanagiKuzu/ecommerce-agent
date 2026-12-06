@@ -13,7 +13,7 @@ from app.agents.tools import LOCAL_TOOLS, ChatTools, create_chat_tools, tool_sch
 from app.db.models import Base, StoreDaily
 from app.db.session import build_session_factory
 from app.integrations.mcp_client import McpError
-from app.metrics.calculator import calculate_finance_metrics
+from app.metrics.calculator import FINANCE_FORMULAS, calculate_finance_metrics
 
 
 class _DummyLLM:
@@ -89,10 +89,15 @@ class TestFinanceMetricsAndTools(unittest.TestCase):
         self.assertEqual(summary["net_profit"], Decimal("330.00"))
         self.assertEqual(summary["net_margin"], Decimal("0.220000"))
         self.assertEqual(summary["ad_roi"], Decimal("5.000000"))
+        self.assertEqual(summary["breakeven_roi"], Decimal("2.000000"))
+        self.assertFalse(summary["loss_making_ad_warning"])
+        self.assertEqual(summary["ad_roi_status"], "healthy")
         self.assertEqual(summary["acos"], Decimal("0.200000"))
         self.assertEqual(summary["refund_rate"], Decimal("0.100000"))
         self.assertIn("gross_profit", summary["formulas"])
         self.assertIn("net_profit", summary["formulas"])
+        self.assertIn("breakeven_roi", summary["formulas"])
+        self.assertIn("breakeven_roi", FINANCE_FORMULAS)
         self.assertEqual(len(result["daily"]), 2)
         self.assertEqual(len(result["by_platform"]), 1)
         self.assertEqual(result["by_platform"][0]["platform"], "tmall")
@@ -170,6 +175,9 @@ class TestFinanceMetricsAndTools(unittest.TestCase):
         self.assertIsNone(metrics["net_profit"])
         self.assertIsNone(metrics["net_margin"])
         self.assertEqual(metrics["ad_roi"], Decimal("4.000000"))
+        self.assertIsNone(metrics["breakeven_roi"])
+        self.assertFalse(metrics["loss_making_ad_warning"])
+        self.assertEqual(metrics["ad_roi_status"], "insufficient_data")
         self.assertEqual(metrics["acos"], Decimal("0.250000"))
         self.assertEqual(metrics["refund_rate"], Decimal("0.100000"))
         self.assertIsNotNone(metrics["missing_notice"])
@@ -279,10 +287,13 @@ class TestFinanceMetricsAndTools(unittest.TestCase):
             "net_profit",
             "net_margin",
             "ad_roi",
+            "breakeven_roi",
             "acos",
             "refund_rate",
         ):
             self.assertIsNone(empty_metrics[key])
+        self.assertFalse(empty_metrics["loss_making_ad_warning"])
+        self.assertEqual(empty_metrics["ad_roi_status"], "insufficient_data")
         self.assertTrue(empty_metrics["missing_notice"])
 
         res = self.tools.query_finance(store="不存在的店铺", days=14, platform="taobao")
@@ -301,6 +312,101 @@ class TestFinanceMetricsAndTools(unittest.TestCase):
             graph._execute_local("query_finance", json.dumps({"store": "不存在的店铺"}))
         )
         self.assertTrue(is_evidence)
+
+    def test_breakeven_roi_precision_and_loss_making_warning_boundaries(self) -> None:
+        """校验 breakeven_roi 精确计算、gross_margin<=0 返回 None、亏本投放预警边界及工具透传。"""
+        # 1) 精确 ROUND_HALF_UP：sales=1000, refund=160, product_cost=600 -> gross_profit=240, gross_margin=0.240000
+        # breakeven_roi = 1 / 0.24 = 4.1666666... -> 4.166667
+        # ad_spend=300 -> ad_roi = 1000 / 300 = 3.333333 < 4.166667 -> loss_making_ad_warning=True
+        loss_row = StoreDaily(
+            day=date(2026, 3, 20),
+            store="测试店",
+            sku="SKU-LOSS",
+            platform="tmall",
+            sales=Decimal("1000.00"),
+            product_cost=Decimal("600.00"),
+            ad_spend=Decimal("300.00"),
+            platform_fee=Decimal("50.00"),
+            logistics_fee=Decimal("20.00"),
+            refund_amount=Decimal("160.00"),
+        )
+        loss_metrics = calculate_finance_metrics([loss_row])
+        self.assertEqual(loss_metrics["gross_margin"], Decimal("0.240000"))
+        self.assertEqual(loss_metrics["breakeven_roi"], Decimal("4.166667"))
+        self.assertEqual(loss_metrics["ad_roi"], Decimal("3.333333"))
+        self.assertTrue(loss_metrics["loss_making_ad_warning"])
+        self.assertEqual(loss_metrics["ad_roi_status"], "loss_making")
+
+        # 2) 恰好保本边界：ad_roi == breakeven_roi (2.000000) -> 不触发亏本预警
+        even_row = StoreDaily(
+            day=date(2026, 3, 21),
+            store="测试店",
+            sku="SKU-EVEN",
+            platform="jd",
+            sales=Decimal("1000.00"),
+            product_cost=Decimal("400.00"),
+            ad_spend=Decimal("500.00"),
+            platform_fee=Decimal("30.00"),
+            logistics_fee=Decimal("20.00"),
+            refund_amount=Decimal("100.00"),
+        )
+        even_metrics = calculate_finance_metrics([even_row])
+        self.assertEqual(even_metrics["gross_margin"], Decimal("0.500000"))
+        self.assertEqual(even_metrics["breakeven_roi"], Decimal("2.000000"))
+        self.assertEqual(even_metrics["ad_roi"], Decimal("2.000000"))
+        self.assertFalse(even_metrics["loss_making_ad_warning"])
+        self.assertEqual(even_metrics["ad_roi_status"], "healthy")
+
+        # 3) gross_margin <= 0 时 breakeven_roi 为 None，不触发亏本预警，状态为 insufficient_data
+        zero_margin_row = StoreDaily(
+            day=date(2026, 3, 22),
+            store="测试店",
+            sku="SKU-NEG",
+            platform="pdd",
+            sales=Decimal("1000.00"),
+            product_cost=Decimal("900.00"),
+            ad_spend=Decimal("100.00"),
+            platform_fee=Decimal("20.00"),
+            logistics_fee=Decimal("10.00"),
+            refund_amount=Decimal("200.00"),
+        )
+        neg_metrics = calculate_finance_metrics([zero_margin_row])
+        self.assertLess(neg_metrics["gross_margin"], Decimal("0"))
+        self.assertIsNone(neg_metrics["breakeven_roi"])
+        self.assertFalse(neg_metrics["loss_making_ad_warning"])
+        self.assertEqual(neg_metrics["ad_roi_status"], "insufficient_data")
+
+        # 4) ad_spend == 0 时 ad_roi 为 None，不触发亏本预警，状态为 insufficient_data
+        zero_ad_row = StoreDaily(
+            day=date(2026, 3, 23),
+            store="测试店",
+            sku="SKU-NOAD",
+            platform="taobao",
+            sales=Decimal("1000.00"),
+            product_cost=Decimal("400.00"),
+            ad_spend=Decimal("0.00"),
+            platform_fee=Decimal("20.00"),
+            logistics_fee=Decimal("10.00"),
+            refund_amount=Decimal("50.00"),
+        )
+        zero_ad_metrics = calculate_finance_metrics([zero_ad_row])
+        self.assertIsNone(zero_ad_metrics["ad_roi"])
+        self.assertIsNotNone(zero_ad_metrics["breakeven_roi"])
+        self.assertFalse(zero_ad_metrics["loss_making_ad_warning"])
+        self.assertEqual(zero_ad_metrics["ad_roi_status"], "insufficient_data")
+
+        # 5) _build_finance_report 透传新字段到 summary / daily / by_platform
+        self._insert_rows([loss_row])
+        report = self.tools.query_finance(store="测试店", sku="SKU-LOSS", days=7)
+        self.assertEqual(report["summary"]["breakeven_roi"], Decimal("4.166667"))
+        self.assertTrue(report["summary"]["loss_making_ad_warning"])
+        self.assertEqual(report["summary"]["ad_roi_status"], "loss_making")
+        self.assertEqual(report["daily"][0]["breakeven_roi"], Decimal("4.166667"))
+        self.assertTrue(report["daily"][0]["loss_making_ad_warning"])
+        self.assertEqual(report["daily"][0]["ad_roi_status"], "loss_making")
+        self.assertEqual(report["by_platform"][0]["breakeven_roi"], Decimal("4.166667"))
+        self.assertTrue(report["by_platform"][0]["loss_making_ad_warning"])
+        self.assertEqual(report["by_platform"][0]["ad_roi_status"], "loss_making")
 
 
 if __name__ == "__main__":

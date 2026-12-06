@@ -131,8 +131,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=9', self.index_html)
-        self.assertIn('/static/app.js?v=13', self.index_html)
+        self.assertIn('/static/workbench.css?v=10', self.index_html)
+        self.assertIn('/static/app.js?v=14', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -173,6 +173,57 @@ class StaticDesignSystemTests(unittest.TestCase):
         scroll_block = scroll_match.group(1)
         self.assertIn("overflow-x: auto", scroll_block)
         self.assertIn("max-width: 100%", scroll_block)
+
+    def test_overview_finance_dashboard_hooks_and_svg_contracts(self) -> None:
+        inspector = _parse_html("index.html")
+        overview_node = _find_by_id(inspector, "page-overview")
+        self.assertIsNotNone(overview_node, "Missing #page-overview")
+
+        for preserved_id in (
+            "daily-form",
+            "operations-upload",
+            "download-template",
+            "daily-output",
+            "daily-diagnosis",
+            "daily-reset",
+            "daily-diagnose",
+            "daily-date",
+        ):
+            self.assertIsNotNone(_find_by_id(inspector, preserved_id), f"Missing #{preserved_id}")
+
+        self.assertTrue(
+            any(node["attrs"].get("data-tile") for node in inspector.elements),
+            "Missing [data-tile] metric hooks",
+        )
+
+        for finance_id in (
+            "finance-platform-filter",
+            "finance-warning-banner",
+            "finance-kpi-grid",
+            "finance-trend-chart",
+        ):
+            node = _find_by_id(inspector, finance_id)
+            self.assertIsNotNone(node, f"Missing #{finance_id}")
+            self.assertTrue(
+                any(anc.get("id") == "page-overview" for anc in node["ancestors"]),
+                f"#{finance_id} must live inside #page-overview",
+            )
+
+        self.assertIn("/operations/finance/overview", self.app_js)
+        self.assertIn("/imports/operations/template", self.app_js)
+        self.assertIn('document.createElementNS("http://www.w3.org/2000/svg"', self.app_js)
+        self.assertIn("字段缺失", self.app_js)
+        self.assertIn("数据未录入", self.app_js)
+        self.assertIn("loss_making_ad_warning", self.app_js)
+        self.assertIn("breakeven_roi", self.app_js)
+
+        for selector in (
+            ".finance-warning-banner",
+            ".finance-kpi-grid",
+            ".finance-kpi-value",
+            ".finance-chart-svg",
+        ):
+            self.assertIn(selector, self.workbench_css)
 
 
 if __name__ == "__main__":

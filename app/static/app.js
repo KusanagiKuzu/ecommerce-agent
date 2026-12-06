@@ -1191,11 +1191,420 @@ async function loadDaily() {
   }
 }
 
+const financePlatformFilter = $("#finance-platform-filter");
+const financeWarningBanner = $("#finance-warning-banner");
+const financeNoticeBanner = $("#finance-notice-banner");
+const financeKpiGrid = $("#finance-kpi-grid");
+const financeTrendChart = $("#finance-trend-chart");
+let financeRevision = 0;
+
+function formatFinanceMoney(value) {
+  if (value == null) return null;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  return `¥${num.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function formatFinanceRoi(value) {
+  if (value == null) return null;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return null;
+  return num.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+function financeMissingLabel(summary, deps = []) {
+  if (!summary || !summary.row_count) return "数据未录入";
+  const missing = Array.isArray(summary.missing_fields) ? summary.missing_fields : [];
+  if (deps.some(field => missing.includes(field))) return "字段缺失";
+  return "数据未录入";
+}
+
+function createFinanceKpiCard({ label, valueText, subText, isMissing = false, tone = "" }) {
+  const card = el("article", null, { class: `finance-kpi-card${tone ? ` is-${tone}` : ""}` });
+  const titleNode = el("span", label, { class: "finance-kpi-label" });
+  const valueNode = el("strong", valueText, {
+    class: `finance-kpi-value${isMissing ? " is-missing" : ""}`,
+  });
+  const subNode = el("small", subText, { class: "finance-kpi-sub" });
+  card.append(titleNode, valueNode, subNode);
+  return card;
+}
+
+function renderFinanceWarning(summary) {
+  if (!financeWarningBanner) return;
+  if (summary?.loss_making_ad_warning === true && summary.ad_roi != null && summary.breakeven_roi != null) {
+    financeWarningBanner.hidden = false;
+    const badge = el("span", "亏本投放预警", { class: "badge-pill high" });
+    const message = el(
+      "span",
+      `当前推广 ROI（${formatFinanceRoi(summary.ad_roi)}）低于保本 ROI（${formatFinanceRoi(summary.breakeven_roi)}），广告投放处于亏损区间，建议及时核查投放计划或毛利结构。`,
+    );
+    financeWarningBanner.replaceChildren(badge, message);
+  } else {
+    financeWarningBanner.hidden = true;
+    financeWarningBanner.replaceChildren();
+  }
+}
+
+function renderFinanceNotice(summary) {
+  if (!financeNoticeBanner) return;
+  if (summary?.missing_notice) {
+    financeNoticeBanner.hidden = false;
+    financeNoticeBanner.replaceChildren(
+      el("span", "反幻觉校验提示", { class: "badge-pill warn" }),
+      el("span", summary.missing_notice),
+    );
+  } else {
+    financeNoticeBanner.hidden = true;
+    financeNoticeBanner.replaceChildren();
+  }
+}
+
+function renderFinanceKpis(summary) {
+  if (!financeKpiGrid) return;
+  const salesText = formatFinanceMoney(summary?.sales);
+  const grossProfitText = formatFinanceMoney(summary?.gross_profit);
+  const netProfitText = formatFinanceMoney(summary?.net_profit);
+  const adSpendText = formatFinanceMoney(summary?.ad_spend);
+  const adRoiText = formatFinanceRoi(summary?.ad_roi);
+  const breakevenRoiText = formatFinanceRoi(summary?.breakeven_roi);
+  const refundAmountText = formatFinanceMoney(summary?.refund_amount);
+
+  const salesMissing = financeMissingLabel(summary, ["sales"]);
+  const grossDeps = ["sales", "refund_amount", "product_cost"];
+  const grossMissing = financeMissingLabel(summary, grossDeps);
+  const netDeps = ["sales", "refund_amount", "product_cost", "ad_spend", "platform_fee", "logistics_fee"];
+  const netMissing = financeMissingLabel(summary, netDeps);
+  const adZero = summary?.ad_spend != null && Number(summary.ad_spend) === 0;
+  const adRoiMissing = adZero ? "推广费为 0" : financeMissingLabel(summary, ["sales", "ad_spend"]);
+  const negativeGrossMargin = summary?.gross_margin != null && Number(summary.gross_margin) <= 0;
+  const breakevenMissing = negativeGrossMargin ? "毛利率 ≤ 0" : financeMissingLabel(summary, grossDeps);
+  const refundMissing = financeMissingLabel(summary, ["refund_amount"]);
+
+  let roiStatusText = "状态：数据不足（暂不判定）";
+  let breakevenTone = "";
+  if (summary?.ad_roi_status === "loss_making") {
+    roiStatusText = "状态：亏本投放预警";
+    breakevenTone = "danger";
+  } else if (summary?.ad_roi_status === "healthy") {
+    roiStatusText = "状态：投放健康达标";
+    breakevenTone = "success";
+  }
+
+  const cards = [
+    createFinanceKpiCard({
+      label: "销售额",
+      valueText: salesText ?? salesMissing,
+      subText: summary?.row_count ? `统计 ${fmt(summary.row_count)} 条经营记录` : "请先导入经营表",
+      isMissing: salesText == null,
+    }),
+    createFinanceKpiCard({
+      label: "毛利 / 毛利率",
+      valueText: grossProfitText ?? grossMissing,
+      subText: summary?.gross_margin != null ? `毛利率 ${pct(summary.gross_margin)}` : `毛利率：${grossMissing}`,
+      isMissing: grossProfitText == null,
+    }),
+    createFinanceKpiCard({
+      label: "净利 / 净利率",
+      valueText: netProfitText ?? netMissing,
+      subText: summary?.net_margin != null ? `净利率 ${pct(summary.net_margin)}` : `净利率：${netMissing}`,
+      isMissing: netProfitText == null,
+      tone: summary?.net_profit != null && Number(summary.net_profit) < 0 ? "danger" : "",
+    }),
+    createFinanceKpiCard({
+      label: "推广费与推广 ROI",
+      valueText: adRoiText ?? adRoiMissing,
+      subText: adSpendText != null ? `推广费 ${adSpendText}` : `推广费：${financeMissingLabel(summary, ["ad_spend"])}`,
+      isMissing: adRoiText == null && !adZero,
+      tone: summary?.loss_making_ad_warning ? "danger" : "",
+    }),
+    createFinanceKpiCard({
+      label: "保本 ROI",
+      valueText: breakevenRoiText ?? breakevenMissing,
+      subText: roiStatusText,
+      isMissing: breakevenRoiText == null && !negativeGrossMargin,
+      tone: breakevenTone,
+    }),
+    createFinanceKpiCard({
+      label: "退款金额 / 退款损耗率",
+      valueText: refundAmountText ?? refundMissing,
+      subText: summary?.refund_rate != null ? `退款损耗率 ${pct(summary.refund_rate)}` : `退款损耗率：${financeMissingLabel(summary, ["sales", "refund_amount"])}`,
+      isMissing: refundAmountText == null,
+    }),
+  ];
+
+  financeKpiGrid.replaceChildren(...cards);
+}
+
+function createSvgElement(tag, attrs = {}, text = null) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, val] of Object.entries(attrs)) {
+    node.setAttribute(key, String(val));
+  }
+  if (text != null) node.textContent = String(text);
+  return node;
+}
+
+function formatAxisMoney(val) {
+  const abs = Math.abs(val);
+  if (abs >= 10000) return `${(val / 10000).toFixed(1)}万`;
+  return Math.round(val).toLocaleString("zh-CN");
+}
+
+function formatDayReadout(day) {
+  const sales = formatFinanceMoney(day.sales) ?? "字段缺失";
+  const gross = formatFinanceMoney(day.gross_profit) ?? "字段缺失";
+  const net = formatFinanceMoney(day.net_profit) ?? "字段缺失";
+  const ad = formatFinanceMoney(day.ad_spend) ?? "字段缺失";
+  const roi = formatFinanceRoi(day.ad_roi) ?? (day.ad_spend != null && Number(day.ad_spend) === 0 ? "推广费为 0" : "字段缺失");
+  const beRoi = formatFinanceRoi(day.breakeven_roi) ?? "字段缺失";
+  const warn = day.loss_making_ad_warning ? " · 亏本投放预警" : "";
+  return `${day.date} | 销售额 ${sales} | 毛利 ${gross} | 净利 ${net} | 广告费 ${ad} | 推广ROI ${roi} / 保本ROI ${beRoi}${warn}`;
+}
+
+function renderFinanceTrendChart(daily) {
+  if (!financeTrendChart) return;
+  if (!Array.isArray(daily) || !daily.length) {
+    financeTrendChart.replaceChildren(empty("暂无可绘制的财务趋势数据，请先导入包含销售额、成本或推广费的经营表。"));
+    return;
+  }
+
+  const metricKeys = ["sales", "gross_profit", "net_profit", "ad_spend"];
+  const values = [];
+  for (const day of daily) {
+    for (const key of metricKeys) {
+      if (day[key] != null && Number.isFinite(Number(day[key]))) {
+        values.push(Number(day[key]));
+      }
+    }
+  }
+  if (!values.length) {
+    financeTrendChart.replaceChildren(empty("当前周期财务字段缺失，无法绘制趋势图，请先补齐导入对应明细。"));
+    return;
+  }
+
+  const rawMin = Math.min(0, ...values);
+  const rawMax = Math.max(0, ...values);
+  const span = Math.max(rawMax - rawMin, 100);
+  const minVal = rawMin < 0 ? rawMin - span * 0.1 : 0;
+  const maxVal = rawMax + span * 0.1;
+  const valueRange = Math.max(maxVal - minVal, 1);
+
+  const width = 760;
+  const height = 250;
+  const pad = { top: 18, right: 20, bottom: 38, left: 66 };
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+  const yOf = val => pad.top + ((maxVal - val) / valueRange) * plotH;
+  const zeroY = yOf(0);
+
+  const svg = createSvgElement("svg", {
+    class: "finance-chart-svg",
+    viewBox: `0 0 ${width} ${height}`,
+    role: "img",
+    "aria-label": "营收、毛利、净利与广告费日趋势图",
+  });
+
+  const gridGroup = createSvgElement("g", { class: "finance-chart-grid" });
+  const tickCount = 4;
+  for (let t = 0; t <= tickCount; t++) {
+    const val = minVal + (valueRange * t) / tickCount;
+    const y = yOf(val);
+    gridGroup.append(
+      createSvgElement("line", {
+        x1: pad.left,
+        y1: y.toFixed(2),
+        x2: width - pad.right,
+        y2: y.toFixed(2),
+        stroke: "var(--app-line)",
+        "stroke-dasharray": t === 0 ? "none" : "3 3",
+      }),
+      createSvgElement(
+        "text",
+        {
+          x: pad.left - 8,
+          y: (y + 4).toFixed(2),
+          "text-anchor": "end",
+          fill: "var(--app-muted)",
+          "font-size": "11",
+        },
+        formatAxisMoney(val),
+      ),
+    );
+  }
+  if (minVal < 0) {
+    gridGroup.append(
+      createSvgElement("line", {
+        x1: pad.left,
+        y1: zeroY.toFixed(2),
+        x2: width - pad.right,
+        y2: zeroY.toFixed(2),
+        stroke: "var(--app-control)",
+        "stroke-width": "1.2",
+      }),
+    );
+  }
+  svg.append(gridGroup);
+
+  const slotW = plotW / daily.length;
+  const barW = Math.min(26, Math.max(6, slotW * 0.44));
+  const barsGroup = createSvgElement("g", { class: "finance-chart-bars" });
+  const xPoints = daily.map((_, idx) => pad.left + slotW * (idx + 0.5));
+
+  daily.forEach((day, idx) => {
+    if (day.sales == null || !Number.isFinite(Number(day.sales))) return;
+    const val = Number(day.sales);
+    const valY = yOf(val);
+    const topY = Math.min(zeroY, valY);
+    const rectH = Math.max(2, Math.abs(zeroY - valY));
+    barsGroup.append(
+      createSvgElement("rect", {
+        x: (xPoints[idx] - barW / 2).toFixed(2),
+        y: topY.toFixed(2),
+        width: barW.toFixed(2),
+        height: rectH.toFixed(2),
+        rx: "3",
+        fill: "var(--app-primary)",
+        "fill-opacity": "0.24",
+        stroke: "var(--app-primary)",
+        "stroke-opacity": "0.55",
+      }),
+    );
+  });
+  svg.append(barsGroup);
+
+  const lineConfigs = [
+    { key: "gross_profit", color: "var(--app-success)", label: "毛利" },
+    { key: "net_profit", color: "var(--app-info)", label: "净利" },
+    { key: "ad_spend", color: "var(--app-warning)", label: "广告费" },
+  ];
+
+  const linesGroup = createSvgElement("g", { class: "finance-chart-lines" });
+  for (const series of lineConfigs) {
+    let segment = [];
+    const flushSegment = () => {
+      if (segment.length >= 2) {
+        linesGroup.append(
+          createSvgElement("polyline", {
+            fill: "none",
+            stroke: series.color,
+            "stroke-width": "2.2",
+            "stroke-linecap": "round",
+            "stroke-linejoin": "round",
+            points: segment.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" "),
+          }),
+        );
+      }
+      segment = [];
+    };
+
+    daily.forEach((day, idx) => {
+      const raw = day[series.key];
+      if (raw == null || !Number.isFinite(Number(raw))) {
+        flushSegment();
+        return;
+      }
+      const cx = xPoints[idx];
+      const cy = yOf(Number(raw));
+      segment.push([cx, cy]);
+    });
+    flushSegment();
+
+    daily.forEach((day, idx) => {
+      const raw = day[series.key];
+      if (raw == null || !Number.isFinite(Number(raw))) return;
+      linesGroup.append(
+        createSvgElement("circle", {
+          cx: xPoints[idx].toFixed(2),
+          cy: yOf(Number(raw)).toFixed(2),
+          r: "3.5",
+          fill: series.color,
+          stroke: "var(--surface)",
+          "stroke-width": "1.5",
+        }),
+      );
+    });
+  }
+  svg.append(linesGroup);
+
+  const xStep = Math.max(1, Math.ceil(daily.length / 7));
+  const labelsGroup = createSvgElement("g", { class: "finance-chart-labels" });
+  daily.forEach((day, idx) => {
+    if (idx % xStep !== 0 && idx !== daily.length - 1) return;
+    labelsGroup.append(
+      createSvgElement(
+        "text",
+        {
+          x: xPoints[idx].toFixed(2),
+          y: height - 12,
+          "text-anchor": "middle",
+          fill: "var(--app-muted)",
+          "font-size": "11",
+        },
+        day.date.slice(5),
+      ),
+    );
+  });
+  svg.append(labelsGroup);
+
+  const readout = el("div", formatDayReadout(daily[daily.length - 1]), {
+    class: "finance-chart-readout",
+    "aria-live": "polite",
+  });
+  const hitGroup = createSvgElement("g", { class: "finance-chart-hits" });
+  daily.forEach((day, idx) => {
+    const summaryLine = formatDayReadout(day);
+    const hit = createSvgElement("rect", {
+      x: (pad.left + slotW * idx).toFixed(2),
+      y: pad.top,
+      width: slotW.toFixed(2),
+      height: plotH,
+      fill: "transparent",
+      tabindex: "0",
+      role: "button",
+      "aria-label": summaryLine,
+      class: "finance-chart-hit",
+    });
+    hit.append(createSvgElement("title", {}, summaryLine));
+    const show = () => { readout.textContent = summaryLine; };
+    hit.addEventListener("mouseenter", show);
+    hit.addEventListener("focus", show);
+    hitGroup.append(hit);
+  });
+  svg.append(hitGroup);
+
+  financeTrendChart.replaceChildren(svg, readout);
+}
+
+async function loadFinanceOverview() {
+  if (!financeKpiGrid) return;
+  const ticket = ++financeRevision;
+  const selectedPlatform = financePlatformFilter?.value || "";
+  const params = new URLSearchParams({ days: "30" });
+  if (selectedPlatform) params.set("platform", selectedPlatform);
+  try {
+    const data = await api(`/operations/finance/overview?${params.toString()}`);
+    if (ticket !== financeRevision) return;
+    renderFinanceWarning(data.summary);
+    renderFinanceNotice(data.summary);
+    renderFinanceKpis(data.summary);
+    renderFinanceTrendChart(data.daily);
+  } catch (error) {
+    if (ticket !== financeRevision) return;
+    renderFinanceWarning(null);
+    renderFinanceNotice(null);
+    financeKpiGrid.replaceChildren(el("p", error.message, { class: "error-text" }));
+    if (financeTrendChart) financeTrendChart.replaceChildren();
+  }
+}
+
 async function loadDates() {
   const days = await api("/reports/dates");
   options(daySelect, days.map(day => [day, day]), days.length ? undefined : "暂无经营日期");
-  await loadDaily();
+  await Promise.all([loadDaily(), loadFinanceOverview()]);
 }
+
+financePlatformFilter?.addEventListener("change", () => void loadFinanceOverview());
 
 submit($("#operations-upload"), async form => {
   const data = await api("/imports/operations", "POST", new FormData(form));
@@ -1203,8 +1612,34 @@ submit($("#operations-upload"), async form => {
   await loadDates();
   return `已导入 ${fmt(data.rows)} 条商品经营数据，涉及 ${data.days.length} 天。`;
 });
-$("#download-template").addEventListener("click", () => download("经营表模板.csv",
-  "\uFEFF日期,店铺,SKU,销量,销售额,访客数,订单数,退款订单数,可售库存,评价摘要\r\n", "text/csv;charset=utf-8"));
+$("#download-template").addEventListener("click", () => {
+  void busy($("#operations-upload"), $("#download-template"), async () => {
+    const token = localStorage.getItem("access_token");
+    const response = await fetch("/imports/operations/template", {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (response.status === 401) {
+      for (const key of ["access_token", "username", "display_name", "role"]) {
+        localStorage.removeItem(key);
+      }
+      if (window.location.pathname !== "/login") {
+        const target = window.location.pathname + window.location.search + window.location.hash;
+        window.location.replace(`/login?redirect=${encodeURIComponent(target || "/")}`);
+      }
+      throw new Error("登录状态已失效，请重新登录");
+    }
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(typeof body?.detail === "string" ? body.detail : `模板下载失败（${response.status}）`);
+    }
+    const blob = await response.blob();
+    const href = URL.createObjectURL(blob);
+    const link = el("a", null, { href, download: "operations-template.csv" });
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(href), 1000);
+    return "已下载标准经营表模板（含平台与财务列）。";
+  });
+});
 daySelect.addEventListener("change", () => void loadDaily());
 submit($("#daily-form"), async () => {
   const day = daySelect.value;

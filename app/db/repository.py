@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import AlertTask, DailyReport, SkuMetricsDaily, StoreDaily, utc_now
 from app.db.session import dialect_insert
+from app.importers.tabular import VALID_PLATFORMS
 from app.reports.director import build_director_report
 
 VALID_ALERT_STATUSES = {"pending", "processing", "done", "reviewed", "ignored"}
@@ -43,6 +44,52 @@ def operating_rows(db: Session, start: date, end: date) -> list[StoreDaily]:
             .order_by(StoreDaily.day, StoreDaily.id)
         ).all()
     )
+
+
+def list_finance_rows(
+    db: Session,
+    *,
+    days: int = 30,
+    store: str | None = None,
+    platform: str | None = None,
+) -> tuple[list[StoreDaily], list[str], tuple[date, date] | None]:
+    """按周期、店铺与平台筛选 StoreDaily 记录，返回记录列表、可用平台与起止日期。"""
+    norm_store = str(store or "").strip() or None
+    norm_platform = str(platform or "").strip().lower() or None
+    if norm_platform is not None and norm_platform not in VALID_PLATFORMS:
+        raise ValueError(
+            f"不支持的平台筛选：{platform}，仅支持 {', '.join(sorted(VALID_PLATFORMS))}"
+        )
+
+    avail_stmt = (
+        select(func.lower(StoreDaily.platform))
+        .where(StoreDaily.platform.is_not(None), StoreDaily.platform != "")
+        .distinct()
+    )
+    if norm_store:
+        avail_stmt = avail_stmt.where(StoreDaily.store == norm_store)
+    available_platforms = sorted(
+        {str(item).strip().lower() for item in db.scalars(avail_stmt).all() if item}
+    )
+
+    stmt = select(StoreDaily)
+    if norm_store:
+        stmt = stmt.where(StoreDaily.store == norm_store)
+    if norm_platform:
+        stmt = stmt.where(func.lower(StoreDaily.platform) == norm_platform)
+
+    end = db.scalar(stmt.with_only_columns(func.max(StoreDaily.day)))
+    if end is None:
+        return [], available_platforms, None
+    start = end - timedelta(days=days - 1)
+    rows = list(
+        db.scalars(
+            stmt.where(StoreDaily.day.between(start, end)).order_by(
+                StoreDaily.day, StoreDaily.id
+            )
+        ).all()
+    )
+    return rows, available_platforms, (start, end)
 
 
 def replace_metrics(db: Session, run_date: date, metrics: list[dict[str, Any]]) -> None:

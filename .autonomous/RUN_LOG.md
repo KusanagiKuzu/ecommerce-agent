@@ -140,3 +140,15 @@
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；66/66 离线单测在 `25.183s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Avoidance Tip**: LangGraph 节点抛 `asyncio.CancelledError` 会被包装为继承自 `Exception` 的 `langgraph.errors.NodeCancelledError`；且 `/chat/history` 默认过滤 `role == "tool"` 记录，测试校验截断/撤回 ID 列表需直接查数据库 `ConversationMessage`。
 - **Next**: `P2-S3`（满足自动续推门禁，继续推进本轮第 3 个切片）
+
+## [RUN-009 / Slice 3] 2026-12-07 00:57 (Asia/Shanghai) — Slice P2-S3
+- **Status**: SUCCESS（达到单轮 `max_slices_per_run=3` 上限，本轮圆满收尾）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 含 1 轮审查意见定向修复) -> `qa-verifier` (flash) -> `code-reviewer` (flash, 首轮 `CHANGES_REQUESTED` -> 复核 `APPROVED`)
+- **Changes**:
+  - `app/static/ui.js`: `chatRequest(data, onEvent, options = {})` 透传 `AbortController` `signal` 并确保取消时抛出 `AbortError`
+  - `app/static/app.js`: 新增独立流式状态机与「停止生成」按钮态（保留已生成文本并安全 `markdownToHtml` 渲染）；每轮增加「撤回 / 编辑重发 / 重新生成 / 一键复制 Markdown」操作；新增可折叠 `<details class="chat-tool-trace">` 工具执行轨迹卡片（`cache_hit` / `credits_used` 缺失不编造假 `0`）；`loadChat` 支持 250ms 防抖搜索与行内重命名；修复 `switchConversation` 无条件中止 `activeChatAbort`
+  - `app/static/index.html` & `app/static/workbench.css`: 保留全部既有核心 DOM 钩子与 `theme.css`/`auth-check.js`，升级 `#chat-welcome-template` 为 6 张电商高频快捷提问卡片网格，抽屉增 `#chat-session-search`，递增 `workbench.css?v=8`、`app.js?v=12`
+  - `app/agents/chat_graph.py`: `_extract_tool_trace_meta` 从工具 JSON 安全透传可选 `cache_hit`/`credits_used` 至 `tool_end`，防止截断丢失
+  - `tests/test_chat_ui_contracts.py`: 新增 6 个离线契约与 XSS 安全测试
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；72/72 离线单测在 `25.112s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
+- **Next**: `P2-S4`（本轮已完成 `3/3` 切片上限，下一周期从 `P2-S4` 商用级全局界面美化 Design System 起步）

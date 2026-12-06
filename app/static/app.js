@@ -1,4 +1,4 @@
-import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
+import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
 import { mountResearch } from "./selection-workbench.js?v=3";
 import { mountMcp } from "./mcp-settings.js";
 
@@ -8,6 +8,9 @@ let conversation = "";
 let historyRequest = 0;
 let sessionListRequest = 0;
 let pendingTimer;
+let activeChatAbort = null;
+let sessionSearchTimer;
+const recentTurnTraces = new Map();
 const chatWorkspace = $(".chat-workspace");
 const chatHistoryToggle = $("#chat-history-toggle");
 const chatHistoryBackdrop = $("#chat-history-backdrop");
@@ -154,8 +157,26 @@ submit($("#admin-create-user-form"), async form => {
 });
 
 // ── AI 助手对话与实时流式输出 ──
+const CHAT_TOOL_LABELS = {
+  agent_status: "查询 Agent 状态",
+  mcp_status: "检查 MCP 连接",
+  mcp_raw: "读取上次 MCP 结果",
+  product_listing: "生成并评分商品文案",
+  product_research: "整理研究资料",
+  ops_diagnosis: "多 Agent 协同诊断经营异常",
+  competitor_review: "分析关注商品的变化",
+  amazon_quote: "检查外部查询条件",
+  shopee_quote: "确认 Shopee 查询范围",
+  market_search_quote: "准备商品查询范围",
+  amazon_confirm_prompt: "读取待确认查询",
+  data_clarification: "确认查询范围",
+  amazon_execute: "执行已确认的查询",
+  amazon_progress: "读取查询结果",
+};
+
 function friendlyChatToolName(raw) {
   const text = String(raw || "").trim();
+  if (CHAT_TOOL_LABELS[text]) return CHAT_TOOL_LABELS[text];
   const lower = text.toLowerCase();
   if (!text) return "数据分析";
   if (lower.includes("search_values")) return "平台类目与品牌检索";
@@ -175,13 +196,339 @@ function friendlyChatToolName(raw) {
   return text.replace(/kleardata\s*·\s*/i, "").replace(/MCP\d*\s*/gi, "").trim() || "市场数据";
 }
 
+function isChatStreaming() {
+  return activeChatAbort !== null;
+}
+
+function createSvgUseIcon(symbolId, size = 20) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ui-icon");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(ns, "use");
+  use.setAttribute("href", `/static/icons.svg#${symbolId}`);
+  svg.append(use);
+  return svg;
+}
+
+function createStopSquareIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "ui-icon");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const rect = document.createElementNS(ns, "rect");
+  rect.setAttribute("x", "6");
+  rect.setAttribute("y", "6");
+  rect.setAttribute("width", "12");
+  rect.setAttribute("height", "12");
+  rect.setAttribute("rx", "2");
+  rect.setAttribute("fill", "currentColor");
+  svg.append(rect);
+  return svg;
+}
+
+function setChatSendMode(streaming) {
+  const sendBtn = $("#chat-send");
+  if (!sendBtn) return;
+  sendBtn.disabled = false;
+  sendBtn.classList.toggle("is-streaming", streaming);
+  sendBtn.classList.toggle("is-stop", streaming);
+  if (streaming) {
+    sendBtn.type = "button";
+    sendBtn.setAttribute("aria-label", "停止生成");
+    sendBtn.setAttribute("title", "停止生成");
+    sendBtn.replaceChildren(createStopSquareIcon(), el("span", "停止生成", { class: "chat-stop-label" }));
+  } else {
+    sendBtn.type = "submit";
+    sendBtn.setAttribute("aria-label", "发送");
+    sendBtn.setAttribute("title", "发送");
+    sendBtn.replaceChildren(createSvgUseIcon("send", 20));
+  }
+}
+
+function renderSafeMarkdownElement(text) {
+  const markdown = el("div", null, { class: "chat-markdown" });
+  markdown.innerHTML = markdownToHtml(text);
+  for (const grid of markdown.querySelectorAll("table")) {
+    const wrap = el("div", null, { class: "chat-table-scroll", tabindex: "0", role: "region", "aria-label": "回复中的数据表" });
+    grid.before(wrap);
+    wrap.append(grid);
+  }
+  return markdown;
+}
+
+function tryParseJsonObject(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {
+    // Handle prefixed text such as "证据编号 MCP1\n{...}"
+  }
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    try {
+      const sliced = JSON.parse(trimmed.slice(start, end + 1));
+      if (sliced && typeof sliced === "object" && !Array.isArray(sliced)) return sliced;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function extractToolTraceMeta(item) {
+  const rawPayload = tryParseJsonObject(item?.result ?? item?.raw ?? item?.content ?? "");
+  let cacheHit = null;
+  if (typeof item?.cache_hit === "boolean") cacheHit = item.cache_hit;
+  else if (typeof rawPayload?.cache_hit === "boolean") cacheHit = rawPayload.cache_hit;
+
+  let creditsUsed = null;
+  if (typeof item?.credits_used === "number" && Number.isFinite(item.credits_used)) {
+    creditsUsed = item.credits_used;
+  } else if (typeof rawPayload?.credits_used === "number" && Number.isFinite(rawPayload.credits_used)) {
+    creditsUsed = rawPayload.credits_used;
+  }
+  return { cache_hit: cacheHit, credits_used: creditsUsed };
+}
+
+function formatTraceMetaText(trace) {
+  if (trace.status === "running") return "执行中…";
+  const hasCache = typeof trace.cache_hit === "boolean";
+  const hasCredits = typeof trace.credits_used === "number" && Number.isFinite(trace.credits_used);
+  if (!hasCache && !hasCredits) return "无积分/缓存详情";
+  const parts = [];
+  parts.push(hasCache ? (trace.cache_hit ? "命中缓存" : "未命中缓存") : "无缓存详情");
+  parts.push(hasCredits ? `消耗积分：${trace.credits_used}` : "无积分详情");
+  return parts.join(" · ");
+}
+
+function renderToolTraceDetails(traces, { open = false } = {}) {
+  const details = el("details", null, { class: "chat-tool-trace" });
+  if (open) details.open = true;
+  details.append(el("summary", `工具执行轨迹（${traces.length} 项）`, { class: "chat-tool-trace-summary" }));
+  const list = el("ul", null, { class: "chat-tool-trace-list" });
+  for (const trace of traces) {
+    const item = el("li", null, { class: "chat-tool-trace-item" });
+    const titleWrap = el("div", null, { class: "chat-tool-trace-head" });
+    titleWrap.append(
+      el("strong", friendlyChatToolName(trace.tool), { class: "chat-tool-trace-name" }),
+      el("span", trace.status === "running" ? "进行中" : "已完成", {
+        class: `chat-tool-trace-state ${trace.status === "running" ? "is-running" : "is-done"}`,
+      }),
+    );
+    item.append(titleWrap, el("span", formatTraceMetaText(trace), { class: "chat-tool-trace-meta" }));
+    list.append(item);
+  }
+  details.append(list);
+  return details;
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+  const textarea = el("textarea", null, {
+    readonly: "",
+    "aria-hidden": "true",
+    style: "position:fixed;left:-9999px;top:0;opacity:0;",
+  });
+  textarea.value = text;
+  document.body.append(textarea);
+  textarea.select();
+  textarea.setSelectionRange(0, textarea.value.length);
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } finally {
+    textarea.remove();
+  }
+  if (!copied) throw new Error("复制失败，请手动选择文本复制");
+  return true;
+}
+
+async function copyMarkdownText(markdownText, btn) {
+  try {
+    await copyTextToClipboard(markdownText || "");
+    const orig = btn.dataset.origLabel || btn.textContent;
+    btn.dataset.origLabel = orig;
+    btn.textContent = "已复制";
+    btn.classList.add("is-copied");
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = orig;
+      btn.classList.remove("is-copied");
+    }, 1800);
+  } catch (error) {
+    status($("#chat-form"), error.message, true);
+  }
+}
+
+function collectChatFormPayload(rawMessage) {
+  const form = $("#chat-form");
+  const formData = fields(form);
+  const payload = { message: rawMessage };
+  if (conversation) payload.conversation_id = conversation;
+  if (formData.materials) payload.materials = formData.materials;
+  if (formData.report_date) payload.report_date = formData.report_date;
+  for (const key of ["research_id", "watch_id"]) {
+    if (formData[key]) payload[key] = Number(formData[key]);
+  }
+  return payload;
+}
+
+function splitStoredTurnMessage(rawContent) {
+  const text = String(rawContent || "");
+  const marker = "\n\n附加资料\n";
+  const idx = text.indexOf(marker);
+  if (text.length > 5000 && idx !== -1) {
+    return {
+      message: text.slice(0, idx).slice(0, 5000),
+      materials: text.slice(idx + marker.length).slice(0, 20000),
+    };
+  }
+  return { message: text.slice(0, 5000) };
+}
+
+async function withdrawChatTurn(userMessageId, triggerBtn) {
+  if (isChatStreaming()) {
+    status($("#chat-form"), "当前正在生成回复，请先停止生成。");
+    return;
+  }
+  triggerBtn.disabled = true;
+  try {
+    await api(`/chat/messages/${userMessageId}`, "DELETE");
+    await Promise.all([switchConversation(conversation), loadChat()]);
+    status($("#chat-form"), "已撤回该轮对话");
+  } catch (error) {
+    status($("#chat-form"), error.message, true);
+  } finally {
+    triggerBtn.disabled = false;
+  }
+}
+
+async function regenerateChatTurn(userMessageId, originalContent, triggerBtn) {
+  if (isChatStreaming()) {
+    status($("#chat-form"), "当前正在生成回复，请先停止生成。");
+    return;
+  }
+  if (!conversation) return;
+  triggerBtn.disabled = true;
+  try {
+    await api(`/chat/sessions/${conversation}/truncate`, "POST", {
+      message_id: userMessageId,
+      inclusive: true,
+    });
+    const remaining = await api(`/chat/history?conversation_id=${conversation}`);
+    renderMessages(remaining);
+    const split = splitStoredTurnMessage(originalContent);
+    const payload = { ...collectChatFormPayload(split.message), conversation_id: conversation };
+    if (split.materials) payload.materials = split.materials;
+    await runChatTurn(payload);
+  } catch (error) {
+    status($("#chat-form"), error.message, true);
+  } finally {
+    triggerBtn.disabled = false;
+  }
+}
+
+function startInlineEdit(bubble, contentNode, textNode, actionsNode, userMessageId, originalContent) {
+  if (isChatStreaming()) {
+    status($("#chat-form"), "当前正在生成回复，请先停止生成。");
+    return;
+  }
+  if ($(".chat-inline-edit", contentNode)) return;
+  textNode.hidden = true;
+  actionsNode.hidden = true;
+  const editor = el("div", null, { class: "chat-inline-edit" });
+  const textarea = el("textarea", null, {
+    class: "chat-inline-edit-input",
+    rows: "3",
+    maxlength: "5000",
+    "aria-label": "编辑提问内容",
+  });
+  textarea.value = originalContent;
+  const editorActions = el("div", null, { class: "chat-inline-edit-actions" });
+  const cancelBtn = button("取消", () => {
+    editor.remove();
+    textNode.hidden = false;
+    actionsNode.hidden = false;
+  }, "chat-msg-action-btn chat-inline-edit-cancel");
+  const confirmBtn = button("确认重发", async () => {
+    const nextText = textarea.value.trim();
+    if (!nextText) {
+      status($("#chat-form"), "提问内容不能为空", true);
+      textarea.focus();
+      return;
+    }
+    if (!conversation || isChatStreaming()) return;
+    confirmBtn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await api(`/chat/sessions/${conversation}/truncate`, "POST", {
+        message_id: userMessageId,
+        inclusive: true,
+      });
+      const remaining = await api(`/chat/history?conversation_id=${conversation}`);
+      renderMessages(remaining);
+      const payload = { ...collectChatFormPayload(nextText), conversation_id: conversation };
+      await runChatTurn(payload);
+    } catch (error) {
+      status($("#chat-form"), error.message, true);
+      confirmBtn.disabled = false;
+      cancelBtn.disabled = false;
+    }
+  }, "primary-button chat-inline-edit-confirm");
+  editorActions.append(cancelBtn, confirmBtn);
+  editor.append(textarea, editorActions);
+  contentNode.append(editor);
+  textarea.focus();
+}
+
 function sendChatChoice(message, field, id) {
   const form = $("#chat-form");
   const send = $("#chat-send");
-  if (send.disabled) return;
+  if (isChatStreaming() || send.disabled) return;
   if (id) form.dataset[field] = id;
   form.elements.message.value = message;
   form.requestSubmit(send);
+}
+
+function buildEntryTraces(entry, isLatestAssistant) {
+  if (isLatestAssistant && conversation && recentTurnTraces.has(conversation)) {
+    const cached = recentTurnTraces.get(conversation);
+    if (cached && cached.answer === entry.content && cached.traces?.length) {
+      return cached.traces;
+    }
+  }
+  if (entry.tool_results?.length) {
+    return entry.tool_results.map(item => ({
+      tool: item.title || item.ref || "",
+      status: "done",
+      ...extractToolTraceMeta(item),
+    }));
+  }
+  if (entry.sources?.length) {
+    return entry.sources.map(item => ({
+      tool: item.title || item.ref || "",
+      status: "done",
+      ...extractToolTraceMeta(item),
+    }));
+  }
+  return [];
 }
 
 function renderMessages(history, { preserveScroll = false } = {}) {
@@ -193,46 +540,102 @@ function renderMessages(history, { preserveScroll = false } = {}) {
     target.append($("#chat-welcome-template").content.cloneNode(true));
     return;
   }
-  for (const entry of history) {
+  let currentUserTurn = null;
+  let lastAssistantIdx = -1;
+  history.forEach((entry, idx) => {
+    if (entry.role === "assistant") lastAssistantIdx = idx;
+  });
+
+  history.forEach((entry, idx) => {
     const bubble = el("article", null, { class: `chat-message ${entry.role}` });
     const avatar = el("span", entry.role === "user" ? "你" : "AI", { class: "message-avatar", "aria-hidden": "true" });
     const content = el("div", null, { class: "message-content" });
-    if (entry.role === "assistant" && entry.rendered) {
-      const markdown = el("div", null, { class: "chat-markdown" });
-      markdown.innerHTML = entry.rendered;
-      for (const grid of markdown.querySelectorAll("table")) {
-        const wrap = el("div", null, { class: "chat-table-scroll", tabindex: "0", role: "region", "aria-label": "回复中的数据表" });
-        grid.before(wrap);
-        wrap.append(grid);
+
+    if (entry.role === "user") {
+      currentUserTurn = { id: entry.id ?? null, content: entry.content || "" };
+      if (entry.id != null) {
+        bubble.dataset.messageId = String(entry.id);
+        bubble.dataset.turnUserId = String(entry.id);
       }
-      content.append(markdown);
-    } else content.textContent = entry.content;
-    if (entry.confirm_cost) {
-      const action = el("div", null, { class: "chat-cost-confirmation" });
-      const confirm = button("确认查询",
-        () => sendChatChoice("确认执行", "quoteId", entry.quote_id), "primary-button chat-confirm-cost");
-      action.append(confirm);
-      content.append(action);
-    }
-    if (entry.data_options?.length) {
-      const choices = el("div", null, { class: "chat-data-options", role: "group", "aria-label": "数据查询选项" });
-      for (const choice of entry.data_options) {
-        choices.append(button(choice, () => sendChatChoice(choice, "dataChoiceId", entry.data_choice_id)));
+      const userText = el("div", entry.content, { class: "chat-user-text" });
+      content.append(userText);
+      if (conversation && entry.id != null) {
+        const actions = el("div", null, { class: "chat-message-actions" });
+        const editBtn = button("编辑重发", () =>
+          startInlineEdit(bubble, content, userText, actions, entry.id, entry.content),
+        "chat-msg-action-btn chat-action-edit");
+        const withdrawBtn = button("撤回", () =>
+          void withdrawChatTurn(entry.id, withdrawBtn),
+        "chat-msg-action-btn chat-action-withdraw");
+        actions.append(editBtn, withdrawBtn);
+        content.append(actions);
       }
-      content.append(choices);
-    }
-    if (entry.sources?.length) {
-      const labels = [...new Set(entry.sources.map(source => {
-        const raw = source.title || source.ref || "";
-        return friendlyChatToolName(raw);
-      }).filter(Boolean))];
-      if (labels.length) {
-        content.append(el("small", "数据来源：" + labels.join(" · ")));
+    } else {
+      const turnUserId = currentUserTurn?.id ?? null;
+      const turnUserContent = currentUserTurn?.content ?? "";
+      if (entry.id != null) bubble.dataset.messageId = String(entry.id);
+      if (turnUserId != null) bubble.dataset.turnUserId = String(turnUserId);
+
+      const traces = buildEntryTraces(entry, idx === lastAssistantIdx);
+      if (traces.length) {
+        content.append(renderToolTraceDetails(traces));
       }
+
+      if (entry.rendered) {
+        const markdown = el("div", null, { class: "chat-markdown" });
+        markdown.innerHTML = entry.rendered;
+        for (const grid of markdown.querySelectorAll("table")) {
+          const wrap = el("div", null, { class: "chat-table-scroll", tabindex: "0", role: "region", "aria-label": "回复中的数据表" });
+          grid.before(wrap);
+          wrap.append(grid);
+        }
+        content.append(markdown);
+      } else {
+        content.append(el("div", entry.content, { class: "chat-assistant-text" }));
+      }
+      if (entry.confirm_cost) {
+        const action = el("div", null, { class: "chat-cost-confirmation" });
+        const confirm = button("确认查询",
+          () => sendChatChoice("确认执行", "quoteId", entry.quote_id), "primary-button chat-confirm-cost");
+        action.append(confirm);
+        content.append(action);
+      }
+      if (entry.data_options?.length) {
+        const choices = el("div", null, { class: "chat-data-options", role: "group", "aria-label": "数据查询选项" });
+        for (const choice of entry.data_options) {
+          choices.append(button(choice, () => sendChatChoice(choice, "dataChoiceId", entry.data_choice_id)));
+        }
+        content.append(choices);
+      }
+      if (entry.sources?.length) {
+        const labels = [...new Set(entry.sources.map(source => {
+          const raw = source.title || source.ref || "";
+          return friendlyChatToolName(raw);
+        }).filter(Boolean))];
+        if (labels.length) {
+          content.append(el("small", "数据来源：" + labels.join(" · ")));
+        }
+      }
+
+      const actions = el("div", null, { class: "chat-message-actions" });
+      if (entry.content) {
+        const copyBtn = button("复制 Markdown", () =>
+          void copyMarkdownText(entry.content, copyBtn),
+        "chat-msg-action-btn chat-action-copy");
+        actions.append(copyBtn);
+      }
+      if (conversation && turnUserId != null) {
+        const regenBtn = button("重新生成", () =>
+          void regenerateChatTurn(turnUserId, turnUserContent, regenBtn),
+        "chat-msg-action-btn chat-action-regenerate");
+        actions.append(regenBtn);
+      }
+      if (actions.childElementCount) content.append(actions);
     }
+
     bubble.append(avatar, content);
     target.append(bubble);
-  }
+  });
   target.scrollTop = !preserveScroll || nearBottom ? target.scrollHeight : scrollTop;
 }
 
@@ -247,14 +650,25 @@ function appendStreamingTurn(userText) {
   const aiBubble = el("article", null, { class: "chat-message assistant is-streaming" });
   const aiContent = el("div", null, { class: "message-content" });
   const toolBadge = el("div", null, { class: "chat-tool-badge", hidden: "" });
+  const traceWrap = el("div", null, { class: "chat-tool-trace-wrap", hidden: "" });
   const streamText = el("div", "", { class: "chat-stream-text" });
-  aiContent.append(toolBadge, streamText);
+  aiContent.append(toolBadge, traceWrap, streamText);
   aiBubble.append(
     el("span", "AI", { class: "message-avatar", "aria-hidden": "true" }),
     aiContent,
   );
   target.append(userBubble, aiBubble);
   target.scrollTop = target.scrollHeight;
+
+  let rawText = "";
+  const traces = [];
+  function syncTraceWrap() {
+    if (!traces.length) return;
+    const wasOpen = Boolean($("details", traceWrap)?.open);
+    traceWrap.replaceChildren(renderToolTraceDetails(traces, { open: wasOpen }));
+    traceWrap.hidden = false;
+  }
+
   return {
     setTool(label) {
       if (label) {
@@ -264,10 +678,64 @@ function appendStreamingTurn(userText) {
         toolBadge.hidden = true;
       }
     },
+    startTool(event) {
+      const meta = extractToolTraceMeta(event);
+      traces.push({
+        tool: event?.tool || "",
+        args: event?.args,
+        status: "running",
+        cache_hit: meta.cache_hit,
+        credits_used: meta.credits_used,
+      });
+      syncTraceWrap();
+    },
+    endTool(event) {
+      const meta = extractToolTraceMeta(event);
+      let entry = [...traces].reverse().find(item => item.tool === (event?.tool || "") && item.status === "running");
+      if (!entry) {
+        entry = { tool: event?.tool || "", status: "done", cache_hit: null, credits_used: null };
+        traces.push(entry);
+      }
+      entry.status = "done";
+      entry.result = event?.result;
+      if (meta.cache_hit !== null) entry.cache_hit = meta.cache_hit;
+      if (meta.credits_used !== null) entry.credits_used = meta.credits_used;
+      syncTraceWrap();
+    },
     appendToken(chunk) {
       const nearBottom = target.scrollHeight - target.scrollTop - target.clientHeight < 72;
-      streamText.textContent += chunk;
+      rawText += chunk;
+      streamText.textContent = rawText;
       if (nearBottom) target.scrollTop = target.scrollHeight;
+    },
+    getTraces() {
+      return traces.map(item => ({ ...item }));
+    },
+    finalizeStopped() {
+      aiBubble.classList.remove("is-streaming");
+      toolBadge.hidden = true;
+      if (rawText) {
+        streamText.replaceWith(renderSafeMarkdownElement(rawText));
+        const actions = el("div", null, { class: "chat-message-actions" });
+        const copyBtn = button("复制 Markdown", () =>
+          void copyMarkdownText(rawText, copyBtn),
+        "chat-msg-action-btn chat-action-copy");
+        actions.append(copyBtn);
+        aiContent.append(actions);
+      } else {
+        streamText.remove();
+      }
+      aiContent.append(el("small", "已停止生成", { class: "chat-stopped-notice" }));
+    },
+    finalizeError(message) {
+      aiBubble.classList.remove("is-streaming");
+      toolBadge.hidden = true;
+      if (rawText) {
+        streamText.replaceWith(renderSafeMarkdownElement(rawText));
+      } else {
+        streamText.remove();
+      }
+      aiContent.append(el("p", message, { class: "error-text" }));
     },
   };
 }
@@ -282,8 +750,10 @@ function updateActiveSession() {
 
 async function loadChat() {
   const revision = ++sessionListRequest;
+  const searchQuery = $("#chat-session-search")?.value?.trim() || "";
+  const sessionPath = searchQuery ? `/chat/sessions?q=${encodeURIComponent(searchQuery)}` : "/chat/sessions";
   const [sessions, market, consumer, watches] = await Promise.all([
-    api("/chat/sessions"), api("/api/research?kind=market"), api("/api/research?kind=consumer"),
+    api(sessionPath), api("/api/research?kind=market"), api("/api/research?kind=consumer"),
     api("/api/competitors"),
   ]);
   if (revision !== sessionListRequest) return;
@@ -301,8 +771,24 @@ async function loadChat() {
       item.message_count ? el("small", `${item.message_count} 条`) : el("small", ""),
     );
     entry.append(el("span", item.title), meta);
+    const rename = button("重命名", () => {
+      const nextTitle = window.prompt("请输入新的会话标题（1-120 字）：", item.title || "");
+      if (nextTitle == null) return;
+      const cleaned = nextTitle.trim();
+      if (!cleaned || cleaned.length > 120) {
+        status(chatHistoryPanel, "会话标题不能为空且长度不能超过 120 个字符", true);
+        return;
+      }
+      void busy(chatHistoryPanel, rename, async () => {
+        await api(`/chat/sessions/${item.id}`, "PATCH", { title: cleaned });
+        await loadChat();
+        return "会话已重命名。";
+      });
+    }, "ghost-button chat-session-rename");
+    rename.setAttribute("aria-label", `重命名会话 ${item.title}`);
+
     const remove = button("删除", () => {
-      if (conversation === item.id && $("#chat-send").disabled) {
+      if (conversation === item.id && isChatStreaming()) {
         status(chatHistoryPanel, "当前会话正在生成回复，请稍后删除。");
         return;
       }
@@ -315,11 +801,16 @@ async function loadChat() {
       });
     }, "ghost-button chat-session-delete");
     remove.setAttribute("aria-label", `删除会话 ${item.title}`);
+
+    const rowActions = el("div", null, { class: "chat-session-row-actions" });
+    rowActions.append(rename, remove);
     const row = el("div", null, { class: "chat-session-row" });
-    row.append(entry, remove);
+    row.append(entry, rowActions);
     return row;
   }));
-  if (!sessions.length) sessionList.append(el("p", "暂无会话记录", { class: "chat-history-empty" }));
+  if (!sessions.length) {
+    sessionList.append(el("p", searchQuery ? "未找到匹配的会话记录" : "暂无会话记录", { class: "chat-history-empty" }));
+  }
   updateActiveSession();
   sessionList.scrollTop = scrollTop;
   options($("#chat-research"), [...market, ...consumer].map(item => [item.id, item.topic]), "不指定");
@@ -327,6 +818,10 @@ async function loadChat() {
 }
 
 async function switchConversation(id) {
+  if (activeChatAbort) {
+    activeChatAbort.abort();
+    status($("#chat-form"), "");
+  }
   conversation = id;
   setChatHistory(false);
   updateActiveSession();
@@ -403,8 +898,93 @@ $("#chat-new-session").addEventListener("click", () => {
 });
 $("#chat-history-refresh").addEventListener("click", event =>
   void busy($(".chat-history-panel"), event.currentTarget, loadChat));
+$("#chat-session-search")?.addEventListener("input", () => {
+  clearTimeout(sessionSearchTimer);
+  sessionSearchTimer = setTimeout(() => {
+    void loadChat().catch(error => status(chatHistoryPanel, error.message, true));
+  }, 250);
+});
 renderMessages([]);
-submit($("#chat-form"), async form => {
+
+async function runChatTurn(data, { resetInput = false } = {}) {
+  if (activeChatAbort) return;
+  const form = $("#chat-form");
+  const revision = historyRequest;
+  const abortController = new AbortController();
+  activeChatAbort = abortController;
+  setChatSendMode(true);
+  status(form, "处理中…");
+
+  const liveTurn = appendStreamingTurn(data.message);
+  if (resetInput) form.elements.message.value = "";
+  try {
+    const result = await chatRequest(data, event => {
+      if (revision !== historyRequest) return;
+      if (event.type === "tool_start") {
+        const label = `正在查询 · ${CHAT_TOOL_LABELS[event.tool] || friendlyChatToolName(event.tool)}`;
+        liveTurn.setTool(label);
+        liveTurn.startTool(event);
+        status(form, `${label}…`);
+      }
+      if (event.type === "tool_end") {
+        liveTurn.setTool("已取得数据，正在汇总结论…");
+        liveTurn.endTool(event);
+        status(form, "正在整理结果…");
+      }
+      if (event.type === "token" && event.content) {
+        liveTurn.setTool("");
+        liveTurn.appendToken(event.content);
+      }
+    }, { signal: abortController.signal });
+
+    if (activeChatAbort === abortController) {
+      activeChatAbort = null;
+      setChatSendMode(false);
+    }
+    const collectedTraces = liveTurn.getTraces();
+    if (result?.conversation_id && collectedTraces.length) {
+      recentTurnTraces.set(result.conversation_id, {
+        answer: result.answer || "",
+        traces: collectedTraces,
+      });
+    }
+    if (revision !== historyRequest) {
+      await loadChat();
+      return;
+    }
+    conversation = result.conversation_id;
+    await loadChat();
+    await switchConversation(conversation);
+    status(form, "");
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      if (revision === historyRequest) {
+        liveTurn.finalizeStopped();
+        status(form, "已停止生成");
+      }
+      return;
+    }
+    if (revision === historyRequest) liveTurn.finalizeError(error.message);
+    status(form, error.message, true);
+  } finally {
+    if (activeChatAbort === abortController) {
+      activeChatAbort = null;
+      setChatSendMode(false);
+    }
+  }
+}
+
+$("#chat-send").addEventListener("click", event => {
+  if (!activeChatAbort) return;
+  event.preventDefault();
+  status($("#chat-form"), "正在停止生成…");
+  activeChatAbort.abort();
+});
+
+$("#chat-form").addEventListener("submit", event => {
+  event.preventDefault();
+  if (activeChatAbort) return;
+  const form = event.currentTarget;
   const data = fields(form);
   if (form.dataset.quoteId) {
     data.quote_id = Number(form.dataset.quoteId);
@@ -414,54 +994,13 @@ submit($("#chat-form"), async form => {
     data.data_choice_id = Number(form.dataset.dataChoiceId);
     delete form.dataset.dataChoiceId;
   }
-  const revision = historyRequest;
   if (conversation) data.conversation_id = conversation;
   if (!data.report_date) delete data.report_date;
   for (const key of ["research_id", "watch_id"]) {
     if (data[key]) data[key] = Number(data[key]);
     else delete data[key];
   }
-  const names = {
-    agent_status: "查询 Agent 状态",
-    mcp_status: "检查 MCP 连接",
-    mcp_raw: "读取上次 MCP 结果",
-    product_listing: "生成并评分商品文案",
-    product_research: "整理研究资料",
-    ops_diagnosis: "多 Agent 协同诊断经营异常",
-    competitor_review: "分析关注商品的变化",
-    amazon_quote: "检查外部查询条件",
-    shopee_quote: "确认 Shopee 查询范围",
-    market_search_quote: "准备商品查询范围",
-    amazon_confirm_prompt: "读取待确认查询",
-    data_clarification: "确认查询范围",
-    amazon_execute: "执行已确认的查询",
-    amazon_progress: "读取查询结果",
-  };
-  const liveTurn = appendStreamingTurn(data.message);
-  form.elements.message.value = "";
-  const result = await chatRequest(data, event => {
-    if (revision !== historyRequest) return;
-    if (event.type === "tool_start") {
-      const label = `正在查询 · ${names[event.tool] || friendlyChatToolName(event.tool)}`;
-      liveTurn.setTool(label);
-      status(form, `${label}…`);
-    }
-    if (event.type === "tool_end") {
-      liveTurn.setTool("已取得数据，正在汇总结论…");
-      status(form, "正在整理结果…");
-    }
-    if (event.type === "token" && event.content) {
-      liveTurn.setTool("");
-      liveTurn.appendToken(event.content);
-    }
-  });
-  if (revision !== historyRequest) {
-    await loadChat();
-    return;
-  }
-  conversation = result.conversation_id;
-  await loadChat();
-  await switchConversation(conversation);
+  void runChatTurn(data, { resetInput: true });
 });
 
 // ── 运营总览与异常任务状态流转 ──

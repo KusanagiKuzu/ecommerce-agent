@@ -115,6 +115,28 @@ def _build_mcp_system_addon(mcp_tools: list[str], notices: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _extract_tool_trace_meta(raw_data: Any) -> dict[str, Any]:
+    """从工具返回的 JSON 中轻量提取可选 cache_hit / credits_used，不编造缺失字段。"""
+    if not isinstance(raw_data, str):
+        return {}
+    text = raw_data.strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    meta: dict[str, Any] = {}
+    if isinstance(parsed.get("cache_hit"), bool):
+        meta["cache_hit"] = parsed["cache_hit"]
+    credits_used = parsed.get("credits_used")
+    if isinstance(credits_used, (int, float)) and not isinstance(credits_used, bool):
+        meta["credits_used"] = credits_used
+    return meta
+
+
 def is_raw_data_request(message: str) -> bool:
     text = message.lower().strip()
     return "原始数据" in text or "原始结果" in text or (
@@ -643,6 +665,7 @@ class ChatGraph:
                 label = f"{tool.source} · {tool.operation or tool.name}"
                 if callable(emit):
                     emit({"type": "tool_start", "tool": label, "args": parsed_args})
+                trace_meta: dict[str, Any] = {}
                 try:
                     if tool.connection_id == 0:
                         data, is_evidence = await self._execute_local(tool.name, raw_args)
@@ -659,6 +682,7 @@ class ChatGraph:
                 except McpError as exc:
                     content = f"{label}：{exc}"
                 else:
+                    trace_meta = _extract_tool_trace_meta(data)
                     if is_evidence:
                         prefix = "MCP" if tool.connection_id else "本地"
                         ref = f"{prefix}{len(sources) - len(state['payload']['sources']) + 1}"
@@ -673,13 +697,13 @@ class ChatGraph:
                         content = f"目录或任务状态，尚无业务数据\n{data}"
                 tool_results.append({"name": label, "content": content})
                 if callable(emit):
-                    emit(
-                        {
-                            "type": "tool_end",
-                            "tool": label,
-                            "result": content[:1200],
-                        }
-                    )
+                    end_event: dict[str, Any] = {
+                        "type": "tool_end",
+                        "tool": label,
+                        "result": content[:1200],
+                    }
+                    end_event.update(trace_meta)
+                    emit(end_event)
                 observations[result_key] = content
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
 

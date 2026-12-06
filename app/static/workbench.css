@@ -197,17 +197,61 @@ th { background: #eef3fa; color: var(--muted); }
 .chat-history-heading strong { font-size: 15px; }
 .chat-history-heading .chat-history-actions { display: flex; gap: 8px; }
 .chat-history-toggle, .chat-history-close, .chat-history-backdrop { display: none; }
+.chat-history-search { padding: 10px 10px 4px; flex-shrink: 0; }
+#chat-session-search {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+}
+#chat-session-search:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-bg); }
 .chat-history-list, .chat-messages { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .chat-session-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; align-items: center; }
 .chat-session-item { min-width: 0; }
-.chat-session-delete { padding: 5px 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.chat-session-row-actions { display: inline-flex; align-items: center; gap: 2px; }
+.chat-session-rename,
+.chat-session-delete { padding: 5px 6px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.chat-session-rename:hover, .chat-session-rename:focus-visible { color: var(--primary); }
 .chat-session-delete:hover, .chat-session-delete:focus-visible { color: var(--danger); }
 .chat-new-session-btn { border-color: var(--border); background: var(--primary-bg); color: var(--primary); }
 .chat-session-item:hover, .chat-session-item.is-active { border-color: var(--border); background: var(--primary-bg); }
 .chat-session-item small, .chat-history-empty { color: var(--muted); }
 .welcome-icon { width: 64px; height: 64px; border-radius: 16px; background: var(--primary-bg); }
 .welcome-icon .ui-icon { width: 36px; height: 36px; }
+.quick-questions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+  max-width: 680px;
+}
 .quick-btn { border-radius: 8px; }
+.quick-question-card {
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+}
+.quick-question-card:hover {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  box-shadow: var(--shadow);
+  transform: none;
+}
+.quick-question-card strong { font-size: 14px; font-weight: 650; color: var(--primary); }
+.quick-question-card span { font-size: 12px; color: var(--text-secondary); line-height: 1.45; font-weight: 400; }
+@media (max-width: 640px) {
+  .quick-questions { grid-template-columns: 1fr; }
+}
 .chat-message.user .message-avatar { background: var(--primary); }
 .chat-message.user .message-content { background: var(--primary); }
 .chat-message.assistant .message-avatar { background: var(--primary-bg); color: var(--primary); }
@@ -757,6 +801,168 @@ th { background: #eef3fa; color: var(--muted); }
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+/* ── AI 助手停止生成按钮、操作栏、内联编辑与工具轨迹卡片 ── */
+.chat-send-btn.is-streaming,
+.chat-send-btn.is-stop {
+  width: auto;
+  min-width: 96px;
+  padding: 0 12px;
+  gap: 6px;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.chat-send-btn.is-streaming:hover:not(:disabled),
+.chat-send-btn.is-stop:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+  color: #fff;
+  transform: none;
+}
+.chat-stop-label {
+  line-height: 1;
+}
+.chat-stopped-notice {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--surface-hover);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+.chat-message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.chat-message.user .chat-message-actions {
+  justify-content: flex-end;
+}
+.chat-msg-action-btn {
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.chat-msg-action-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-bg);
+}
+.chat-msg-action-btn.is-copied {
+  border-color: #b7dfc8;
+  background: #e8f5ee;
+  color: var(--success);
+}
+.chat-message.user .chat-msg-action-btn {
+  border-color: rgb(255 255 255 / 35%);
+  background: rgb(255 255 255 / 16%);
+  color: #fff;
+}
+.chat-message.user .chat-msg-action-btn:hover:not(:disabled) {
+  background: rgb(255 255 255 / 26%);
+  border-color: #fff;
+  color: #fff;
+}
+.chat-inline-edit {
+  display: grid;
+  gap: 8px;
+  min-width: min(360px, 68vw);
+}
+.chat-inline-edit-input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgb(255 255 255 / 45%);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.chat-inline-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.chat-inline-edit-actions .primary-button {
+  min-height: 30px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+.chat-tool-trace {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-hover);
+  font-size: 13px;
+}
+.chat-tool-trace-summary {
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 600;
+  user-select: none;
+}
+.chat-tool-trace-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.chat-tool-trace-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+}
+.chat-tool-trace-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.chat-tool-trace-name {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+}
+.chat-tool-trace-state {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.chat-tool-trace-state.is-running {
+  background: var(--primary-bg);
+  color: var(--primary);
+}
+.chat-tool-trace-state.is-done {
+  background: #e8f5ee;
+  color: var(--success);
+}
+.chat-tool-trace-meta {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 /* ── 运营总览异常状态流转 ── */

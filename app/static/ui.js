@@ -47,8 +47,15 @@ export async function api(path, method = "GET", data) {
   return body;
 }
 
-export async function chatRequest(data, onEvent) {
-  const response = await fetch("/chat", {
+function createAbortError(message = "已停止生成") {
+  const error = new Error(message);
+  error.name = "AbortError";
+  return error;
+}
+
+export async function chatRequest(data, onEvent, options = {}) {
+  const { signal } = options || {};
+  const fetchOptions = {
     method: "POST",
     headers: {
       Accept: "text/event-stream",
@@ -56,7 +63,10 @@ export async function chatRequest(data, onEvent) {
       ...authHeader(),
     },
     body: JSON.stringify(data),
-  });
+  };
+  if (signal) fetchOptions.signal = signal;
+
+  const response = await fetch("/chat", fetchOptions);
   if (!response.ok || !response.headers.get("Content-Type")?.includes("text/event-stream")) {
     handleUnauthorized("/chat", response.status);
     const body = await response.json().catch(() => null);
@@ -69,6 +79,7 @@ export async function chatRequest(data, onEvent) {
   let result;
   try {
     while (true) {
+      if (signal?.aborted) throw createAbortError();
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -83,9 +94,14 @@ export async function chatRequest(data, onEvent) {
         if (onEvent) onEvent(event);
       }
     }
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    if (signal?.aborted) throw createAbortError();
+    throw error;
   } finally {
     await reader.cancel().catch(() => {});
   }
+  if (signal?.aborted) throw createAbortError();
   if (!result) throw new Error("连接已结束，Agent 未返回完整的答复。");
   return result;
 }

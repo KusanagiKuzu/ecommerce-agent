@@ -48,7 +48,7 @@
 - [x] **P2-S2**：扩展 `app/routes/chat.py` 与 `app/agents/chat_graph.py` 的会话与消息管理后端能力：
   - 支持流式生成中断（客户端断开/取消信号及时中止 LLM 流与后续未执行工具调用）；
   - 新增单轮消息撤回 API（删除指定用户消息及对应助手回复）、编辑重发截断 API（从指定轮次截断后续历史）、会话重命名与关键词搜索 API，严格校验用户归属鉴权并补充离线单测。
-- [ ] **P2-S3**：升级 `app/static/app.js`、`app/static/index.html` 与 `app/static/workbench.css` 的 AI 助手前端交互：
+- [x] **P2-S3**：升级 `app/static/app.js`、`app/static/index.html` 与 `app/static/workbench.css` 的 AI 助手前端交互：
   - 发送按钮在流式生成中切换为「停止生成」（基于 `AbortController`）并保留已生成内容；
   - 每轮对话提供「撤回」「编辑重发」「重新生成」「一键复制 Markdown」操作；
   - 新增可折叠「工具执行轨迹」卡片（展示调用工具名、是否命中缓存、积分消耗提示）与空会话「电商高频快捷提问卡片」；会话侧边栏补齐搜索与重命名。

@@ -151,6 +151,26 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
             )
         )
 
+    # store_daily
+    _add_column_if_missing(
+        connection, "store_daily", "platform", "VARCHAR(32)"
+    )
+    _add_column_if_missing(
+        connection, "store_daily", "product_cost", "NUMERIC(15, 2)"
+    )
+    _add_column_if_missing(
+        connection, "store_daily", "ad_spend", "NUMERIC(15, 2)"
+    )
+    _add_column_if_missing(
+        connection, "store_daily", "platform_fee", "NUMERIC(15, 2)"
+    )
+    _add_column_if_missing(
+        connection, "store_daily", "logistics_fee", "NUMERIC(15, 2)"
+    )
+    _add_column_if_missing(
+        connection, "store_daily", "refund_amount", "NUMERIC(15, 2)"
+    )
+
     # alert_tasks & sku_metrics_daily
     _add_column_if_missing(
         connection, "alert_tasks", "store", "VARCHAR(100) NOT NULL DEFAULT ''"

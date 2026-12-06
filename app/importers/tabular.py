@@ -9,17 +9,33 @@ from openpyxl import load_workbook
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_OPERATING_ROWS = 50_000
+MAX_AMOUNT = Decimal("9999999999999.99")
+VALID_PLATFORMS = {"taobao", "tmall", "jd", "pdd", "douyin"}
 ALIASES = {
     "day": ("day", "date", "日期"),
     "store": ("store", "shop", "店铺", "店铺名称"),
     "sku": ("sku", "商品编码", "商家编码"),
+    "platform": ("platform", "平台", "平台名称", "电商平台"),
     "units": ("units", "units_sold", "销量", "销售件数"),
     "sales": ("sales", "sales_amount", "销售额", "成交金额"),
+    "product_cost": ("product_cost", "cost", "商品成本", "货品成本", "成本"),
+    "ad_spend": ("ad_spend", "ad_cost", "推广费", "广告费", "直通车花费", "推广花费", "广告花费"),
+    "platform_fee": ("platform_fee", "commission", "平台扣点", "平台佣金", "平台服务费", "佣金"),
+    "logistics_fee": ("logistics_fee", "shipping_fee", "freight", "物流费", "运费", "快递费"),
+    "refund_amount": ("refund_amount", "退款金额", "售后退款", "退款额"),
     "visitors": ("visitors", "traffic", "访客", "访客数", "流量"),
     "orders": ("orders", "订单数", "成交订单数"),
     "refunds": ("refunds", "refund_orders", "退款数", "退款订单数"),
     "stock": ("stock", "available_inventory", "库存", "可售库存"),
     "review": ("review", "reviews", "return_reason", "评价", "评价摘要", "退货原因"),
+}
+AMOUNT_FIELDS = {
+    "sales",
+    "product_cost",
+    "ad_spend",
+    "platform_fee",
+    "logistics_fee",
+    "refund_amount",
 }
 COUNT_FIELDS = {"units", "visitors", "orders", "refunds", "stock"}
 FIELD_BY_HEADER = {alias: field for field, aliases in ALIASES.items() for alias in aliases}
@@ -75,18 +91,27 @@ def _day(value) -> date:
 def _number(value: str, field: str):
     try:
         normalized = value.replace(",", "").replace("，", "")
-        if field == "sales":
-            normalized = normalized.replace("¥", "").replace("￥", "")
+        if field in AMOUNT_FIELDS:
+            normalized = normalized.replace("¥", "").replace("￥", "").strip()
         number = Decimal(normalized)
         if not number.is_finite() or number < 0:
             raise InvalidOperation
-        if field == "sales" and number <= Decimal("9999999999999.99"):
-            return number.quantize(Decimal("0.01"))
+        if field in AMOUNT_FIELDS and number <= MAX_AMOUNT:
+            return Decimal("0.00") if number == 0 else number.quantize(Decimal("0.01"))
         if field in COUNT_FIELDS and number <= 2_147_483_647 and number == int(number):
             return int(number)
     except InvalidOperation:
         pass
     raise ValueError(f"{field} 不是有效的非负数")
+
+
+def _platform(value: str) -> str:
+    normalized = value.strip().lower()
+    if normalized not in VALID_PLATFORMS:
+        raise ValueError(
+            f"platform 仅支持 {', '.join(sorted(VALID_PLATFORMS))}，不支持：{value}"
+        )
+    return normalized
 
 
 def read_operating_rows(name: str, data: bytes) -> list[dict]:
@@ -120,9 +145,14 @@ def read_operating_rows(name: str, data: bytes) -> list[dict]:
                 for field in set(raw) - required:
                     value = _cell(raw[field])
                     if value:
-                        if field == "review" and len(value) > 5000:
-                            raise ValueError("评价摘要最多 5000 个字符")
-                        row[field] = value if field == "review" else _number(value, field)
+                        if field == "review":
+                            if len(value) > 5000:
+                                raise ValueError("评价摘要最多 5000 个字符")
+                            row[field] = value
+                        elif field == "platform":
+                            row[field] = _platform(value)
+                        else:
+                            row[field] = _number(value, field)
                 if set(row) - required:
                     merged.setdefault((day, store, sku), {}).update(row)
             except ValueError as exc:

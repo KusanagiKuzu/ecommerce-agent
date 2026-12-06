@@ -1,6 +1,6 @@
 # Autonomous Development Roadmap (原子任务队列)
 
-> 规则：每 5 小时最多完成 **1 个原子切片**（Status: `TODO` -> `IN_PROGRESS` -> `DONE`）。所有改动必须配有离线 `unittest` 测试，严禁在自动化测试中触发真实付费 KlearData API。
+> 规则：单次调度内，若上一阶段 QA、安全审查与提交推送全部通过且未触发额度/限流告警，则按 `budget.json` 的 `max_slices_per_run`（默认 3）与 `max_run_minutes`（默认 90 分钟）上限自动连续推进下一个原子切片（Status: `TODO` -> `IN_PROGRESS` -> `DONE`）；每片独立提交推送，遇额度告警或切片失败即刻停止并等待下一周期自动续跑。所有改动必须配有离线 `unittest` 测试，严禁在自动化测试中触发真实付费 KlearData API。
 
 ## Epic 1：口语商品名 / 类目名模糊消歧与「以品定类」
 - [x] **E1-S1**：升级 `app/agents/mcp_tools.py` 与 `app/agents/chat_graph.py` 的类目/品牌词消歧能力：
@@ -11,7 +11,7 @@
   - 持久化用户确认过的 `(platform, user_term) -> (field, canonical_value)`，二次查询 0 积分直命中。
 
 ## Epic 2：本店铺「财务与推广利润」核心模块
-- [ ] **E2-S1**：扩展 `app/db/models.py`、`app/db/session.py`（SQLite 无损迁移）与 `app/importers/tabular.py`：
+- [x] **E2-S1**：扩展 `app/db/models.py`、`app/db/session.py`（SQLite 无损迁移）与 `app/importers/tabular.py`：
   - 为 `StoreDaily` 增补可选字段：`platform`（taobao/tmall/jd/pdd/douyin）、`product_cost`、`ad_spend`、`platform_fee`、`logistics_fee`、`refund_amount`（全部金额采用 `Numeric(15, 2)`）。
   - 升级 CSV/Excel 导入器支持财务字段中英文别名与 `Decimal` 严格校验，补充单元测试。
 - [ ] **E2-S2**：在 `app/metrics/calculator.py` 与 `app/agents/tools.py` 新增确定性财务核算与 AI 工具：

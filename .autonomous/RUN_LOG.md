@@ -37,3 +37,24 @@
   - `tests/test_category_alias_fallback.py`: 新增 6 个离线单元测试
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；17/17 用例在 `7.78s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
 - **Next**: `E2-S1`
+
+## [RUN-004] 2026-12-06 13:56 (Asia/Shanghai) — Slice E2-S1
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/db/models.py`: `StoreDaily` 增补可选列 `platform`（`String(32)`）与 `product_cost`、`ad_spend`、`platform_fee`、`logistics_fee`、`refund_amount`（均为 `Numeric(15, 2)`）
+  - `app/db/session.py`: `_apply_sqlite_migrations` 通过 `_add_column_if_missing` 为 `store_daily` 无损幂等补齐上述 6 列
+  - `app/importers/tabular.py`: 扩展 `ALIASES`（72 项中英文别名）、`AMOUNT_FIELDS` 统一 `Decimal` 严格校验（非负/有限/上限 `9999999999999.99`/量化至 `0.01`）及 `platform` 枚举校验（`taobao/tmall/jd/pdd/douyin`）
+  - `tests/test_tabular_importer.py`: 新增 5 个离线单元测试覆盖无损迁移、CSV/XLSX 别名、`platform` 与 `Decimal` 拦截、`upsert_operating_rows` 局部更新
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；22/22 用例在 `4.688s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
+- **Git Delivery & Continuation Gate**: 沙箱内 `git add` 因 `.git/index.lock: Permission denied` 失败，使用 `BypassSandbox=true` 重试 `git add` 被权限系统拒绝（`user denied permission to run command`），故未执行 `git commit` 与 `git push`（HEAD 仍为 `8542409`）。因未满足自动续推门禁（a）"工作区干净"，本轮保留已通过全部验收的 `E2-S1` 改动于工作区并干净停止于 `E2-S1`，不推进 `E2-S2`。
+- **Next**: 由用户提交并推送当前工作区 `E2-S1` 改动（或配置 `git add`/`git commit`/`git push` 沙箱外白名单），随后下一轮从 `E2-S2` 起步。
+
+## [RUN-005] 2026-12-06 19:03 (Asia/Shanghai) — Pre-flight Gate & Baseline Verification (E2-S1 Pending Commit)
+- **Status**: HALTED (GIT_PERMISSION_BLOCKED — 工作区未清理，未启动 `E2-S2`)
+- **Branch & Quota Check**: 当前分支 `feat/autonomous-dev`（HEAD `8542409`）；`budget.json` `mode=normal`，`last_quota_warning=null`。
+- **Git Delivery Retry**:
+  - 尝试对工作区已验收的 `E2-S1` 改动执行 `git add`：沙箱内报 `.git/index.lock: Permission denied`；使用 `BypassSandbox=true` 重试仍被权限系统拒绝（`user denied permission to run command`）。
+- **Verification**: 复跑 `C:\workspace\workspace-ec_work\ecommerce-agent\.venv\Scripts\python.exe scripts/qa_gate.py`（沙箱内触发 `socket._fallback_socketpair` 60s 超时后，以 `BypassSandbox=true` 命中白名单通过）：`compileall` PASS；22/22 离线单测在 `4.829s` 内全部通过，0 KlearData 积分消耗。
+- **Decision**: 为避免将 `E2-S2` 与未提交的 `E2-S1` 脏改动混杂并遵循续推门禁（a）“工作区干净”要求，本轮保持 `ROADMAP.md` 中 `E2-S2` 为 `[ ]` 不启动开发，干净结束本轮。
+- **Next**: 请用户手动提交并推送工作区 `E2-S1` 改动（或放行 `git add`/`git commit`/`git push` 沙箱外白名单），下一轮将直接从 `E2-S2` 起步。

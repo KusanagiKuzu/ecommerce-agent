@@ -57,8 +57,14 @@ class StoreDaily(Base):
     day: Mapped[date] = mapped_column(Date, index=True)
     store: Mapped[str] = mapped_column(String(100), index=True)
     sku: Mapped[str] = mapped_column(String(100), index=True)
+    platform: Mapped[str | None] = mapped_column(String(32), nullable=True)
     units: Mapped[int | None]
     sales: Mapped[Decimal | None] = mapped_column(Numeric(15, 2))
+    product_cost: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    ad_spend: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    platform_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    logistics_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    refund_amount: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
     visitors: Mapped[int | None]
     orders: Mapped[int | None]
     refunds: Mapped[int | None]

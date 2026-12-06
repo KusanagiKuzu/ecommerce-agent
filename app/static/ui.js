@@ -42,7 +42,12 @@ export async function api(path, method = "GET", data) {
     const detail = body?.detail;
     const message = Array.isArray(detail) ? detail.map(item => item.msg).join("；")
       : typeof detail === "string" ? detail : `请求失败（${response.status}）`;
-    throw Object.assign(new Error(message), { status: response.status });
+    throw Object.assign(new Error(message), {
+      status: response.status,
+      detail,
+      diagnostic: body?.diagnostic ?? null,
+      body,
+    });
   }
   return body;
 }

@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=10" />
+    <link rel="stylesheet" href="/static/workbench.css?v=11" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=14" type="module"></script>
+    <script src="/static/app.js?v=15" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -387,9 +387,17 @@
               </header>
               <div class="field-grid">
                 <label class="field">服务名称<input type="text" name="name" maxlength="120" required /></label>
-                <label class="field">传输方式<select name="transport"><option value="streamable_http">Streamable HTTP（推荐）</option><option value="sse">SSE</option></select></label>
+                <label class="field">传输方式<select name="transport"><option value="streamable_http">Streamable HTTP（推荐）</option><option value="sse">SSE</option><option value="stdio">本地 stdio（仅管理员）</option></select></label>
               </div>
-              <label class="field">MCP 地址<input name="endpoint" type="url" placeholder="https://example.com/mcp" maxlength="2048" required /></label>
+              <label class="field" id="mcp-endpoint-field">MCP 地址<input name="endpoint" type="url" placeholder="https://example.com/mcp" maxlength="2048" required /></label>
+              <div id="mcp-stdio-fields" class="mcp-stdio-fields" hidden>
+                <p id="mcp-stdio-admin-notice" class="mcp-admin-notice" role="status" hidden>stdio 连接仅限管理员配置与测试，当前成员账号仅可查看或配置 HTTP/SSE 连接。</p>
+                <label class="field">可执行命令（command）<input name="command" type="text" maxlength="256" placeholder="例如 uvx、npx、python、node、asklear-local" /></label>
+                <p class="hint">白名单命令：uvx、npx、node、python、python3、asklear-local（仅管理员可配置与测试）。</p>
+                <label class="field">启动参数（args，支持每行一个、空格分隔或 JSON 数组）<textarea name="args" rows="3" spellcheck="false" placeholder="例如：&#10;-m&#10;asklear_mcp"></textarea></label>
+                <label class="field">环境变量 JSON（env，仅覆盖；留空保留原值）<textarea name="env" rows="3" spellcheck="false" placeholder='{"API_KEY":"..."}'></textarea></label>
+                <p class="hint" id="mcp-env-hint"></p>
+              </div>
               <div class="field-grid">
                 <label class="field">API Key（可选）<input name="api_key" type="password" autocomplete="new-password" maxlength="4000" /></label>
                 <label class="field">优先级（数字越小越优先）<input name="priority" type="number" min="1" max="1000000" value="10" required /></label>
@@ -410,6 +418,7 @@
               </div>
               <div class="status"></div>
             </form>
+            <section class="mcp-editor mcp-diagnostic" id="mcp-diagnostic" aria-live="polite" hidden></section>
             <section class="mcp-editor" id="mcp-tools" hidden>
               <header class="mcp-editor-heading">
                 <div><h3 id="mcp-tools-title">可用工具</h3><p id="mcp-tools-status"></p></div>
@@ -425,6 +434,45 @@
               <div id="mcp-tool-result" hidden>
                 <pre class="mcp-json" id="mcp-result-json"></pre>
                 <button id="mcp-reference-tool-result" class="ghost-button" type="button" hidden>引用到 AI 助手</button>
+              </div>
+            </section>
+            <section class="panel business-panel mcp-cache-alias-panel" id="mcp-cache-alias-panel">
+              <div class="section-heading">
+                <h2>本地查询缓存与类目别名</h2>
+                <p class="hint">查看 KlearData 月度大盘本地缓存与口语类目同义词映射（普通成员仅只读，清理缓存与删除别名需管理员权限）。</p>
+              </div>
+              <div class="mcp-subpanel">
+                <div class="mcp-subpanel-head">
+                  <h3>月度大盘缓存统计</h3>
+                  <div class="mcp-subpanel-actions">
+                    <select id="mcp-cache-dataset" aria-label="按平台筛选要清理的缓存">
+                      <option value="">全部平台</option>
+                    </select>
+                    <button id="mcp-cache-refresh" class="ghost-button" type="button">刷新统计</button>
+                    <button id="mcp-cache-clear" class="ghost-button mcp-delete-button" type="button">清理缓存</button>
+                  </div>
+                </div>
+                <p class="status" id="mcp-cache-status"></p>
+                <div id="mcp-cache-summary" aria-live="polite"></div>
+              </div>
+              <div class="mcp-subpanel">
+                <div class="mcp-subpanel-head">
+                  <h3>类目同义词别名</h3>
+                  <div class="mcp-subpanel-actions">
+                    <select id="mcp-alias-platform" aria-label="按平台筛选类目别名">
+                      <option value="">全部平台</option>
+                      <option value="tmall">天猫 (tmall)</option>
+                      <option value="taobao">淘宝 (taobao)</option>
+                      <option value="jd">京东 (jd)</option>
+                      <option value="douyin">抖音 (douyin)</option>
+                      <option value="pdd">拼多多 (pdd)</option>
+                      <option value="xhs">小红书 (xhs)</option>
+                    </select>
+                    <input id="mcp-alias-search" type="search" aria-label="搜索类目别名" placeholder="搜索口语词、字段或标准类目..." maxlength="100" />
+                  </div>
+                </div>
+                <p class="status" id="mcp-alias-status"></p>
+                <div id="mcp-alias-list" aria-live="polite"></div>
               </div>
             </section>
           </div>

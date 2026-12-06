@@ -1,6 +1,6 @@
 import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
 import { mountResearch } from "./selection-workbench.js?v=3";
-import { mountMcp } from "./mcp-settings.js";
+import { mountMcp } from "./mcp-settings.js?v=2";
 
 const loadMarket = mountResearch($(".research[data-kind='market']"));
 const loadConsumers = mountResearch($(".research[data-kind='consumer']"));
@@ -69,6 +69,8 @@ function syncUserBadge(user) {
   $("#sidebar-user-role").textContent = role === "admin" ? "系统管理员" : "团队成员";
   $("#sidebar-user-avatar").textContent = String(display).trim().charAt(0).toUpperCase() || "U";
   const isAdmin = role === "admin";
+  window.currentUser = { ...(window.currentUser || {}), ...user, role };
+  document.documentElement.setAttribute("data-role", role);
   $$("[data-admin-only]").forEach(node => { node.hidden = !isAdmin; });
 }
 

@@ -65,7 +65,7 @@
   - 前端「运营总览」顶部新增财务核心 KPI 卡片（缺失字段明确标注而非显示假 `0`）、按平台筛选（天猫/淘宝/京东/拼多多/抖音）及原生 SVG 营收-利润-广告费趋势图，补充离线单测。
 
 ## Epic 10：Phase 1 能力管理 UI 与商业交付导出
-- [ ] **P2-S6**：升级「设置 → MCP 对接」（`app/static/mcp-settings.js`、`app/routes/settings.py`）：
+- [x] **P2-S6**：升级「设置 → MCP 对接」（`app/static/mcp-settings.js`、`app/routes/settings.py`）：
   - MCP 配置弹窗支持 `stdio` 传输表单（`command` / `args` / 脱敏 `env`）与连通性诊断提示；
   - 新增「缓存与别名管理」接口与面板：展示 `McpQueryCache` 命中统计/缓存条数（支持手动清理）以及 `CategoryAlias` 类目别名列表（支持查看与删除），补充离线单测。
 - [ ] **P2-S7**：实现分析报告与对话结论一键导出能力：

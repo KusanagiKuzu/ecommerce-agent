@@ -178,7 +178,12 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @application.exception_handler(ModelError)
     @application.exception_handler(McpError)
     async def service_error(_: Request, exc):
-        return JSONResponse({"detail": str(exc)}, status_code=503)
+        payload = {"detail": str(exc)}
+        diagnostic = getattr(exc, "diagnostic", None)
+        if isinstance(exc, McpError) and diagnostic is not None:
+            payload["ok"] = False
+            payload["diagnostic"] = diagnostic
+        return JSONResponse(payload, status_code=503)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):

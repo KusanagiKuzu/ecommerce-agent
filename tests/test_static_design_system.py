@@ -58,6 +58,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         self.workbench_css = (STATIC_DIR / "workbench.css").read_text(encoding="utf-8")
         self.auth_check_js = (STATIC_DIR / "auth-check.js").read_text(encoding="utf-8")
         self.app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+        self.mcp_settings_js = (STATIC_DIR / "mcp-settings.js").read_text(encoding="utf-8")
+        self.ui_js = (STATIC_DIR / "ui.js").read_text(encoding="utf-8")
         self.index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
     def test_html_static_asset_references_exist(self) -> None:
@@ -131,8 +133,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=10', self.index_html)
-        self.assertIn('/static/app.js?v=14', self.index_html)
+        self.assertIn('/static/workbench.css?v=11', self.index_html)
+        self.assertIn('/static/app.js?v=15', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -223,6 +225,86 @@ class StaticDesignSystemTests(unittest.TestCase):
             ".finance-kpi-value",
             ".finance-chart-svg",
         ):
+            self.assertIn(selector, self.workbench_css)
+
+    def test_mcp_settings_ui_hooks_and_xss_hygiene(self) -> None:
+        inspector = _parse_html("index.html")
+        manager = _find_by_id(inspector, "mcp-manager")
+        self.assertIsNotNone(manager, "Missing #mcp-manager")
+
+        for preserved_id in (
+            "mcp-server-list",
+            "mcp-form",
+            "mcp-test-draft",
+            "mcp-tools",
+            "mcp-search",
+            "mcp-add-server",
+            "mcp-list-status",
+        ):
+            node = _find_by_id(inspector, preserved_id)
+            self.assertIsNotNone(node, f"Missing preserved #{preserved_id}")
+            self.assertTrue(
+                any(anc.get("id") == "mcp-manager" for anc in node["ancestors"]),
+                f"#{preserved_id} must live inside #mcp-manager",
+            )
+
+        for new_id in (
+            "mcp-endpoint-field",
+            "mcp-stdio-fields",
+            "mcp-stdio-admin-notice",
+            "mcp-env-hint",
+            "mcp-diagnostic",
+            "mcp-cache-alias-panel",
+            "mcp-cache-summary",
+            "mcp-cache-clear",
+            "mcp-alias-search",
+            "mcp-alias-platform",
+            "mcp-alias-list",
+        ):
+            node = _find_by_id(inspector, new_id)
+            self.assertIsNotNone(node, f"Missing new MCP hook #{new_id}")
+            self.assertTrue(
+                any(anc.get("id") == "mcp-manager" for anc in node["ancestors"]),
+                f"#{new_id} must live inside #mcp-manager",
+            )
+
+        has_stdio_option = any(
+            node["tag"] == "option"
+            and node["attrs"].get("value") == "stdio"
+            and any(anc.get("id") == "mcp-form" for anc in node["ancestors"])
+            for node in inspector.elements
+        )
+        self.assertTrue(has_stdio_option, "Missing stdio transport <option> in #mcp-form")
+
+        for field_name in ("name", "transport", "endpoint", "command", "args", "env"):
+            has_field = any(
+                node["attrs"].get("name") == field_name
+                and any(anc.get("id") == "mcp-form" for anc in node["ancestors"])
+                for node in inspector.elements
+            )
+            self.assertTrue(has_field, f"Missing form field [name={field_name}] in #mcp-form")
+
+        self.assertIn("./mcp-settings.js?v=2", self.app_js)
+        self.assertIn("diagnostic", self.ui_js)
+
+        for token in (
+            "/cache",
+            "/aliases",
+            "env_keys",
+            "has_env",
+            "#mcp-diagnostic",
+            "#mcp-cache-summary",
+            "#mcp-cache-clear",
+            "#mcp-alias-search",
+            "#mcp-alias-platform",
+            "#mcp-alias-list",
+        ):
+            self.assertIn(token, self.mcp_settings_js)
+
+        for forbidden in ("innerHTML", "insertAdjacentHTML(", "eval(", "new Function(", "document.write("):
+            self.assertNotIn(forbidden, self.mcp_settings_js, f"{forbidden} forbidden in mcp-settings.js")
+
+        for selector in (".mcp-stdio-fields", ".mcp-diagnostic", ".mcp-cache-alias-panel"):
             self.assertIn(selector, self.workbench_css)
 
 

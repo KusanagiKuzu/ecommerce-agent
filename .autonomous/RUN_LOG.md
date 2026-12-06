@@ -176,3 +176,15 @@
   - `tests/test_finance_tools.py` & `tests/test_static_design_system.py` & `tests/test_operations_finance.py`: 扩充并新增财务接口、模板下载、保本 ROI 与 SVG/XSS 契约离线单测
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；82/82 离线单测在 `27.289s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P2-S6`（满足自动续推门禁，继续推进本轮第 3 个切片）
+
+
+## [RUN-010 / Slice 3] 2026-12-07 02:13 (Asia/Shanghai) — Slice P2-S6
+- **Status**: SUCCESS（达到单轮 `max_slices_per_run=3` 上限，本轮圆满收尾）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/routes/settings.py` & `app/main.py`: 在 `/{connection_id}` 之前新增静态路由 `GET/DELETE /api/settings/mcp/cache` 与 `GET/DELETE /api/settings/mcp/aliases`（写/删严格 `get_current_admin`，`GET /aliases` 转义 LIKE 通配符，`McpQueryCache` 无 `hit_count` 列时不编造假数据）；`test_client`/`test_draft`/`test_saved` 及 `McpError` 处理器透传结构化 `diagnostic`
+  - `app/static/ui.js` & `app/static/app.js`: `api()` 保留错误 `detail`/`diagnostic`/`body`；`syncUserBadge` 同步 `window.currentUser` 与 `data-role`
+  - `app/static/index.html` & `app/static/mcp-settings.js` & `app/static/workbench.css`: `#mcp-form` 补齐 `stdio` 表单（`command`/`args`/脱敏 `env_keys` 留空保留与非管理员提示）、`#mcp-diagnostic` 结构化诊断区与 `#mcp-cache-alias-panel`（缓存汇总清理 + 别名筛选删除），全程采用安全 DOM API 零 `innerHTML`；递增 `workbench.css?v=11`、`app.js?v=15`、`mcp-settings.js?v=2`
+  - `tests/test_settings_cache_aliases.py` & `tests/test_static_design_system.py`: 新增路由顺序、诊断透传、缓存统计与权限隔离、别名 LIKE 转义与删除、UI 钩子与 XSS 契约离线单测
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；87/87 离线单测在 `27.470s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P2-S7`（本轮已完成 `3/3` 切片上限，下一周期从 `P2-S7` 分析报告与对话结论一键导出能力起步）

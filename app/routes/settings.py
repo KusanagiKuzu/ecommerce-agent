@@ -1,16 +1,18 @@
 import os
 import re
+import time
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
-from app.auth.dependencies import get_current_user
-from app.db.models import McpConnection
+from app.auth.dependencies import get_current_admin, get_current_user
+from app.db.models import CategoryAlias, McpConnection, McpQueryCache
 from app.db.session import begin_immediate
 from app.deps import get_db
 from app.integrations.mcp_client import (
@@ -61,6 +63,43 @@ def _normalize_stdio_command_name(command: str) -> str:
 def _require_admin_for_stdio(transport: str, current_user) -> None:
     if transport == "stdio" and getattr(current_user, "role", None) != "admin":
         raise HTTPException(403, "仅管理员可配置、测试或调用 stdio MCP 连接")
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _mcp_error_diagnostic_response(exc: McpError) -> JSONResponse:
+    if isinstance(exc.diagnostic, dict):
+        diagnostic = dict(exc.diagnostic)
+        diagnostic.setdefault(
+            "error_code", getattr(exc, "error_code", None) or "mcp_connection_error"
+        )
+        diagnostic.setdefault("stage", getattr(exc, "stage", None) or "unknown")
+        diagnostic.setdefault("http_status", None)
+        diagnostic.setdefault("retry_count", 0)
+        diagnostic.setdefault("hint", str(exc))
+    else:
+        hint = (
+            exc.diagnostic
+            if isinstance(exc.diagnostic, str) and exc.diagnostic
+            else str(exc)
+        )
+        diagnostic = {
+            "error_code": getattr(exc, "error_code", None) or "mcp_connection_error",
+            "stage": getattr(exc, "stage", None) or "unknown",
+            "http_status": None,
+            "retry_count": 0,
+            "hint": hint,
+        }
+    return JSONResponse(
+        status_code=503,
+        content={
+            "ok": False,
+            "detail": str(exc),
+            "diagnostic": diagnostic,
+        },
+    )
 
 
 class CapabilityConfig(BaseModel):
@@ -349,6 +388,125 @@ def configure_automation(body: AutomationSettings, db=Depends(get_db)):
     return {"connection_id": row.id if row is not None else None}
 
 
+@router.get("/cache")
+def get_mcp_cache(
+    db=Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    total_entries = int(db.scalar(select(func.count(McpQueryCache.id))) or 0)
+    by_dataset_rows = db.execute(
+        select(McpQueryCache.dataset, func.count(McpQueryCache.id))
+        .group_by(McpQueryCache.dataset)
+        .order_by(func.count(McpQueryCache.id).desc(), McpQueryCache.dataset.asc())
+    ).all()
+    by_operation_rows = db.execute(
+        select(McpQueryCache.operation, func.count(McpQueryCache.id))
+        .group_by(McpQueryCache.operation)
+        .order_by(func.count(McpQueryCache.id).desc(), McpQueryCache.operation.asc())
+    ).all()
+    latest_updated = db.scalar(select(func.max(McpQueryCache.updated_at)))
+    latest_data_through = db.scalar(select(func.max(McpQueryCache.data_through)))
+    recent_rows = db.scalars(
+        select(McpQueryCache)
+        .order_by(McpQueryCache.updated_at.desc(), McpQueryCache.id.desc())
+        .limit(50)
+    ).all()
+
+    result = {
+        "total_entries": total_entries,
+        "by_dataset": {str(ds): int(cnt) for ds, cnt in by_dataset_rows},
+        "by_operation": {str(op): int(cnt) for op, cnt in by_operation_rows},
+        "latest_updated_at": latest_updated.isoformat() if latest_updated else None,
+        "latest_data_through": latest_data_through,
+        "items": [
+            {
+                "id": row.id,
+                "dataset": row.dataset,
+                "operation": row.operation,
+                "data_through": row.data_through,
+                "normalized_params_hash": row.normalized_params_hash,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+            for row in recent_rows
+        ],
+    }
+    if hasattr(McpQueryCache, "hit_count"):
+        hit_sum = db.scalar(select(func.coalesce(func.sum(McpQueryCache.hit_count), 0)))
+        result["hit_count"] = int(hit_sum or 0)
+    return result
+
+
+@router.delete("/cache")
+def clear_mcp_cache(
+    dataset: str | None = None,
+    db=Depends(get_db),
+    current_user=Depends(get_current_admin),
+):
+    begin_immediate(db)
+    stmt = delete(McpQueryCache)
+    clean_dataset = (dataset or "").strip().lower()
+    if clean_dataset:
+        stmt = stmt.where(func.lower(McpQueryCache.dataset) == clean_dataset)
+    res = db.execute(stmt)
+    db.commit()
+    return {"deleted": int(res.rowcount or 0)}
+
+
+@router.get("/aliases")
+def list_category_aliases(
+    platform: str | None = None,
+    q: str | None = None,
+    db=Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    stmt = select(CategoryAlias).order_by(
+        CategoryAlias.created_at.desc(), CategoryAlias.id.desc()
+    )
+    clean_platform = (platform or "").strip().lower()
+    if clean_platform:
+        stmt = stmt.where(func.lower(CategoryAlias.platform) == clean_platform)
+    clean_q = (q or "").strip()
+    if clean_q:
+        pattern = f"%{_escape_like(clean_q)}%"
+        stmt = stmt.where(
+            or_(
+                CategoryAlias.user_term.ilike(pattern, escape="\\"),
+                CategoryAlias.canonical_value.ilike(pattern, escape="\\"),
+                CategoryAlias.field.ilike(pattern, escape="\\"),
+            )
+        )
+    rows = db.scalars(stmt).all()
+    return [
+        {
+            "id": row.id,
+            "platform": row.platform,
+            "user_term": row.user_term,
+            "field": row.field,
+            "canonical_value": row.canonical_value,
+            "confirmed": bool(row.confirmed),
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
+
+
+@router.delete("/aliases/{alias_id}")
+def delete_category_alias(
+    alias_id: int,
+    db=Depends(get_db),
+    current_user=Depends(get_current_admin),
+):
+    begin_immediate(db)
+    row = db.get(CategoryAlias, alias_id)
+    if row is None:
+        db.rollback()
+        raise HTTPException(404, "类目别名不存在")
+    db.delete(row)
+    db.commit()
+    return {"deleted": True, "id": alias_id}
+
+
 @router.put("/{connection_id}")
 def update_connection(
     connection_id: int,
@@ -376,8 +534,10 @@ def delete_connection(
 
 
 async def test_client(connection):
+    started = time.perf_counter()
     async with McpClient(connection).session(25) as session:
         tools = await listed_tools(session)
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
     names = {tool.name for tool in tools}
     missing = [
         f"{name} → {mapping['tool']}"
@@ -385,10 +545,19 @@ async def test_client(connection):
         if mapping["tool"] not in names
     ]
     return {
+        "ok": True,
+        "elapsed_ms": elapsed_ms,
         "tools": [
             tool.model_dump(by_alias=True, exclude_none=True, mode="json") for tool in tools
         ],
         "missing_mappings": missing,
+        "diagnostic": {
+            "ok": True,
+            "stage": "listed_tools",
+            "transport": getattr(connection, "transport", ""),
+            "tool_count": len(tools),
+            "elapsed_ms": elapsed_ms,
+        },
     }
 
 
@@ -404,7 +573,10 @@ async def test_draft(
         _require_admin_for_stdio("stdio", current_user)
     record = SimpleNamespace(**connection_fields(body, previous))
     db.rollback()
-    return await test_client(record)
+    try:
+        return await test_client(record)
+    except McpError as exc:
+        return _mcp_error_diagnostic_response(exc)
 
 
 @router.post("/{connection_id}/test")
@@ -417,7 +589,10 @@ async def test_saved(
     _require_admin_for_stdio(row.transport, current_user)
     db.expunge(row)
     db.rollback()
-    return await test_client(row)
+    try:
+        return await test_client(row)
+    except McpError as exc:
+        return _mcp_error_diagnostic_response(exc)
 
 
 @router.post("/{connection_id}/tools/call")

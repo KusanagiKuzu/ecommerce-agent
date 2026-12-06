@@ -72,4 +72,4 @@
   - 支持在 AI 对话、运营日报与财务看板一键导出结构化 Markdown（`.md`）、财务数据 CSV（UTF-8 BOM 兼容 Excel）以及整洁的打印级视图（`window.print()` 专用 `@media print` 样式），补充离线单测。
 
 ## Epic 11：Phase 2 全站回归验收与细节打磨
-- [ ] **P2-S8**：补齐 Phase 2 前后端契约与安全回归测试（XSS 防护、鉴权隔离、DOM 钩子完整性、响应式布局检查），确保 `scripts/qa_gate.py` 100% 离线通过并输出 Phase 2 交付验收报告。
+- [x] **P2-S8**：补齐 Phase 2 前后端契约与安全回归测试（XSS 防护、鉴权隔离、DOM 钩子完整性、响应式布局检查），确保 `scripts/qa_gate.py` 100% 离线通过并输出 Phase 2 交付验收报告。

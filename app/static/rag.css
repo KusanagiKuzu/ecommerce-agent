@@ -366,7 +366,7 @@
 .rag-delete-btn:hover {
   border-color: var(--c-red);
   color: var(--c-red);
-  background: #fff1f2;
+  background: var(--app-error-soft);
 }
 .rag-form-card .icon-circle {
   color: var(--c-purple);

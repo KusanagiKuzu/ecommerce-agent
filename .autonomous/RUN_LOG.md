@@ -199,3 +199,15 @@
   - `tests/test_operations_finance.py` & `tests/test_chat_management.py` & `tests/test_static_design_system.py` & `tests/test_chat_ui_contracts.py`: 补充 BOM CSV/防注入/缺失不造 0、日报与会话跨用户导出隔离、`@media print` 与 XSS 安全回归单测
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；91/91 离线单测在 `31.102s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P2-S8`（满足自动续推门禁，继续推进本轮第 2 个切片）
+
+## [RUN-011 / Slice 2] 2026-12-07 04:08 (Asia/Shanghai) — Slice P2-S8
+- **Status**: SUCCESS（Phase 2 `8/8` 与 `ROADMAP.md` 全量 `15/15` 切片全部完成并提交推送）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 含 1 轮越权漏洞修复) -> `qa-verifier` (flash, 2 轮全量通过) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/memory/service.py`: 修复全站回归暴露的 `delete_conversation_session` 越权删除漏洞——不存在或跨用户调用 `DELETE /chat/sessions/{id}` 时抛出 `404` 并回滚事务，不再返回 `204` 且禁止清理他人 `short_term` 内存缓存
+  - `app/static/ui.js` & `app/static/rag.js` & `app/static/rag.css`: `escapeHtml` 补充单引号 `&#39;` 转义；`rag.js` 改用 `document.createElementNS` 构造 SVG 消除非白名单 `innerHTML`；`rag.css` `.rag-delete-btn:hover` 收口至 `var(--app-error-soft)`
+  - `app/static/workbench.css` & `app/static/app.js` & `app/static/index.html` & `app/static/rag.html`: 显式补充 `.table-wrap { overflow-x: auto; max-width: 100%; }` 并重置 `960px`/`620px` 下 `.topbar` 负边距；`app.js` `loadRuntimeStatus` 按 `database_dialect` 动态展示 PostgreSQL/SQLite 状态；递增 `workbench.css?v=13`、`app.js?v=17`、`rag.css?v=4`、`rag.js?v=4` 并同步更新 `tests/test_static_design_system.py`
+  - `tests/test_phase2_regression.py`: 新增 `Phase2RegressionTests` 4 项全站安全与契约回归测试（全站静态 XSS/Markdown 净化、设置接口 401/403 与秘钥脱敏、会话管理 401 与跨用户删除 404 隔离、DOM 钩子/`icons.svg`/响应式断点与打印规则）
+  - `docs/phase2_acceptance_report.md`: 输出 Phase 2（`P2-S1`~`P2-S8`）交付验收报告（含实测 `95 tests in 34.512s` 门禁记录）
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；95/95 离线单测在 `34.512s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: 无（`ROADMAP.md` 全部 `[ ]` 切片已清空并归档验收）

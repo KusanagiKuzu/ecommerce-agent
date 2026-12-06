@@ -376,6 +376,7 @@
 .output.chat-markdown { white-space: normal; }
 .report-brief { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 12px 0; font-variant-numeric: tabular-nums; }
 .business-panel h3 { margin: 18px 0 8px; color: var(--ink); }
+.table-wrap { overflow-x: auto; max-width: 100%; }
 .business-panel .table-wrap { margin: 12px 0; }
 .business-panel td { overflow-wrap: anywhere; }
 
@@ -1057,6 +1058,7 @@ td {
 
 @media (max-width: 960px) {
   .dashboard { padding: 16px 18px 30px; }
+  .topbar { margin-inline: 0; padding-inline: 0; }
   .topbar .menu-button { position: static; flex: 0 0 36px; width: 36px; height: 36px; min-height: 36px; }
   .chat-workspace { grid-template-columns: minmax(0, 1fr); }
   .chat-panel { height: auto; }
@@ -1078,7 +1080,7 @@ td {
 }
 
 @media (max-width: 620px) {
-  .topbar { align-items: center; flex-wrap: nowrap; gap: 8px; margin-bottom: 14px; }
+  .topbar { align-items: center; flex-wrap: nowrap; gap: 8px; margin-inline: 0; margin-bottom: 14px; padding-inline: 0; }
   .topbar h1 { font-size: 19px; }
   .topbar .date-control { gap: 6px; }
   .date-control label span { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }

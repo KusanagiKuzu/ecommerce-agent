@@ -739,13 +739,19 @@ class MemoryService:
     def delete_conversation_session(
         self, db: Session, conversation_id: str, *, user_id: str | None = None
     ) -> None:
+        """校验会话归属并在事务内删除会话，成功后清理短期缓存。"""
         begin_immediate(db)
-        session_row = db.get(ConversationSession, conversation_id)
-        if session_row and (
-            user_id is None or session_row.user_id in self._visible_user_ids(user_id)
-        ):
+        try:
+            session_row = db.get(ConversationSession, conversation_id)
+            if session_row is None or (
+                user_id is not None and session_row.user_id not in self._visible_user_ids(user_id)
+            ):
+                raise HTTPException(status_code=404, detail="会话不存在")
             db.delete(session_row)
-        db.commit()
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
         self.short_term.clear_conversation(conversation_id)
 
     def pending_job(self, db: Session, conversation_id: str, message_id: int):

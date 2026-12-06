@@ -38,7 +38,16 @@ function renderEmptyState() {
   target.replaceChildren();
   const wrap = el("div", null, { class: "chat-empty" });
   const hero = el("div", null, { class: "hero" });
-  hero.innerHTML = '<svg class="ui-icon" width="30" height="30" aria-hidden="true"><use href="/static/icons.svg#library"></use></svg>';
+  const ns = "http://www.w3.org/2000/svg";
+  const heroSvg = document.createElementNS(ns, "svg");
+  heroSvg.setAttribute("class", "ui-icon");
+  heroSvg.setAttribute("width", "30");
+  heroSvg.setAttribute("height", "30");
+  heroSvg.setAttribute("aria-hidden", "true");
+  const heroUse = document.createElementNS(ns, "use");
+  heroUse.setAttribute("href", "/static/icons.svg#library");
+  heroSvg.append(heroUse);
+  hero.append(heroSvg);
   wrap.append(
     hero,
     el("h3", "提问或检索你的业务知识库"),

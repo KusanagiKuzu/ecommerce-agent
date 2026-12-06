@@ -2315,7 +2315,15 @@ async function loadRuntimeStatus() {
   try {
     const config = await api("/api/status");
     if (config.user) syncUserBadge(config.user);
-    $("#connections").textContent = "SQLite 已连接";
+    const dbDialect = String(config.database_dialect || config.database || "").trim().toLowerCase();
+    const dbLabel = dbDialect === "postgresql"
+      ? "PostgreSQL 已连接"
+      : dbDialect === "sqlite"
+        ? "SQLite 已连接"
+        : dbDialect
+          ? `${dbDialect.toUpperCase()} 已连接`
+          : "SQLite 已连接";
+    $("#connections").textContent = dbLabel;
     $(".workspace-status").classList.add("is-connected");
     $("#chat-status").textContent = config.model ? "模型已配置" : "模型待配置";
     $("#chat-status").classList.toggle("is-unconfigured", !config.model);

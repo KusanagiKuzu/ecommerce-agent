@@ -3,7 +3,7 @@
 > 规则：每 5 小时最多完成 **1 个原子切片**（Status: `TODO` -> `IN_PROGRESS` -> `DONE`）。所有改动必须配有离线 `unittest` 测试，严禁在自动化测试中触发真实付费 KlearData API。
 
 ## Epic 1：口语商品名 / 类目名模糊消歧与「以品定类」
-- [ ] **E1-S1**：升级 `app/agents/mcp_tools.py` 与 `app/agents/chat_graph.py` 的类目/品牌词消歧能力：
+- [x] **E1-S1**：升级 `app/agents/mcp_tools.py` 与 `app/agents/chat_graph.py` 的类目/品牌词消歧能力：
   - 将 `MAX_DIRECTORY_CALLS` 从 2 适度放宽并在 `search_values` 未命中时支持利用 KlearData `additional_searches` 打包并行拆词（如「家用游戏机」自动拆出「游戏机」「主机」「电玩」并跨 `category_l3`/`category_l2` 探测）。
   - 编写完整离线单元测试验证多词拆解与候选汇总逻辑。
 - [ ] **E1-S2**：实现「以品定类（Product-to-Category）」反推兜底 + 本地数据库同义词映射表（`CategoryAlias`）：

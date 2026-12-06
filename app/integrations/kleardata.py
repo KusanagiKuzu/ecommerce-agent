@@ -250,6 +250,82 @@ def _resolved_items(pages):
             continue
 
 
+_GROUP_VALUE_KEYS = ("data", "rows", "items", "matches", "values")
+_GROUP_META_KEYS = ("field", "name", "keyword", "kw")
+_CONTAINER_KEYS = (
+    "error",
+    "task_ref",
+    "meta",
+    "data",
+    "rows",
+    "items",
+    "results",
+    "matches",
+    "values",
+    "additional_results",
+    "searches",
+)
+
+
+def _group_meta(node: dict, default_name: str | None = None) -> dict[str, str]:
+    meta = {
+        key: node[key]
+        for key in _GROUP_META_KEYS
+        if isinstance(node.get(key), str) and node[key]
+    }
+    if default_name and "name" not in meta:
+        meta["name"] = default_name
+    return meta
+
+
+def _is_search_group(node: object) -> bool:
+    return isinstance(node, dict) and any(
+        isinstance(node.get(key), (list, dict)) for key in _GROUP_VALUE_KEYS
+    )
+
+
+def _flatten_group_items(group: dict, default_name: str | None = None) -> list[dict]:
+    meta = _group_meta(group, default_name=default_name)
+    output: list[dict] = []
+    for key in _GROUP_VALUE_KEYS:
+        nested = group.get(key)
+        if isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, dict):
+                    output.append({**meta, **item})
+                elif isinstance(item, str):
+                    output.append({**meta, "value": item})
+            if output:
+                return output
+        elif isinstance(nested, dict):
+            rows = records(nested)
+            if rows:
+                return [{**meta, **row} for row in rows]
+    return output
+
+
+def _extract_additional_groups(container: object) -> list[dict]:
+    output: list[dict] = []
+    if isinstance(container, list):
+        for item in container:
+            if _is_search_group(item):
+                output.extend(_flatten_group_items(item))
+            elif isinstance(item, dict):
+                output.append(item)
+    elif isinstance(container, dict):
+        for name, item in container.items():
+            name_str = str(name)
+            if _is_search_group(item):
+                output.extend(_flatten_group_items(item, default_name=name_str))
+            elif isinstance(item, list):
+                for entry in item:
+                    if isinstance(entry, dict):
+                        output.append({"name": name_str, **entry})
+                    elif isinstance(entry, str):
+                        output.append({"name": name_str, "value": entry})
+    return output
+
+
 def records(payload: dict | None) -> list[dict]:
     if not payload:
         return []
@@ -257,19 +333,45 @@ def records(payload: dict | None) -> list[dict]:
         return list(_resolved_items(payload["result_pages"]))
     if "task_ref" in payload and "results" in payload:
         return list(_resolved_items([payload]))
+
+    has_additional = any(key in payload for key in ("additional_results", "searches"))
+    top_meta = _group_meta(payload) if has_additional else {}
+    primary_rows: list[dict] = []
     for key in ("data", "rows", "items", "results", "matches", "values"):
         data = payload.get(key)
         if isinstance(data, list) and data:
-            rows = [row for row in data if isinstance(row, dict)]
-            if key in {"matches", "values"}:
-                rows.extend({"value": row} for row in data if isinstance(row, str))
+            if key == "results" and any(_is_search_group(row) for row in data):
+                rows: list[dict] = []
+                for row in data:
+                    if _is_search_group(row):
+                        rows.extend(_flatten_group_items(row))
+                    elif isinstance(row, dict):
+                        rows.append(row)
+            else:
+                rows = [row for row in data if isinstance(row, dict)]
+                if key in {"matches", "values"}:
+                    rows.extend({"value": row} for row in data if isinstance(row, str))
             if rows:
-                return rows
+                primary_rows = [{**top_meta, **row} for row in rows] if top_meta else rows
+                break
         if isinstance(data, dict):
             rows = records(data)
             if rows:
-                return rows
-    return [] if any(key in payload for key in ("error", "task_ref", "meta", "data")) else [payload]
+                primary_rows = [{**top_meta, **row} for row in rows] if top_meta else rows
+                break
+
+    if has_additional:
+        extra_rows: list[dict] = []
+        for extra_key in ("additional_results", "searches"):
+            if extra_key in payload:
+                extra_rows.extend(_extract_additional_groups(payload.get(extra_key)))
+        combined = primary_rows + extra_rows
+        if combined:
+            return combined
+    elif primary_rows:
+        return primary_rows
+
+    return [] if any(key in payload for key in _CONTAINER_KEYS) else [payload]
 
 
 def native_records(payload: dict) -> list[dict]:

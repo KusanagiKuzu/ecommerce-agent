@@ -24,6 +24,7 @@ from app.integrations.kleardata import (
     SALES_DATASETS,
     KlearData,
     approval_requested,
+    records,
     supports_market_tools,
 )
 from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
@@ -181,6 +182,134 @@ PRODUCT_REVIEWS_SCHEMA = {
     "additionalProperties": False,
 }
 MAX_TOOL_RESULT = 12000
+
+_CATEGORY_MODIFIER_PREFIXES = (
+    "便携式",
+    "全自动",
+    "多功能",
+    "家用",
+    "便携",
+    "小型",
+    "迷你",
+    "智能",
+    "无线",
+    "新款",
+    "户外",
+    "专业",
+    "高端",
+    "轻量",
+)
+
+
+def _expand_category_keywords(kw: str) -> list[str]:
+    """确定性拆解中文修饰前缀与复合词核心后缀，去重保序且排除原词。"""
+    text = (kw or "").strip()
+    if not text:
+        return []
+
+    candidates: list[str] = []
+
+    def add(term: str) -> None:
+        cleaned = term.strip()
+        if len(cleaned) >= 2 and cleaned != text and cleaned not in candidates:
+            candidates.append(cleaned)
+
+    stripped = text
+    changed = True
+    while changed:
+        changed = False
+        for prefix in _CATEGORY_MODIFIER_PREFIXES:
+            if stripped.startswith(prefix) and len(stripped) - len(prefix) >= 2:
+                stripped = stripped[len(prefix) :].strip()
+                add(stripped)
+                changed = True
+                break
+
+    if len(text) >= 4:
+        add(text[-3:])
+        add(text[-2:])
+    if len(stripped) >= 4 and stripped != text:
+        add(stripped[-3:])
+        add(stripped[-2:])
+
+    return candidates
+
+
+def _build_category_fallback_combos(field: str, kw: str) -> list[tuple[str, str]]:
+    """为 category_l3/category_l2 构造最多 4 组 (field, kw) 回退查询组合。"""
+    other_field = "category_l2" if field == "category_l3" else "category_l3"
+    expanded = _expand_category_keywords(kw)
+    combos: list[tuple[str, str]] = []
+
+    def add_combo(target_field: str, target_kw: str) -> None:
+        pair = (target_field, target_kw)
+        if target_kw and pair not in combos and len(combos) < 4:
+            combos.append(pair)
+
+    for term in expanded:
+        add_combo(field, term)
+        add_combo(other_field, term)
+        if len(combos) >= 4:
+            break
+
+    if len(combos) < 4:
+        add_combo(other_field, kw)
+
+    return combos[:4]
+
+
+def _merge_search_values_fallback(
+    fallback_data: dict[str, Any],
+    primary_combo: tuple[str, str],
+    additional_map: dict[str, tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """汇总去重回退搜索候选值，按 (field, value) 去重并标注 field 与 matched_by。"""
+    primary_field, primary_kw = primary_combo
+    merged: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for row in records(fallback_data):
+        if not isinstance(row, dict):
+            continue
+        group_name = row.get("name")
+        if isinstance(group_name, str) and group_name in additional_map:
+            default_field, default_kw = additional_map[group_name]
+        else:
+            default_field, default_kw = primary_field, primary_kw
+
+        row_field = str(row.get("field") or default_field)
+        matched_by = str(
+            row.get("matched_by") or row.get("keyword") or row.get("kw") or default_kw
+        )
+
+        raw_val = row.get("value")
+        if raw_val is None:
+            for cand_key in ("label", "text", "title"):
+                if row.get(cand_key) is not None:
+                    raw_val = row[cand_key]
+                    break
+        if raw_val is None:
+            continue
+        val_str = str(raw_val).strip()
+        if not val_str:
+            continue
+
+        dedup_key = (row_field, val_str)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        item = {
+            k: v
+            for k, v in row.items()
+            if k not in {"name", "keyword", "kw"}
+        }
+        item["value"] = val_str
+        item["field"] = row_field
+        item["matched_by"] = matched_by
+        merged.append(item)
+
+    return merged
 
 
 @dataclass(frozen=True)
@@ -636,6 +765,77 @@ async def execute_chat_tool(
             wait_seconds=0 if zero_budget else 12,
             extra_run_args=extra_run_args,
         )
+        if (
+            tool.operation == "search_values"
+            and not zero_budget
+            and inputs.get("field") in {"category_l3", "category_l2"}
+            and isinstance(data, dict)
+            and not approval_requested(data)
+            and not data.get("error")
+            and not records(data)
+        ):
+            orig_field = str(inputs["field"])
+            orig_kw = str(inputs.get("kw") or "").strip()
+            combos = _build_category_fallback_combos(orig_field, orig_kw)
+            if combos:
+                primary_field, primary_kw = combos[0]
+                limit = inputs["limit"]
+                fallback_inputs: dict[str, Any] = {
+                    "dataset": inputs["dataset"],
+                    "field": primary_field,
+                    "kw": primary_kw,
+                    "limit": limit,
+                }
+                additional_map: dict[str, tuple[str, str]] = {}
+                if len(combos) > 1:
+                    additional_searches = []
+                    for idx, (alt_field, alt_kw) in enumerate(combos[1:4], start=1):
+                        alt_name = f"alt_{idx}"
+                        additional_map[alt_name] = (alt_field, alt_kw)
+                        additional_searches.append(
+                            {
+                                "name": alt_name,
+                                "field": alt_field,
+                                "kw": alt_kw,
+                                "limit": limit,
+                            }
+                        )
+                    fallback_inputs["additional_searches"] = additional_searches
+                fallback_identity = json.dumps(
+                    [
+                        request_key,
+                        tool.connection_id,
+                        tool.revision,
+                        operation,
+                        "fallback",
+                        fallback_inputs,
+                    ],
+                    sort_keys=True,
+                )
+                fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
+                fallback_data = await KlearData(connection).run(
+                    operation,
+                    fallback_inputs,
+                    fallback_key,
+                    credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                    pages=pages,
+                    wait_seconds=12,
+                    extra_run_args=extra_run_args,
+                )
+                if (
+                    isinstance(fallback_data, dict)
+                    and not approval_requested(fallback_data)
+                    and not fallback_data.get("error")
+                ):
+                    merged_values = _merge_search_values_fallback(
+                        fallback_data,
+                        (primary_field, primary_kw),
+                        additional_map,
+                    )
+                    if merged_values:
+                        data = dict(fallback_data)
+                        data["values"] = merged_values
+                        data["expanded_from"] = orig_kw
     else:
         if quote_only and not tool.directory:
             raise McpError("请先确认查询范围后再继续")

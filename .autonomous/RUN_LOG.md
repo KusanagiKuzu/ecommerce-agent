@@ -188,3 +188,14 @@
   - `tests/test_settings_cache_aliases.py` & `tests/test_static_design_system.py`: 新增路由顺序、诊断透传、缓存统计与权限隔离、别名 LIKE 转义与删除、UI 钩子与 XSS 契约离线单测
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；87/87 离线单测在 `27.470s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P2-S7`（本轮已完成 `3/3` 切片上限，下一周期从 `P2-S7` 分析报告与对话结论一键导出能力起步）
+
+## [RUN-011 / Slice 1] 2026-12-07 03:58 (Asia/Shanghai) — Slice P2-S7
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/routes/operations.py`: 提取 `_resolve_finance_rows`，新增 `GET /operations/finance/export`（UTF-8 BOM CSV、缺失成本输出空串严禁造 `0`、`_sanitize_csv_cell` 防公式注入且保留合法负数）与 `GET /operations/daily-report/export`（结构化运营日报 Markdown 导出）
+  - `app/routes/chat.py`: 新增 `GET /chat/sessions/{conversation_id}/export`（校验 `_visible_user_ids` 跨用户 404 隔离，输出含会话标题、时间、问答轮次与工具执行摘要的 Markdown）
+  - `app/static/index.html` & `app/static/app.js` & `app/static/workbench.css`: 财务看板新增 `#finance-export-csv` / `#finance-print-btn`，运营日报新增 Markdown 导出与打印，AI 对话新增 `#chat-export-md` / `#chat-print-btn` 及每轮「导出结论 (.md)」，统一通过 `downloadAuthedFile` 鉴权下载；`workbench.css` 末尾新增完整 `@media print` 样式（浅色高对比打印背景、隐藏侧边栏与交互控件、解除 `100dvh`/`overflow` 截断）；递增 `workbench.css?v=12`、`app.js?v=16`
+  - `tests/test_operations_finance.py` & `tests/test_chat_management.py` & `tests/test_static_design_system.py` & `tests/test_chat_ui_contracts.py`: 补充 BOM CSV/防注入/缺失不造 0、日报与会话跨用户导出隔离、`@media print` 与 XSS 安全回归单测
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；91/91 离线单测在 `31.102s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P2-S8`（满足自动续推门禁，继续推进本轮第 2 个切片）

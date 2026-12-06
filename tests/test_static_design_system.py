@@ -133,8 +133,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=11', self.index_html)
-        self.assertIn('/static/app.js?v=15', self.index_html)
+        self.assertIn('/static/workbench.css?v=12', self.index_html)
+        self.assertIn('/static/app.js?v=16', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -306,6 +306,48 @@ class StaticDesignSystemTests(unittest.TestCase):
 
         for selector in (".mcp-stdio-fields", ".mcp-diagnostic", ".mcp-cache-alias-panel"):
             self.assertIn(selector, self.workbench_css)
+
+    def test_p2_s7_export_hooks_and_print_stylesheet_contracts(self) -> None:
+        inspector = _parse_html("index.html")
+        for element_id, ancestor_id in (
+            ("finance-export-csv", "page-overview"),
+            ("finance-print-btn", "page-overview"),
+            ("chat-export-md", "page-chat"),
+            ("chat-print-btn", "page-chat"),
+        ):
+            node = _find_by_id(inspector, element_id)
+            self.assertIsNotNone(node, f"Missing #{element_id} in index.html")
+            self.assertTrue(
+                any(anc.get("id") == ancestor_id for anc in node["ancestors"]),
+                f"#{element_id} must live inside #{ancestor_id}",
+            )
+
+        self.assertIn("/operations/finance/export", self.app_js)
+        self.assertIn("导出财务 CSV", self.index_html)
+        self.assertIn("打印财务看板", self.index_html)
+        self.assertIn("导出日报 Markdown (.md)", self.app_js)
+        self.assertIn("打印日报", self.app_js)
+        self.assertIn("导出对话 (.md)", self.index_html)
+        self.assertIn("打印对话", self.index_html)
+        self.assertIn("导出结论 (.md)", self.app_js)
+        self.assertIn("window.print()", self.app_js)
+
+        self.assertIn("@media print", self.workbench_css)
+        print_section = self.workbench_css.split("@media print", 1)[1]
+        for required in (
+            ".sidebar",
+            ".topbar",
+            "#chat-history-drawer",
+            ".chat-input-form",
+            ".toolbar-panel",
+            ".chat-message-actions",
+            ".finance-toolbar",
+            ".dashboard:has(#page-chat.is-visible)",
+            ".finance-kpi-grid",
+            ".finance-chart-svg",
+            "overflow: visible !important",
+        ):
+            self.assertIn(required, print_section, f"Missing {required} in @media print")
 
 
 if __name__ == "__main__":

@@ -9,18 +9,19 @@ from datetime import date
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from langgraph.errors import NodeCancelledError
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select
 
 from app.agents.llm import ModelError
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
-from app.db.models import ConversationSession, DailyReport, Research, Watch
+from app.db.models import ConversationMessage, ConversationSession, DailyReport, Research, Watch
 from app.deps import get_db
 from app.integrations.mcp_client import McpError
-from app.memory.service import MARKDOWN, reference
+from app.memory.service import MARKDOWN, _has_tool_markup, reference
 
 router = APIRouter(tags=["AI 助手与文案"])
 logger = logging.getLogger(__name__)
@@ -162,6 +163,109 @@ def get_chat_history(
 ):
     return request.app.state.memory.list_conversation_messages(
         db, str(conversation_id), user_id=current_user.username
+    )
+
+
+def _format_export_time(dt) -> str:
+    if dt is None:
+        return "—"
+    return dt.isoformat(sep=" ", timespec="seconds")
+
+
+@router.get("/chat/sessions/{conversation_id}/export")
+def export_chat_session_markdown(
+    conversation_id: UUID,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """导出指定会话的结构化 Markdown（含会话标题、时间、问答轮次与工具执行摘要）。"""
+    conv_id = str(conversation_id)
+    session_row = db.get(ConversationSession, conv_id)
+    if session_row is None or session_row.user_id not in request.app.state.memory._visible_user_ids(
+        current_user.username
+    ):
+        raise HTTPException(status_code=404, detail="会话不存在")
+
+    rows = db.scalars(
+        select(ConversationMessage)
+        .where(ConversationMessage.conversation_id == conv_id)
+        .order_by(ConversationMessage.id.asc())
+    ).all()
+
+    title = (session_row.title or "").strip() or conv_id
+    lines: list[str] = [
+        f"# {title}",
+        "",
+        f"- 会话 ID：{conv_id}",
+        f"- 创建时间：{_format_export_time(session_row.created_at)}",
+        f"- 更新时间：{_format_export_time(session_row.updated_at)}",
+        "",
+    ]
+
+    turn_index = 0
+    pending_tools: list[ConversationMessage] = []
+    for row in rows:
+        if row.role == "tool":
+            pending_tools.append(row)
+            continue
+        if row.role == "user":
+            turn_index += 1
+            pending_tools = []
+            lines.extend(
+                [
+                    f"## 第 {turn_index} 轮 · 用户提问（{_format_export_time(row.created_at)}）",
+                    "",
+                    row.content or "",
+                    "",
+                ]
+            )
+            continue
+        if row.role == "assistant":
+            if turn_index == 0:
+                turn_index = 1
+            if pending_tools or row.sources:
+                lines.extend(["### 工具执行摘要", ""])
+                seen_tools: set[str] = set()
+                for tool_msg in pending_tools:
+                    t_name = tool_msg.tool_name or "tool"
+                    seen_tools.add(t_name)
+                    preview = (tool_msg.content or "").replace("\n", " ").strip()[:160]
+                    lines.append(
+                        f"- 工具 `{t_name}`：{preview}" if preview else f"- 工具 `{t_name}`：已执行"
+                    )
+                for src in row.sources or []:
+                    if isinstance(src, dict):
+                        label = str(src.get("title") or src.get("name") or src.get("ref") or "").strip()
+                        if label and label not in seen_tools:
+                            lines.append(f"- 来源参考：{label}")
+                lines.append("")
+                pending_tools = []
+
+            content = (
+                "这条回复生成异常，请重新发送问题。"
+                if _has_tool_markup(row.content)
+                else (row.content or "")
+            )
+            lines.extend(
+                [
+                    f"## 第 {turn_index} 轮 · AI 结论（{_format_export_time(row.created_at)}）",
+                    "",
+                    content,
+                    "",
+                ]
+            )
+
+    if turn_index == 0:
+        lines.extend(["暂无对话记录。", ""])
+
+    md_text = "\n".join(lines)
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="chat_session_{conv_id}.md"',
+        },
     )
 
 

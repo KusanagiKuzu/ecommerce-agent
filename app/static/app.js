@@ -10,6 +10,8 @@ let sessionListRequest = 0;
 let pendingTimer;
 let activeChatAbort = null;
 let sessionSearchTimer;
+let currentChatHistory = [];
+let chatSessionsCache = [];
 const recentTurnTraces = new Map();
 const chatWorkspace = $(".chat-workspace");
 const chatHistoryToggle = $("#chat-history-toggle");
@@ -417,6 +419,80 @@ async function copyMarkdownText(markdownText, btn) {
   }
 }
 
+async function downloadAuthedFile(path, fallbackFilename, errorPrefix = "导出失败") {
+  const token = localStorage.getItem("access_token");
+  const response = await fetch(path, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (response.status === 401) {
+    for (const key of ["access_token", "username", "display_name", "role"]) {
+      localStorage.removeItem(key);
+    }
+    if (window.location.pathname !== "/login") {
+      const target = window.location.pathname + window.location.search + window.location.hash;
+      window.location.replace(`/login?redirect=${encodeURIComponent(target || "/")}`);
+    }
+    throw new Error("登录状态已失效，请重新登录");
+  }
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : `${errorPrefix}（${response.status}）`);
+  }
+  const blob = await response.blob();
+  download(fallbackFilename, blob, blob.type || "application/octet-stream");
+}
+
+function syncChatExportButton() {
+  const exportBtn = $("#chat-export-md");
+  if (!exportBtn) return;
+  const hasMessages = currentChatHistory.some(entry => entry.role === "user" || entry.role === "assistant");
+  exportBtn.disabled = !conversation && !hasMessages;
+}
+
+function buildChatTurnMarkdown(userQuestion, assistantEntry, traces = []) {
+  const lines = ["# AI 运营助手结论", ""];
+  if (assistantEntry?.created_at) {
+    lines.push(`- 时间：${timestamp(assistantEntry.created_at)}`, "");
+  }
+  if (userQuestion) {
+    lines.push("## 提问", "", String(userQuestion), "");
+  }
+  if (Array.isArray(traces) && traces.length) {
+    lines.push("## 工具执行摘要", "");
+    for (const trace of traces) {
+      const stateText = trace.status === "running" ? "进行中" : "已完成";
+      lines.push(`- ${friendlyChatToolName(trace.tool)}（${stateText} · ${formatTraceMetaText(trace)}）`);
+    }
+    lines.push("");
+  }
+  lines.push("## 回答结论", "", String(assistantEntry?.content || ""), "");
+  if (assistantEntry?.sources?.length) {
+    const labels = [...new Set(assistantEntry.sources.map(source =>
+      friendlyChatToolName(source.title || source.ref || "")).filter(Boolean))];
+    if (labels.length) {
+      lines.push("## 数据来源", "", labels.map(item => `- ${item}`).join("\n"), "");
+    }
+  }
+  return lines.join("\n");
+}
+
+function buildChatSessionMarkdown(history = []) {
+  const lines = ["# AI 运营助手对话记录", ""];
+  let turnIndex = 0;
+  let lastUser = "";
+  for (const entry of history) {
+    if (entry.role === "user") {
+      turnIndex += 1;
+      lastUser = entry.content || "";
+      lines.push(`## 第 ${turnIndex} 轮 · 用户提问`, "", lastUser, "");
+    } else if (entry.role === "assistant") {
+      if (turnIndex === 0) turnIndex = 1;
+      lines.push(`## 第 ${turnIndex} 轮 · AI 结论`, "", entry.content || "", "");
+    }
+  }
+  return lines.join("\n");
+}
+
 function collectChatFormPayload(rawMessage) {
   const form = $("#chat-form");
   const formData = fields(form);
@@ -572,6 +648,8 @@ function buildEntryTraces(entry, isLatestAssistant) {
 }
 
 function renderMessages(history, { preserveScroll = false } = {}) {
+  currentChatHistory = Array.isArray(history) ? history : [];
+  syncChatExportButton();
   const target = $("#chat-messages");
   const scrollTop = target.scrollTop;
   const nearBottom = target.scrollHeight - scrollTop - target.clientHeight < 48;
@@ -662,7 +740,14 @@ function renderMessages(history, { preserveScroll = false } = {}) {
         const copyBtn = button("复制 Markdown", () =>
           void copyMarkdownText(entry.content, copyBtn),
         "chat-msg-action-btn chat-action-copy");
-        actions.append(copyBtn);
+        const exportTurnBtn = button("导出结论 (.md)", () =>
+          download(
+            `AI结论-${turnUserId || entry.id || "reply"}.md`,
+            buildChatTurnMarkdown(turnUserContent, entry, traces),
+            "text/markdown;charset=utf-8",
+          ),
+        "chat-msg-action-btn chat-action-export");
+        actions.append(copyBtn, exportTurnBtn);
       }
       if (conversation && turnUserId != null) {
         const regenBtn = button("重新生成", () =>
@@ -760,7 +845,14 @@ function appendStreamingTurn(userText) {
         const copyBtn = button("复制 Markdown", () =>
           void copyMarkdownText(rawText, copyBtn),
         "chat-msg-action-btn chat-action-copy");
-        actions.append(copyBtn);
+        const exportTurnBtn = button("导出结论 (.md)", () =>
+          download(
+            "AI结论-已停止生成.md",
+            buildChatTurnMarkdown(userText, { content: rawText }, traces),
+            "text/markdown;charset=utf-8",
+          ),
+        "chat-msg-action-btn chat-action-export");
+        actions.append(copyBtn, exportTurnBtn);
         aiContent.append(actions);
       } else {
         streamText.remove();
@@ -797,6 +889,8 @@ async function loadChat() {
     api("/api/competitors"),
   ]);
   if (revision !== sessionListRequest) return;
+  chatSessionsCache = Array.isArray(sessions) ? sessions : [];
+  syncChatExportButton();
   const sessionList = $("#chat-session-list");
   const scrollTop = sessionList.scrollTop;
   sessionList.replaceChildren(...sessions.map(item => {
@@ -938,6 +1032,24 @@ $("#chat-new-session").addEventListener("click", () => {
 });
 $("#chat-history-refresh").addEventListener("click", event =>
   void busy($(".chat-history-panel"), event.currentTarget, loadChat));
+$("#chat-export-md")?.addEventListener("click", () => {
+  if (!conversation) {
+    if (!currentChatHistory.length) return;
+    download("AI对话记录.md", buildChatSessionMarkdown(currentChatHistory), "text/markdown;charset=utf-8");
+    return;
+  }
+  void busy($("#chat-form"), $("#chat-export-md"), async () => {
+    const meta = chatSessionsCache.find(item => item.id === conversation);
+    const safeTitle = (meta?.title || conversation).replace(/[\\/:*?"<>|]+/g, "_").slice(0, 60);
+    await downloadAuthedFile(
+      `/chat/sessions/${encodeURIComponent(conversation)}/export`,
+      `${safeTitle || "AI对话记录"}.md`,
+      "对话导出失败",
+    );
+    return "已导出会话 Markdown";
+  });
+});
+$("#chat-print-btn")?.addEventListener("click", () => window.print());
 $("#chat-session-search")?.addEventListener("input", () => {
   clearTimeout(sessionSearchTimer);
   sessionSearchTimer = setTimeout(() => {
@@ -1075,6 +1187,98 @@ const alertStatusOptions = [
   ["ignored", "忽略"],
 ];
 
+function buildDailyReportMarkdown(report, alertTasks = []) {
+  const summary = report?.summary || {};
+  const alerts = Array.isArray(report?.alerts) ? report.alerts : [];
+  const metrics = Array.isArray(report?.metrics) ? report.metrics : [];
+  const taskMap = new Map(
+    (Array.isArray(alertTasks) ? alertTasks : []).map(task => [`${task.store}::${task.sku}::${task.alert_type}`, task]),
+  );
+  const statusLabelMap = new Map(alertStatusOptions);
+  const lines = [
+    `# 运营日报（${report.day}）`,
+    "",
+    `- 基准期：${report.baseline_start || "—"} 起的前七日`,
+    "",
+    "## 核心指标",
+    "",
+    `- 销量：${fmt(summary.units)}（较前一日 ${pct(summary.units_change)}）`,
+    `- 销售额：${summary.sales == null ? "—" : `¥${fmt(summary.sales)}`}（较前一日 ${pct(summary.sales_change)}）`,
+    `- 访客：${fmt(summary.visitors)}`,
+    `- 转化率：${pct(summary.conversion)}`,
+    `- 退款率：${pct(summary.refund_rate)}`,
+    `- 异常数：${fmt(alerts.length)}`,
+    "",
+    "## 异常诊断",
+    "",
+  ];
+  if (report?.director_report?.summary) {
+    lines.push(String(report.director_report.summary), "");
+  }
+  if (alerts.length) {
+    lines.push("| 店铺 | SKU | 级别 | 异常 | 当前 | 基准 | 处理状态 | AI 归因 / 评价 |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const item of alerts) {
+      const task = taskMap.get(`${item.store}::${item.sku}::${item.code}`);
+      const sevKey = task?.severity || item.severity || "medium";
+      const sevLabel = severityMeta[sevKey]?.[0] || "关注";
+      const curVal = item.code === "stock" ? `${fmt(item.stock)} 件 / ${fmt(item.value)} 天` : pct(item.value);
+      const refVal = item.code === "stock" ? `${item.reference} 天` : pct(item.reference);
+      const statusLabel = statusLabelMap.get(task?.status || item.status || "pending") || "待处理";
+      const noteText = (
+        task?.ai_cause
+        || item.agent_result?.summary
+        || (item.reviews || []).map(review => `${review.day} ${review.text}`).join("；")
+        || "—"
+      ).replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+      lines.push(`| ${item.store || "—"} | ${item.sku || "—"} | ${sevLabel} | ${item.label || item.code || "—"} | ${curVal} | ${refVal} | ${statusLabel} | ${noteText} |`);
+    }
+    lines.push("");
+  } else {
+    lines.push("当前数据未触发异常。", "");
+  }
+  if (report?.agent_analysis?.report) {
+    lines.push("### AI 排查结论", "", String(report.agent_analysis.report), "");
+  }
+  lines.push("## 商品经营明细", "");
+  if (metrics.length) {
+    lines.push("| 店铺 | SKU | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    for (const item of metrics) {
+      lines.push(`| ${item.store || "—"} | ${item.sku || "—"} | ${fmt(item.units)} | ${pct(item.units_change)} | ${fmt(item.sales)} | ${fmt(item.visitors)} | ${fmt(item.orders)} | ${pct(item.conversion)} | ${pct(item.refund_rate)} | ${fmt(item.stock)} | ${fmt(item.stock_days)} |`);
+    }
+    lines.push("");
+  } else {
+    lines.push("暂无商品经营明细。", "");
+  }
+  if (report?.competitor_changes?.length) {
+    lines.push("## 同期相关商品变动", "");
+    lines.push("| 商品类型 | 商品 | 快照 | 变动字段 |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const item of report.competitor_changes) {
+      const fieldsText = Object.keys(item.changes || {}).map(field => watchLabels[field] || field).join("、") || "—";
+      lines.push(`| ${item.product_type || "—"} | ${item.name || "—"} | ${item.snapshot_id ?? "—"} | ${fieldsText} |`);
+    }
+    lines.push("");
+  }
+  const suggestions = [];
+  for (const risk of report?.director_report?.top_risks || []) {
+    for (const act of risk.recommended_actions || []) {
+      suggestions.push(`- [${risk.store || ""} ${risk.sku || ""}] ${act}`.trim());
+    }
+  }
+  if (!suggestions.length && alerts.length) {
+    for (const item of alerts.slice(0, 10)) {
+      suggestions.push(`- 核查 ${item.store || "店铺"} ${item.sku || ""} 的「${item.label || item.code}」异常原因并推进闭环处理。`);
+    }
+  }
+  lines.push("## 行动建议", "");
+  if (suggestions.length) lines.push(...suggestions);
+  else lines.push("- 当前经营指标平稳，暂未触发异常告警，建议保持日常监控。");
+  lines.push("");
+  return lines.join("\n");
+}
+
 function renderDaily(report, alertTasks = []) {
   dailyOutput.replaceChildren();
   diagnosisOutput.replaceChildren();
@@ -1169,7 +1373,18 @@ function renderDaily(report, alertTasks = []) {
       report.competitor_changes.map(item => [item.product_type, item.name, item.snapshot_id,
         Object.keys(item.changes).map(field => watchLabels[field]).join("、")])));
   }
-  dailyOutput.append(button("导出日报数据", () => download(`运营日报-${report.day}.json`, JSON.stringify(report, null, 2))));
+
+  const exportActions = el("div", null, { class: "form-actions daily-export-actions" });
+  exportActions.append(
+    button("导出日报数据", () => download(`运营日报-${report.day}.json`, JSON.stringify(report, null, 2))),
+    button(
+      "导出日报 Markdown (.md)",
+      () => download(`运营日报-${report.day}.md`, buildDailyReportMarkdown(report, alertTasks), "text/markdown;charset=utf-8"),
+      "ghost-button daily-export-md",
+    ),
+    button("打印日报", () => window.print(), "ghost-button daily-print-btn"),
+  );
+  dailyOutput.append(exportActions);
 }
 
 async function loadDaily() {
@@ -1607,6 +1822,22 @@ async function loadDates() {
 }
 
 financePlatformFilter?.addEventListener("change", () => void loadFinanceOverview());
+$("#finance-export-csv")?.addEventListener("click", () => {
+  const trigger = $("#finance-export-csv");
+  const statusRegion = $("#finance-export-status");
+  void busy(statusRegion, trigger, async () => {
+    const selectedPlatform = financePlatformFilter?.value || "";
+    const params = new URLSearchParams({ days: "30" });
+    if (selectedPlatform) params.set("platform", selectedPlatform);
+    await downloadAuthedFile(
+      `/operations/finance/export?${params.toString()}`,
+      "finance_overview_export.csv",
+      "财务导出失败",
+    );
+    return "已导出财务 CSV（UTF-8 BOM）。";
+  });
+});
+$("#finance-print-btn")?.addEventListener("click", () => window.print());
 
 submit($("#operations-upload"), async form => {
   const data = await api("/imports/operations", "POST", new FormData(form));
@@ -1616,29 +1847,7 @@ submit($("#operations-upload"), async form => {
 });
 $("#download-template").addEventListener("click", () => {
   void busy($("#operations-upload"), $("#download-template"), async () => {
-    const token = localStorage.getItem("access_token");
-    const response = await fetch("/imports/operations/template", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (response.status === 401) {
-      for (const key of ["access_token", "username", "display_name", "role"]) {
-        localStorage.removeItem(key);
-      }
-      if (window.location.pathname !== "/login") {
-        const target = window.location.pathname + window.location.search + window.location.hash;
-        window.location.replace(`/login?redirect=${encodeURIComponent(target || "/")}`);
-      }
-      throw new Error("登录状态已失效，请重新登录");
-    }
-    if (!response.ok) {
-      const body = await response.json().catch(() => null);
-      throw new Error(typeof body?.detail === "string" ? body.detail : `模板下载失败（${response.status}）`);
-    }
-    const blob = await response.blob();
-    const href = URL.createObjectURL(blob);
-    const link = el("a", null, { href, download: "operations-template.csv" });
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(href), 1000);
+    await downloadAuthedFile("/imports/operations/template", "operations-template.csv", "模板下载失败");
     return "已下载标准经营表模板（含平台与财务列）。";
   });
 });

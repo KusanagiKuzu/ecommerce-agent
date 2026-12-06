@@ -1615,11 +1615,26 @@ td {
 }
 .finance-toolbar {
   display: flex;
-  align-items: center;
+  flex-wrap: wrap;
+  align-items: flex-end;
   gap: 10px;
+}
+.finance-toolbar > button {
+  min-height: 40px;
+  white-space: nowrap;
 }
 .finance-filter-field {
   min-width: 180px;
+}
+.daily-export-actions {
+  margin-top: 14px;
+}
+.chat-export-session-btn,
+.chat-print-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
 }
 .finance-warning-banner {
   display: flex;
@@ -1770,4 +1785,197 @@ td {
   color: var(--text-secondary);
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
+}
+
+/* ── 打印级样式（强制浅色高对比、隐藏交互壳层、解除滚动截断） ── */
+@media print {
+  :root,
+  :root[data-theme="dark"],
+  [data-theme="dark"] {
+    color-scheme: light;
+    --app-canvas: #ffffff;
+    --app-surface: #ffffff;
+    --app-surface-elevated: #ffffff;
+    --app-soft: #f8fafc;
+    --app-surface-hover: #f8fafc;
+    --app-ink: #0f172a;
+    --app-text: #334155;
+    --app-muted: #475569;
+    --app-line: #cbd5e1;
+    --app-control: #94a3b8;
+    --app-table-head-bg: #f1f5f9;
+    --app-table-head-ink: #0f172a;
+    --app-code-bg: #f8fafc;
+    --app-code-ink: #0f172a;
+    --app-code-border: #cbd5e1;
+    --app-inline-code-bg: #eef2ff;
+    --app-inline-code-ink: #1e3a8a;
+    --app-quote-bg: #f8fafc;
+    --app-quote-border: #64748b;
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-raised: #ffffff;
+    --surface-hover: #f8fafc;
+    --ink: #0f172a;
+    --text-secondary: #334155;
+    --muted: #475569;
+    --border: #cbd5e1;
+    --border-strong: #94a3b8;
+  }
+
+  * {
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  html,
+  body {
+    height: auto !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .sidebar,
+  #sidebar-dismiss,
+  .topbar,
+  #chat-history-drawer,
+  #chat-history-backdrop,
+  .chat-input-form,
+  .chat-connection-status,
+  .toolbar-panel,
+  .chat-message-actions,
+  .finance-toolbar,
+  .daily-export-actions,
+  #operations-upload,
+  .business-panel:has(#operations-upload),
+  .hero-actions,
+  .form-actions,
+  .chat-cost-confirmation,
+  .chat-data-options,
+  .chat-inline-edit,
+  dialog {
+    display: none !important;
+  }
+
+  .app-shell {
+    display: block !important;
+    min-height: 0 !important;
+    background: #ffffff !important;
+  }
+
+  .dashboard,
+  .dashboard:has(#page-chat.is-visible) {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+
+  .page.is-visible,
+  #page-chat.is-visible {
+    display: block !important;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+  }
+
+  .chat-workspace,
+  .chat-panel,
+  .chat-messages,
+  .chat-table-scroll,
+  .table-wrap,
+  .finance-chart-wrap,
+  .selection-shell,
+  .selection-workspace-panel {
+    display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    border-color: #cbd5e1 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+
+  .business-panel,
+  .panel,
+  .metric-tile,
+  .finance-kpi-card,
+  .chat-message.assistant .message-content {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    border-color: #cbd5e1 !important;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .chat-message.user .message-content {
+    background: #f1f5f9 !important;
+    color: #0f172a !important;
+    border: 1px solid #cbd5e1 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .chat-message.assistant {
+    max-width: 100% !important;
+  }
+
+  .chat-markdown {
+    max-width: 100% !important;
+    color: #0f172a !important;
+  }
+
+  .finance-kpi-grid {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+
+  .finance-chart-svg {
+    display: block !important;
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    height: auto !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .finance-warning-banner,
+  .finance-notice-banner,
+  .badge-pill {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .finance-trend-section,
+  .chat-message,
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  table,
+  .chat-table-scroll table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+  }
+
+  th,
+  td {
+    border-color: #cbd5e1 !important;
+    color: #0f172a !important;
+  }
+
+  .alert-status-select {
+    border: 0 !important;
+    background: transparent !important;
+    color: #0f172a !important;
+    padding: 0 !important;
+    appearance: none;
+  }
 }

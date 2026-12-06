@@ -68,7 +68,7 @@
 - [x] **P2-S6**：升级「设置 → MCP 对接」（`app/static/mcp-settings.js`、`app/routes/settings.py`）：
   - MCP 配置弹窗支持 `stdio` 传输表单（`command` / `args` / 脱敏 `env`）与连通性诊断提示；
   - 新增「缓存与别名管理」接口与面板：展示 `McpQueryCache` 命中统计/缓存条数（支持手动清理）以及 `CategoryAlias` 类目别名列表（支持查看与删除），补充离线单测。
-- [ ] **P2-S7**：实现分析报告与对话结论一键导出能力：
+- [x] **P2-S7**：实现分析报告与对话结论一键导出能力：
   - 支持在 AI 对话、运营日报与财务看板一键导出结构化 Markdown（`.md`）、财务数据 CSV（UTF-8 BOM 兼容 Excel）以及整洁的打印级视图（`window.print()` 专用 `@media print` 样式），补充离线单测。
 
 ## Epic 11：Phase 2 全站回归验收与细节打磨

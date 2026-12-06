@@ -589,6 +589,56 @@ class ChatManagementAPITests(unittest.TestCase):
             ).json()
             self.assertEqual(len(alice_msgs_after), 2)
 
+    def test_export_chat_session_markdown_and_cross_user_isolation(self) -> None:
+        app = create_app(settings=_make_settings(self.tmp_path / "export_chat.db"), llm=FakeSmartLLM())
+        with TestClient(app) as client:
+            admin_headers = _auth_headers(client, "admin", "admin123")
+            alice_headers = self._create_user(client, admin_headers, "alice", "alice123")
+            bob_headers = self._create_user(client, admin_headers, "bob", "bob123")
+
+            r1 = client.post(
+                "/chat",
+                headers=alice_headers,
+                json={"message": "查看我们本地经营数据的整体经营概览"},
+            ).json()
+            conv_id = r1["conversation_id"]
+            client.patch(
+                f"/chat/sessions/{conv_id}",
+                headers=alice_headers,
+                json={"title": "店铺经营复盘会话"},
+            )
+
+            # 未登录 -> 401
+            self.assertEqual(client.get(f"/chat/sessions/{conv_id}/export").status_code, 401)
+            # 跨用户导出 -> 404
+            self.assertEqual(
+                client.get(f"/chat/sessions/{conv_id}/export", headers=bob_headers).status_code,
+                404,
+            )
+            # 不存在的会话 -> 404
+            self.assertEqual(
+                client.get(
+                    "/chat/sessions/00000000-0000-0000-0000-000000000000/export",
+                    headers=alice_headers,
+                ).status_code,
+                404,
+            )
+
+            res = client.get(f"/chat/sessions/{conv_id}/export", headers=alice_headers)
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertIn("text/markdown", res.headers.get("content-type", ""))
+            self.assertIn(
+                f'filename="chat_session_{conv_id}.md"',
+                res.headers.get("content-disposition", ""),
+            )
+            md = res.content.decode("utf-8")
+            self.assertIn("# 店铺经营复盘会话", md)
+            self.assertIn(f"会话 ID：{conv_id}", md)
+            self.assertIn("第 1 轮 · 用户提问", md)
+            self.assertIn("第 1 轮 · AI 结论", md)
+            self.assertIn("工具执行摘要", md)
+            self.assertIn("查看我们本地经营数据的整体经营概览", md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import csv
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from io import StringIO
-from typing import Literal
+from typing import Any, Literal
 from zipfile import BadZipFile
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
@@ -121,14 +123,95 @@ def download_operations_template(
     )
 
 
-@router.get("/operations/finance/overview")
-def finance_overview(
-    days: int = Query(30, ge=1, le=365),
-    platform: str | None = None,
-    store: str | None = None,
-    _: UserInfo = Depends(get_current_user),
-    db=Depends(get_db),
-):
+FINANCE_EXPORT_HEADERS = [
+    "日期",
+    "平台",
+    "销售额",
+    "订单数",
+    "货品成本",
+    "广告花费",
+    "平台扣点",
+    "物流费",
+    "退款金额",
+    "毛利",
+    "毛利率%",
+    "净利",
+    "净利率%",
+    "推广ROI",
+    "保本ROI",
+    "投放预警状态",
+    "缺失字段提示",
+]
+
+_SAFE_CSV_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_AD_ROI_STATUS_LABELS = {
+    "loss_making": "亏本投放预警",
+    "healthy": "投放健康",
+    "insufficient_data": "数据不足（暂不判定）",
+}
+
+
+def _sanitize_csv_cell(value: Any) -> str:
+    """防 CSV 公式注入：非纯数字文本若以危险前缀开头，前置单引号。"""
+    if value is None:
+        return ""
+    text = str(value)
+    if not text:
+        return ""
+    if not _SAFE_CSV_NUMBER_RE.fullmatch(text) and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + text
+    return text
+
+
+def _format_decimal_cell(value: Decimal | None, *, scale: Decimal = Decimal("0.01"), multiplier: Decimal = Decimal("1")) -> str:
+    if value is None:
+        return ""
+    scaled = (Decimal(value) * multiplier).quantize(scale, rounding=ROUND_HALF_UP)
+    return f"{scaled:.2f}"
+
+
+def _strict_orders_sum(rows: list[StoreDaily]) -> int | None:
+    if not rows or any(row.orders is None for row in rows):
+        return None
+    return sum(int(row.orders) for row in rows if row.orders is not None)
+
+
+def _format_finance_csv_row(
+    date_label: str,
+    platform_label: str,
+    rows: list[StoreDaily],
+    metrics: dict[str, Any],
+) -> list[str]:
+    orders_total = _strict_orders_sum(rows)
+    cells: list[Any] = [
+        date_label,
+        platform_label,
+        _format_decimal_cell(metrics.get("sales")),
+        "" if orders_total is None else str(orders_total),
+        _format_decimal_cell(metrics.get("product_cost")),
+        _format_decimal_cell(metrics.get("ad_spend")),
+        _format_decimal_cell(metrics.get("platform_fee")),
+        _format_decimal_cell(metrics.get("logistics_fee")),
+        _format_decimal_cell(metrics.get("refund_amount")),
+        _format_decimal_cell(metrics.get("gross_profit")),
+        _format_decimal_cell(metrics.get("gross_margin"), multiplier=Decimal("100")),
+        _format_decimal_cell(metrics.get("net_profit")),
+        _format_decimal_cell(metrics.get("net_margin"), multiplier=Decimal("100")),
+        _format_decimal_cell(metrics.get("ad_roi")),
+        _format_decimal_cell(metrics.get("breakeven_roi")),
+        _AD_ROI_STATUS_LABELS.get(metrics.get("ad_roi_status", ""), "数据不足（暂不判定）"),
+        metrics.get("missing_notice") or "",
+    ]
+    return [_sanitize_csv_cell(cell) for cell in cells]
+
+
+def _resolve_finance_rows(
+    db,
+    *,
+    days: int,
+    platform: str | None,
+    store: str | None,
+) -> tuple[list[StoreDaily], list[str], tuple[date, date] | None, str | None, str | None]:
     norm_platform = (platform or "").strip().lower() or None
     if norm_platform is not None and norm_platform not in VALID_PLATFORMS:
         raise HTTPException(
@@ -142,6 +225,20 @@ def finance_overview(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return rows, available_platforms, date_range, norm_platform, norm_store
+
+
+@router.get("/operations/finance/overview")
+def finance_overview(
+    days: int = Query(30, ge=1, le=365),
+    platform: str | None = None,
+    store: str | None = None,
+    _: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    rows, available_platforms, date_range, norm_platform, norm_store = _resolve_finance_rows(
+        db, days=days, platform=platform, store=store
+    )
 
     summary = calculate_finance_metrics(rows)
 
@@ -225,6 +322,59 @@ def finance_overview(
     }
 
 
+@router.get("/operations/finance/export")
+def export_finance_csv(
+    days: int = Query(30, ge=1, le=365),
+    platform: str | None = None,
+    store: str | None = None,
+    _: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """导出财务利润看板汇总与分日明细 CSV（含 UTF-8 BOM 与公式注入防护）。"""
+    rows, _, _, norm_platform, _ = _resolve_finance_rows(
+        db, days=days, platform=platform, store=store
+    )
+    summary = calculate_finance_metrics(rows)
+
+    buf = StringIO(newline="")
+    writer = csv.writer(buf, lineterminator="\r\n")
+    writer.writerow(FINANCE_EXPORT_HEADERS)
+    writer.writerow(
+        _format_finance_csv_row(
+            "汇总",
+            norm_platform or "全部平台",
+            rows,
+            summary,
+        )
+    )
+
+    by_day_platform: dict[tuple[date, str], list[StoreDaily]] = defaultdict(list)
+    for row in rows:
+        plat_key = (row.platform or "").strip().lower()
+        by_day_platform[(row.day, plat_key)].append(row)
+
+    for day_key, plat_key in sorted(by_day_platform.keys()):
+        group_rows = by_day_platform[(day_key, plat_key)]
+        group_metrics = calculate_finance_metrics(group_rows)
+        writer.writerow(
+            _format_finance_csv_row(
+                day_key.isoformat(),
+                plat_key,
+                group_rows,
+                group_metrics,
+            )
+        )
+
+    payload = b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
+    return Response(
+        content=payload,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="finance_overview_export.csv"',
+        },
+    )
+
+
 @router.get("/reports/dates")
 def report_dates(
     _: UserInfo = Depends(get_current_user),
@@ -283,6 +433,152 @@ def daily_report(
     if not row:
         raise HTTPException(404, "尚无该日运营日报")
     return row.data
+
+
+def _fmt_md_num(value: Any) -> str:
+    if value is None:
+        return "—"
+    return str(value)
+
+
+def _fmt_md_pct(value: Any) -> str:
+    if value is None:
+        return "—"
+    pct_val = (Decimal(str(value)) * Decimal("100")).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    return f"{pct_val:.2f}%"
+
+
+def _build_daily_report_markdown(report: dict[str, Any]) -> str:
+    report_day = str(report.get("day") or "")
+    summary = report.get("summary") or {}
+    alerts = report.get("alerts") or []
+    metrics = report.get("metrics") or []
+    director = report.get("director_report") or {}
+    agent_analysis = report.get("agent_analysis") or {}
+
+    lines: list[str] = [
+        f"# 运营日报（{report_day}）",
+        "",
+        f"- 基准期：{report.get('baseline_start') or '—'} 起前七日",
+        "",
+        "## 核心指标",
+        "",
+        f"- 销量：{_fmt_md_num(summary.get('units'))}（较前一日 {_fmt_md_pct(summary.get('units_change'))}）",
+        f"- 销售额：{_fmt_md_num(summary.get('sales'))}（较前一日 {_fmt_md_pct(summary.get('sales_change'))}）",
+        f"- 访客数：{_fmt_md_num(summary.get('visitors'))}",
+        f"- 转化率：{_fmt_md_pct(summary.get('conversion'))}",
+        f"- 退款率：{_fmt_md_pct(summary.get('refund_rate'))}",
+        f"- 异常数量：{len(alerts)}",
+        "",
+        "## 异常诊断",
+        "",
+    ]
+
+    if director.get("summary"):
+        lines.extend([str(director["summary"]), ""])
+
+    if alerts:
+        lines.extend(
+            [
+                "| 店铺 | SKU | 级别 | 异常 | 当前 | 基准 | 状态 | 说明 |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for item in alerts:
+            code = item.get("code") or item.get("alert_type")
+            cur_val = (
+                f"{item.get('stock')} 件 / {item.get('value')} 天"
+                if code == "stock"
+                else _fmt_md_pct(item.get('value'))
+            )
+            ref_val = (
+                f"{item.get('reference')} 天"
+                if code == "stock"
+                else _fmt_md_pct(item.get("reference"))
+            )
+            cause = (
+                (item.get("agent_result") or {}).get("summary")
+                or item.get("reason")
+                or item.get("label")
+                or "—"
+            )
+            safe_cause = str(cause).replace("\n", " ").replace("|", "\\|")
+            lines.append(
+                f"| {item.get('store') or '—'} | {item.get('sku') or '—'} | "
+                f"{item.get('severity') or 'medium'} | {item.get('label') or code or '—'} | "
+                f"{cur_val} | {ref_val} | {item.get('status') or 'pending'} | {safe_cause} |"
+            )
+        lines.append("")
+    else:
+        lines.extend(["当前数据未触发异常。", ""])
+
+    if agent_analysis.get("report"):
+        lines.extend(["### AI 排查分析", "", str(agent_analysis["report"]), ""])
+
+    lines.extend(["## 商品经营明细", ""])
+    if metrics:
+        lines.extend(
+            [
+                "| 店铺 | SKU | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |",
+                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        )
+        for item in metrics:
+            lines.append(
+                f"| {item.get('store') or '—'} | {item.get('sku') or '—'} | "
+                f"{_fmt_md_num(item.get('units'))} | {_fmt_md_pct(item.get('units_change'))} | "
+                f"{_fmt_md_num(item.get('sales'))} | {_fmt_md_num(item.get('visitors'))} | "
+                f"{_fmt_md_num(item.get('orders'))} | {_fmt_md_pct(item.get('conversion'))} | "
+                f"{_fmt_md_pct(item.get('refund_rate'))} | {_fmt_md_num(item.get('stock'))} | "
+                f"{_fmt_md_num(item.get('stock_days'))} |"
+            )
+        lines.append("")
+    else:
+        lines.extend(["暂无商品经营明细。", ""])
+
+    actions: list[str] = []
+    for risk in director.get("top_risks") or []:
+        for act in risk.get("recommended_actions") or []:
+            actions.append(f"- [{risk.get('store', '')} {risk.get('sku', '')}] {act}".strip())
+    if not actions and alerts:
+        for item in alerts[:10]:
+            actions.append(
+                f"- 核查 {item.get('store') or '店铺'} {item.get('sku') or ''} 的「{item.get('label') or item.get('code')}」异常并更新处理状态。"
+            )
+    lines.extend(["## 行动建议", ""])
+    if actions:
+        lines.extend(actions)
+    else:
+        lines.append("- 当前经营指标平稳，暂未触发异常告警，建议保持日常监控。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+@router.get("/operations/daily-report/export")
+def export_daily_report_markdown(
+    day: date | None = None,
+    _: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """导出指定或最新运营日报的结构化 Markdown。"""
+    query = select(DailyReport).order_by(DailyReport.day.desc()).limit(1)
+    if day:
+        query = query.where(DailyReport.day == day)
+    row = db.scalar(query)
+    if not row:
+        raise HTTPException(404, "尚无该日运营日报")
+    report = row.data or {}
+    report_day = str(report.get("day") or row.day.isoformat())
+    md_text = _build_daily_report_markdown(report)
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="daily_report_{report_day}.md"',
+        },
+    )
 
 
 @router.post("/reports/daily/diagnose")

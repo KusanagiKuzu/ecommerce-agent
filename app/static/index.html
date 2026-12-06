@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=11" />
+    <link rel="stylesheet" href="/static/workbench.css?v=12" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=15" type="module"></script>
+    <script src="/static/app.js?v=16" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -151,6 +151,9 @@
                     <option value="douyin">抖音 (douyin)</option>
                   </select>
                 </label>
+                <button type="button" class="ghost-button" id="finance-export-csv">导出财务 CSV</button>
+                <button type="button" class="ghost-button" id="finance-print-btn">打印财务看板</button>
+                <span class="status" id="finance-export-status" aria-live="polite"></span>
               </div>
             </div>
             <div id="finance-warning-banner" class="finance-warning-banner" role="alert" hidden></div>
@@ -229,6 +232,8 @@
                 <div class="chat-connection-status">
                   <span class="chat-status" id="chat-status">检查配置</span>
                   <span id="chat-mcp-status" hidden></span>
+                  <button class="ghost-button chat-export-session-btn" id="chat-export-md" type="button" disabled>导出对话 (.md)</button>
+                  <button class="ghost-button chat-print-btn" id="chat-print-btn" type="button">打印对话</button>
                   <button class="ghost-button chat-history-toggle" id="chat-history-toggle" type="button"
                           aria-controls="chat-history-drawer" aria-expanded="false">会话历史</button>
                 </div>

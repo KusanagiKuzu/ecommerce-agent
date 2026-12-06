@@ -77,6 +77,8 @@ class ChatUiContractsTests(unittest.TestCase):
             "chat-history-refresh",
             "chat-session-search",
             "chat-welcome-template",
+            "chat-export-md",
+            "chat-print-btn",
         ]
         for element_id in required_ids:
             self.assertIsNotNone(_find_by_id(self.dom, element_id), f"Missing #{element_id}")
@@ -91,8 +93,8 @@ class ChatUiContractsTests(unittest.TestCase):
         # Verify L7-10 assets remain intact and cache-busting query versions incremented
         self.assertIn('<script src="/static/auth-check.js"></script>', self.index_html)
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertRegex(self.index_html, r'/static/workbench\.css\?v=(?:[89]|\d{2,})')
-        self.assertRegex(self.index_html, r'/static/app\.js\?v=(?:1[2-9]|[2-9]\d|\d{3,})')
+        self.assertRegex(self.index_html, r'/static/workbench\.css\?v=(?:1[2-9]|[2-9]\d|\d{3,})')
+        self.assertRegex(self.index_html, r'/static/app\.js\?v=(?:1[6-9]|[2-9]\d|\d{3,})')
 
         # Verify #chat-welcome-template contains .chat-welcome and >= 4 [data-question] cards
         welcome_nodes = [
@@ -145,9 +147,12 @@ class ChatUiContractsTests(unittest.TestCase):
         self.assertIn("编辑重发", self.app_js)
         self.assertIn("重新生成", self.app_js)
         self.assertIn("复制 Markdown", self.app_js)
+        self.assertIn("导出结论 (.md)", self.app_js)
         self.assertIn("已复制", self.app_js)
         self.assertIn("navigator.clipboard.writeText", self.app_js)
         self.assertIn('document.execCommand("copy")', self.app_js)
+        self.assertIn("/chat/sessions/${encodeURIComponent(conversation)}/export", self.app_js)
+        self.assertIn("buildChatTurnMarkdown", self.app_js)
 
         # Session sidebar search & rename contracts
         self.assertIn("/chat/sessions?q=${encodeURIComponent(", self.app_js)

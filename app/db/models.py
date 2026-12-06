@@ -227,8 +227,11 @@ class McpConnection(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
-    endpoint: Mapped[str] = mapped_column(Text)
+    endpoint: Mapped[str] = mapped_column(Text, default="")
     transport: Mapped[str] = mapped_column(String(24))
+    command: Mapped[str] = mapped_column(String(256), default="")
+    args: Mapped[list] = mapped_column(JSON, default=list)
+    env: Mapped[dict] = mapped_column(JSON, default=dict)
     api_key: Mapped[str] = mapped_column(Text, default="")
     headers: Mapped[dict] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(default=True)

@@ -6,6 +6,7 @@ from datetime import timedelta
 import httpx
 from mcp import ClientSession
 from mcp.client.sse import sse_client
+from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -15,6 +16,43 @@ from app.db.models import McpConnection
 
 class McpError(RuntimeError):
     pass
+
+
+STDIO_READONLY_TOOL_WHITELIST = frozenset(
+    {
+        "observe",
+        "extract",
+        "search_products",
+        "product_detail",
+        "product_reviews",
+        "query_metrics",
+        "search_values",
+        "query_details",
+        "search_social_content",
+        "discover",
+        "docs",
+        "connection_status",
+        "get_pricing",
+        "get_usage",
+        "read_page",
+        "list_items",
+    }
+)
+
+
+def is_stdio_tool_allowed(tool_name: str, *, read_only_hint: bool | None = None) -> bool:
+    return bool(
+        isinstance(tool_name, str)
+        and tool_name in STDIO_READONLY_TOOL_WHITELIST
+        and read_only_hint is not False
+    )
+
+
+def ensure_stdio_tool_allowed(
+    tool_name: str, *, read_only_hint: bool | None = None
+) -> None:
+    if not is_stdio_tool_allowed(tool_name, read_only_hint=read_only_hint):
+        raise McpError(f"stdio MCP 工具 '{tool_name}' 不在只读白名单中，已禁止调用")
 
 
 class ToolCall(BaseModel):
@@ -62,15 +100,38 @@ def _http_client(headers=None, timeout=None, auth=None):
 
 class McpClient:
     def __init__(self, connection):
-        self.endpoint = connection.endpoint
+        self.endpoint = getattr(connection, "endpoint", "") or ""
         self.transport = connection.transport
-        self.headers = httpx.Headers(connection.headers or {})
-        if connection.api_key:
-            self.headers["Authorization"] = f"Bearer {connection.api_key}"
+        self.command = (getattr(connection, "command", "") or "").strip()
+        raw_args = getattr(connection, "args", None) or []
+        self.args = [str(item) for item in raw_args]
+        raw_env = getattr(connection, "env", None) or {}
+        self.env = (
+            {str(k): str(v) for k, v in raw_env.items()}
+            if isinstance(raw_env, dict)
+            else {}
+        )
+        self.headers = httpx.Headers(getattr(connection, "headers", None) or {})
+        api_key = getattr(connection, "api_key", "") or ""
+        if api_key:
+            self.headers["Authorization"] = f"Bearer {api_key}"
 
     @asynccontextmanager
     async def session(self, timeout=60):
         try:
+            if self.transport == "stdio":
+                if not self.command:
+                    raise McpError("MCP stdio 传输缺少可执行命令")
+                params = StdioServerParameters(
+                    command=self.command,
+                    args=list(self.args),
+                    env=self.env or None,
+                )
+                async with asyncio.timeout(timeout):
+                    async with stdio_client(params) as (reader, writer):
+                        async with self._setup(reader, writer) as session:
+                            yield session
+                return
             async with asyncio.timeout(timeout):
                 if self.transport == "sse":
                     transport = sse_client(
@@ -88,6 +149,8 @@ class McpClient:
         except McpError:
             raise
         except TimeoutError:
+            if self.transport == "stdio":
+                raise McpError("MCP stdio 连接或调用超时，已终止子进程") from None
             raise McpError("MCP 请求超时，请检查服务或稍后重试") from None
         except Exception as exc:
             status = _http_status(exc)

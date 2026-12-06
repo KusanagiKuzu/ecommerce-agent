@@ -24,7 +24,7 @@
   - 命中缓存时返回 `cache_hit=True` 且 0 积分直出，补充离线单测验证缓存命中与失效边界。
 
 ## Epic 4：扩展 `Stdio` MCP 传输支持（接入 `asklear-local` 补齐拼多多实时面）
-- [ ] **E4-S1**：升级 `app/integrations/mcp_client.py`、`app/routes/settings.py` 与 `app/db/models.py`：
+- [x] **E4-S1**：升级 `app/integrations/mcp_client.py`、`app/routes/settings.py` 与 `app/db/models.py`：
   - `McpClient` 新增 `stdio` 传输模式（基于官方 `mcp.client.stdio.stdio_client`），支持在设置中配置本地命令、参数与环境变量；
   - 严格限定只读工具白名单与进程超时清理，补充离线 `stdio` 测试。
 

@@ -55,6 +55,15 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
     _add_column_if_missing(
         connection, "mcp_connections", "capabilities", "JSON NOT NULL DEFAULT '{}'"
     )
+    _add_column_if_missing(
+        connection, "mcp_connections", "command", "TEXT NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "mcp_connections", "args", "JSON NOT NULL DEFAULT '[]'"
+    )
+    _add_column_if_missing(
+        connection, "mcp_connections", "env", "JSON NOT NULL DEFAULT '{}'"
+    )
 
     # daily_reports
     _add_column_if_missing(

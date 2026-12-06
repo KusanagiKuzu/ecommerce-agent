@@ -35,7 +35,14 @@ from app.integrations.kleardata import (
     records,
     supports_market_tools,
 )
-from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
+from app.integrations.mcp_client import (
+    McpClient,
+    McpError,
+    ensure_stdio_tool_allowed,
+    is_stdio_tool_allowed,
+    listed_tools,
+    tool_object,
+)
 
 DEFAULT_MCP_TRANSPORT = "streamable_http"
 MCP_PROTOCOL_VERSION = "2025-03-26"
@@ -755,13 +762,18 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         mappings = connection.capabilities or {}
         registered = len(tools)
         for index, remote in enumerate(remote_tools):
+            read_only = remote.annotations.readOnlyHint if remote.annotations else None
+            stdio_allowed = False
+            if connection.transport == "stdio":
+                if not is_stdio_tool_allowed(remote.name, read_only_hint=read_only):
+                    continue
+                stdio_allowed = True
             market_query = market and remote.name == "run"
             connection_status = (
                 market
                 and remote.name == "connection_status"
                 and not remote.inputSchema.get("properties")
             )
-            read_only = remote.annotations.readOnlyHint if remote.annotations else None
             mapped = [
                 (capability, config)
                 for capability, config in mappings.items()
@@ -771,6 +783,7 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
                 market_query
                 or connection_status
                 or read_only is True
+                or stdio_allowed
                 or (mapped and read_only is not False)
             ):
                 continue
@@ -792,7 +805,7 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
             name = f"mcp_{connection.id}_{index}"
             entries = (
                 [(name, schema, purpose, None, None)]
-                if (market_query or connection_status or read_only is True)
+                if (market_query or connection_status or read_only is True or stdio_allowed)
                 else []
             )
             if market_query:
@@ -923,6 +936,8 @@ async def execute_chat_tool(
         connection = db.get(McpConnection, tool.connection_id)
         if not connection or not connection.enabled or connection.revision != tool.revision:
             raise McpError("MCP 连接配置已变更，请重新发送问题")
+        if connection.transport == "stdio":
+            ensure_stdio_tool_allowed(tool.name)
 
     if tool.market_query:
         zero_budget = quote_only or inferred_scope

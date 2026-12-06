@@ -94,3 +94,15 @@
   - `tests/test_mcp_query_cache.py`: 新增 7 个离线单元测试覆盖无损建表、等价参数命中、别名优先级、未结束当月跳过、`data_through` 变更失效、`quote_only` 与空结果边界
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；35/35 离线单测在 `6.883s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
 - **Next**: `E4-S1`（满足自动续推门禁，本轮继续推进第 3 个切片）
+
+## [RUN-007 / Slice 3] 2026-12-06 20:57 (Asia/Shanghai) — Slice E4-S1
+- **Status**: SUCCESS（达到单轮 `max_slices_per_run=3` 上限，本轮圆满收尾）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 含安全复核定向加固) -> `qa-verifier` (flash, 2 轮全量通过) -> `code-reviewer` (flash, 首轮 `CHANGES_REQUESTED` -> 复核 `APPROVED`)
+- **Changes**:
+  - `app/db/models.py` & `app/db/session.py`: `McpConnection` 新增 `command`/`args`/`env`（`endpoint` 兼容空默认值），并在 `_apply_sqlite_migrations` 中无损幂等补列
+  - `app/integrations/mcp_client.py`: 新增 `stdio` 传输（`StdioServerParameters` + `stdio_client` + `asyncio.timeout` 超时退出并清理子进程树）与只读工具白名单（`STDIO_READONLY_TOOL_WHITELIST`、`is_stdio_tool_allowed`、`ensure_stdio_tool_allowed`）
+  - `app/routes/settings.py`: `McpSettings` 支持 `stdio` 条件校验、`STDIO_ALLOWED_COMMANDS` 命令白名单、`STDIO_FORBIDDEN_ARGS` 禁参校验、`args`/`env` 数量与长度上限；`_require_admin_for_stdio` 将 `stdio` 全部写/测/调操作收紧为管理员专属（403）；`connection_payload` 对 `env` 严格脱敏（仅返回 `has_env`/`env_keys`）；`call_tool` 双重核验白名单与服务端 `annotations.readOnlyHint is not False`
+  - `app/agents/mcp_tools.py`: `load_chat_tools` 与 `execute_chat_tool` 对 `stdio` 连接执行只读白名单双重门禁
+  - `tests/test_mcp_stdio.py`: 新增 8 个离线单元测试覆盖无损迁移、管理员鉴权、RCE 防护与边界校验、`env` 脱敏、离线 `stdio` 列表与调用、`readOnlyHint=False` 拦截及超时子进程终止
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；43/43 离线单测在 `10.910s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
+- **Next**: `E5-S1`（本轮已完成 3/3 切片上限，下一周期从 `E5-S1` 起步）

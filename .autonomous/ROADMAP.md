@@ -32,3 +32,44 @@
 - [x] **E5-S1**：重构 `app/db/session.py` 与 `app/main.py`：
   - 兼容 `sqlite+pysqlite`（默认开发与单测）与 `postgresql+psycopg`（中型生产部署），条件化执行 SQLite 专属 `PRAGMA`/`BEGIN IMMEDIATE`；
   - 新增 `docker-compose.yml`（PostgreSQL 16 服务定义）与双后端连接工厂单测。
+
+---
+
+# Phase 2：商用级界面美化、AI 助手交互控制与电商业务深化
+
+> 约束：前端保持原生 HTML/CSS/JS（`app/static/`，不引入 Node/npm 构建链），严格防范 XSS（Markdown/富文本渲染必须转义或白名单过滤），所有新增接口与核心逻辑必须配有离线 `unittest` 测试并通过 `scripts/qa_gate.py`。
+
+## Epic 6：MCP 连接稳定性与网络容错
+- [ ] **P2-S1**：增强 `app/integrations/mcp_client.py` 的公网连接鲁棒性：
+  - 支持 `.env` 可配置超时（默认连接 `20s` / 读取 `60s` / 会话 `90s`）与代理开关（`MCP_TRUST_ENV`，便于解决 Windows TUN/系统代理冲突）；
+  - 为瞬时建连/读超时增加 `1` 次轻量自动重试，并输出结构化诊断错误（区分建连/代理超时 vs 服务端查询慢），补充离线单测。
+
+## Epic 7：AI 助手商用级交互控制（暂停 / 撤回 / 重发 / 过程透明）
+- [ ] **P2-S2**：扩展 `app/routes/chat.py` 与 `app/agents/chat_graph.py` 的会话与消息管理后端能力：
+  - 支持流式生成中断（客户端断开/取消信号及时中止 LLM 流与后续未执行工具调用）；
+  - 新增单轮消息撤回 API（删除指定用户消息及对应助手回复）、编辑重发截断 API（从指定轮次截断后续历史）、会话重命名与关键词搜索 API，严格校验用户归属鉴权并补充离线单测。
+- [ ] **P2-S3**：升级 `app/static/app.js`、`app/static/index.html` 与 `app/static/workbench.css` 的 AI 助手前端交互：
+  - 发送按钮在流式生成中切换为「停止生成」（基于 `AbortController`）并保留已生成内容；
+  - 每轮对话提供「撤回」「编辑重发」「重新生成」「一键复制 Markdown」操作；
+  - 新增可折叠「工具执行轨迹」卡片（展示调用工具名、是否命中缓存、积分消耗提示）与空会话「电商高频快捷提问卡片」；会话侧边栏补齐搜索与重命名。
+
+## Epic 8：商用级全局界面美化（Design System）
+- [ ] **P2-S4**：重构 `app/static/theme.css`、`app/static/styles.css`、`app/static/workbench.css` 与 `app/static/index.html`：
+  - 建立统一商用 SaaS Design Tokens（浅灰画布 + 纯白微阴影卡片、细腻 1px 边框、数字等宽 `tabular-nums`、语义色规范、浅色/深色主题切换并持久化至 `localStorage`）；
+  - 商业化排版优化：侧边栏视觉层级升级、AI 对话阅读宽度与 Markdown 表格/引用/代码块美化（宽表横向滚动不撑破布局），保持现有所有业务 DOM 钩子兼容并补充静态资源完整性测试。
+
+## Epic 9：财务利润看板与保本 ROI 预警
+- [ ] **P2-S5**：在 `app/metrics/calculator.py`、`app/routes/operations.py` 与前端「运营总览」落地财务看板与保本 ROI 预警：
+  - 确定性 `Decimal` 核算新增**保本 ROI**（`1 / 毛利率`）及「亏本投放预警」（`ad_roi < breakeven_roi` 时标红预警）；
+  - 新增财务总览汇总与按日/按平台趋势接口，更新官方「下载表头模板」纳入 `platform` 与 6 个财务列；
+  - 前端「运营总览」顶部新增财务核心 KPI 卡片（缺失字段明确标注而非显示假 `0`）、按平台筛选（天猫/淘宝/京东/拼多多/抖音）及原生 SVG 营收-利润-广告费趋势图，补充离线单测。
+
+## Epic 10：Phase 1 能力管理 UI 与商业交付导出
+- [ ] **P2-S6**：升级「设置 → MCP 对接」（`app/static/mcp-settings.js`、`app/routes/settings.py`）：
+  - MCP 配置弹窗支持 `stdio` 传输表单（`command` / `args` / 脱敏 `env`）与连通性诊断提示；
+  - 新增「缓存与别名管理」接口与面板：展示 `McpQueryCache` 命中统计/缓存条数（支持手动清理）以及 `CategoryAlias` 类目别名列表（支持查看与删除），补充离线单测。
+- [ ] **P2-S7**：实现分析报告与对话结论一键导出能力：
+  - 支持在 AI 对话、运营日报与财务看板一键导出结构化 Markdown（`.md`）、财务数据 CSV（UTF-8 BOM 兼容 Excel）以及整洁的打印级视图（`window.print()` 专用 `@media print` 样式），补充离线单测。
+
+## Epic 11：Phase 2 全站回归验收与细节打磨
+- [ ] **P2-S8**：补齐 Phase 2 前后端契约与安全回归测试（XSS 防护、鉴权隔离、DOM 钩子完整性、响应式布局检查），确保 `scripts/qa_gate.py` 100% 离线通过并输出 Phase 2 交付验收报告。

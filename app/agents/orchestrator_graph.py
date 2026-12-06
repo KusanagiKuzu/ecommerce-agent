@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any, TypedDict
 
+from langgraph.errors import NodeCancelledError
 from sqlalchemy import select
 
 from app.agents.agent_status_agent import AGENT_REGISTRY, AgentStatusAgent
@@ -43,6 +44,7 @@ class OrchestratorState(TypedDict, total=False):
     errors: list[str]
     research_context: dict[str, Any]
     workflow_context: dict[str, Any]
+    cancel_event: asyncio.Event | None
 
 
 Executor = Callable[[dict[str, Any]], Awaitable[dict[str, Any]] | dict[str, Any]]
@@ -89,6 +91,11 @@ NON_LOOKUP_QUESTION = re.compile(
 
 def _has(text: str, *words: str) -> bool:
     return any(word in text for word in words)
+
+
+def _check_cancelled(cancel_event: asyncio.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("流式生成已取消")
 
 
 def classify_intent(message: str) -> str:
@@ -398,21 +405,49 @@ class OrchestratorGraph:
                 chunks.append(event.get("content", ""))
         return "".join(chunks)
 
-    async def chat_stream(self, message: str, conversation_id: str = "default"):
-        state = self._new_state({"message": message, "conversation_id": conversation_id})
+    async def chat_stream(
+        self,
+        message: str,
+        conversation_id: str = "default",
+        cancel_event: asyncio.Event | None = None,
+    ):
+        effective_cancel = cancel_event or asyncio.Event()
+        if effective_cancel.is_set():
+            return
+        state = self._new_state(
+            {
+                "message": message,
+                "conversation_id": conversation_id,
+                "cancel_event": effective_cancel,
+            }
+        )
         self.last_state = state
         self._hydrate_listing_generation_context(state)
 
         if state["intent"] == "mcp_status" and "mcp_status" not in self.executors:
             state["task_status"] = "completed"
             mcp_context = await self._build_mcp_context()
+            if effective_cancel.is_set():
+                return
             prompted = (
                 f"用户问：{message}\n\n"
                 f"以下是当前 MCP 接入情况的真实数据，请根据这些信息用自然语言回复用户：\n"
                 f"{mcp_context}"
             )
-            async for event in self.chat_graph.chat_stream(prompted, conversation_id):
-                yield event
+            stream = self.chat_graph.chat_stream(
+                prompted, conversation_id, cancel_event=effective_cancel
+            )
+            try:
+                async for event in stream:
+                    if effective_cancel.is_set():
+                        break
+                    yield event
+            finally:
+                effective_cancel.set()
+                try:
+                    await stream.aclose()
+                except (asyncio.CancelledError, Exception):
+                    pass
             return
 
         if state["intent"] == "listing_generation" and not (
@@ -427,9 +462,21 @@ class OrchestratorGraph:
             return
 
         if state["route"] == "chat_graph" or state["route"] not in self.executors:
-            async for event in self.chat_graph.chat_stream(message, conversation_id):
-                yield event
-            state["task_status"] = "completed"
+            stream = self.chat_graph.chat_stream(
+                message, conversation_id, cancel_event=effective_cancel
+            )
+            try:
+                async for event in stream:
+                    if effective_cancel.is_set():
+                        break
+                    yield event
+            finally:
+                effective_cancel.set()
+                try:
+                    await stream.aclose()
+                except (asyncio.CancelledError, Exception):
+                    pass
+            state["task_status"] = "cancelled" if effective_cancel.is_set() else "completed"
             return
 
         yield {
@@ -437,13 +484,37 @@ class OrchestratorGraph:
             "tool": f"orchestrator:{state['route']}",
             "args": state["entities"],
         }
+        task = asyncio.create_task(self._run_executor(state))
         try:
-            result = await self._run_executor(state)
+            while not task.done():
+                if effective_cancel.is_set():
+                    task.cancel()
+                    state["task_status"] = "cancelled"
+                    return
+                await asyncio.sleep(0.02)
+            result = await task
+        except (asyncio.CancelledError, NodeCancelledError):
+            effective_cancel.set()
+            state["task_status"] = "cancelled"
+            if cancel_event is None:
+                raise
+            return
         except Exception as exc:
             state["task_status"] = "failed"
             state["errors"].append(str(exc))
             yield {"type": "error", "content": f"总调度执行失败: {exc}"}
             yield {"type": "done", "conversation_id": conversation_id}
+            return
+        finally:
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+        if effective_cancel.is_set():
+            state["task_status"] = "cancelled"
             return
 
         state["agent_results"].append(result)
@@ -455,8 +526,9 @@ class OrchestratorGraph:
             "tool": f"orchestrator:{state['route']}",
             "result": state["final_answer"][:200],
         }
-        yield {"type": "token", "content": state["final_answer"]}
-        yield {"type": "done", "conversation_id": conversation_id}
+        if not effective_cancel.is_set():
+            yield {"type": "token", "content": state["final_answer"]}
+            yield {"type": "done", "conversation_id": conversation_id}
 
     # ── 增强工作台多轮上下文 + 真流式调用入口（ainvoke） ──
 
@@ -513,13 +585,25 @@ class OrchestratorGraph:
             return {**state, "route": action}
         return state
 
-    async def ainvoke(self, context: dict[str, Any]) -> dict[str, Any]:
+    async def ainvoke(
+        self,
+        context: dict[str, Any],
+        *,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        effective_cancel = cancel_event if cancel_event is not None else context.get("cancel_event")
+        if effective_cancel is not None and context.get("cancel_event") is not effective_cancel:
+            context = {**context, "cancel_event": effective_cancel}
+        _check_cancelled(effective_cancel)
+
         state = self._new_state(context)
         state = await self._llm_refine_route(state)
+        _check_cancelled(effective_cancel)
         self.last_state = state
 
         if state.get("data_prompt") == "default_market" and self.sessions is not None:
             state = await self._default_market_state(state)
+            _check_cancelled(effective_cancel)
             self.last_state = state
 
         if state.get("research_id") and self.sessions is not None:
@@ -532,14 +616,16 @@ class OrchestratorGraph:
 
         executor = self.executors.get(state["route"])
         if not executor:
-            return await self._chat(state)
+            return await self._chat(state, cancel_event=effective_cancel)
 
         emit = state.get("emit")
         label = str(state["route"])
         if callable(emit):
             emit({"type": "tool_start", "tool": label, "args": state.get("entities", {})})
 
+        _check_cancelled(effective_cancel)
         result = await self._run_executor(state)
+        _check_cancelled(effective_cancel)
 
         if callable(emit):
             emit(
@@ -553,7 +639,8 @@ class OrchestratorGraph:
         if result.get("try_generic_search"):
             platform = state["assumed_platform"]
             return await self._chat(
-                {**state, "message": f"{state['message']}\n默认查询平台：{platform}"}
+                {**state, "message": f"{state['message']}\n默认查询平台：{platform}"},
+                cancel_event=effective_cancel,
             )
 
         state["agent_results"].append(result)
@@ -566,6 +653,7 @@ class OrchestratorGraph:
         if state.get("stream_tokens") and callable(emit):
             step = 20
             for i in range(0, len(answer), step):
+                _check_cancelled(effective_cancel)
                 emit({"type": "token", "content": answer[i : i + step]})
                 await asyncio.sleep(0)
 
@@ -727,8 +815,23 @@ class OrchestratorGraph:
             result = await result
         return dict(result)
 
-    async def _chat(self, state: dict[str, Any]) -> dict[str, Any]:
-        result = await self.chat_graph.graph.ainvoke(state)
+    async def _chat(
+        self,
+        state: dict[str, Any],
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        effective_cancel = cancel_event if cancel_event is not None else state.get("cancel_event")
+        _check_cancelled(effective_cancel)
+        chat_state = (
+            {**state, "cancel_event": effective_cancel}
+            if effective_cancel is not None and state.get("cancel_event") is not effective_cancel
+            else state
+        )
+        try:
+            result = await self.chat_graph.graph.ainvoke(chat_state)
+        except NodeCancelledError as exc:
+            raise asyncio.CancelledError("流式生成已取消") from exc
+        _check_cancelled(effective_cancel)
         if state.get("assumed_platform"):
             prefix = f"默认查询范围为{state['assumed_platform']}。\n\n"
             result["answer"] = prefix + result["answer"]
@@ -940,7 +1043,10 @@ class OrchestratorGraph:
                 query.where(DailyReport.day == state["date"]) if state.get("date") else query
             )
         if row is None:
-            result = await self.chat_graph.graph.ainvoke({**state, "local_only": True})
+            try:
+                result = await self.chat_graph.graph.ainvoke({**state, "local_only": True})
+            except NodeCancelledError as exc:
+                raise asyncio.CancelledError("流式生成已取消") from exc
             return {
                 "summary": result["answer"],
                 "sources": result["sources"],

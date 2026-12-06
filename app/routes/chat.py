@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from contextlib import suppress
@@ -10,6 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from langgraph.errors import NodeCancelledError
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agents.llm import ModelError
@@ -48,14 +50,61 @@ class PendingRequest(BaseModel):
     message_id: int = Field(gt=0)
 
 
+class RenameSessionRequest(BaseModel):
+    title: str = Field(default="")
+
+
+class TruncateSessionRequest(BaseModel):
+    message_id: int = Field(gt=0)
+    inclusive: bool = True
+
+
 @router.get("/chat/sessions")
 def get_chat_sessions(
+    request: Request,
+    q: str | None = None,
+    limit: int = 100,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    safe_limit = min(max(limit, 1), 100)
+    memory = request.app.state.memory
+    if q is not None and q.strip():
+        return memory.search_conversation_sessions(
+            current_user.username, q, limit=safe_limit, db=db
+        )
+    return memory.list_conversation_sessions(
+        db, user_id=current_user.username, limit=safe_limit
+    )
+
+
+@router.get("/chat/sessions/search")
+def search_chat_sessions(
+    request: Request,
+    q: str = "",
+    limit: int = 30,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    safe_limit = min(max(limit, 1), 100)
+    return request.app.state.memory.search_conversation_sessions(
+        current_user.username, q, limit=safe_limit, db=db
+    )
+
+
+@router.patch("/chat/sessions/{conversation_id}")
+def rename_chat_session(
+    conversation_id: UUID,
+    body: RenameSessionRequest,
     request: Request,
     current_user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    return request.app.state.memory.list_conversation_sessions(
-        db, user_id=current_user.username
+    return request.app.state.memory.rename_conversation_session(
+        current_user.username,
+        str(conversation_id),
+        body.title,
+        db=db,
     )
 
 
@@ -68,6 +117,39 @@ def delete_chat_session(
 ):
     request.app.state.memory.delete_conversation_session(
         db, str(conversation_id), user_id=current_user.username
+    )
+
+
+@router.post("/chat/sessions/{conversation_id}/truncate")
+def truncate_chat_session(
+    conversation_id: UUID,
+    body: TruncateSessionRequest,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    return request.app.state.memory.truncate_from_message(
+        current_user.username,
+        str(conversation_id),
+        body.message_id,
+        inclusive=body.inclusive,
+        db=db,
+    )
+
+
+@router.delete("/chat/messages/{message_id}")
+def withdraw_chat_turn(
+    message_id: int,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    if message_id <= 0:
+        raise HTTPException(status_code=400, detail="无效的消息 ID")
+    return request.app.state.memory.withdraw_turn(
+        current_user.username,
+        message_id,
+        db=db,
     )
 
 
@@ -142,7 +224,12 @@ async def chat(
     prior_id = turn_ctx.pop("prior_id")
     db.commit()
 
-    async def execute(emit=None, *, stream_tokens: bool = False):
+    async def execute(
+        emit=None,
+        *,
+        stream_tokens: bool = False,
+        cancel_event: asyncio.Event | None = None,
+    ):
         result = await app.chat.ainvoke(
             {
                 **turn_ctx,
@@ -155,11 +242,14 @@ async def chat(
                 "prior_message_id": prior_id,
                 "emit": emit,
                 "stream_tokens": stream_tokens,
+                "cancel_event": cancel_event,
                 "date": body.report_date,
                 "research_id": body.research_id,
                 "watch_id": body.watch_id,
             }
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("流式会话已取消")
         with app.sessions() as session:
             app.memory.record_turn(
                 session,
@@ -183,30 +273,54 @@ async def chat(
         return payload
 
     if "text/event-stream" in request.headers.get("accept", ""):
+        cancel_event = asyncio.Event()
         return StreamingResponse(
-            _stream_turn(execute, conversation_id),
+            _stream_turn(
+                execute,
+                conversation_id,
+                request=request,
+                cancel_event=cancel_event,
+            ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     return await execute()
 
 
-async def _stream_turn(execute, conversation_id: str):
+async def _stream_turn(
+    execute,
+    conversation_id: str,
+    *,
+    request: Request | None = None,
+    cancel_event: asyncio.Event | None = None,
+):
     events: asyncio.Queue[dict] = asyncio.Queue()
     emitted_tokens = False
+    effective_cancel = cancel_event or asyncio.Event()
 
     def emit(event: dict):
         nonlocal emitted_tokens
+        if effective_cancel.is_set():
+            return
         if event.get("type") == "token" and event.get("content"):
             emitted_tokens = True
         events.put_nowait(event)
 
+    execute_kwargs: dict[str, object] = {"stream_tokens": True}
+    if "cancel_event" in inspect.signature(execute).parameters:
+        execute_kwargs["cancel_event"] = effective_cancel
+
     async def run():
         try:
-            payload = await execute(emit, stream_tokens=True)
+            payload = await execute(emit, **execute_kwargs)
+            if effective_cancel.is_set():
+                return
             if not emitted_tokens and payload.get("answer"):
                 events.put_nowait({"type": "token", "content": payload["answer"]})
             events.put_nowait({"type": "result", **payload})
+        except (asyncio.CancelledError, NodeCancelledError):
+            effective_cancel.set()
+            raise
         except (ModelError, McpError) as exc:
             events.put_nowait({"type": "error", "content": str(exc)})
         except HTTPException as exc:
@@ -215,18 +329,37 @@ async def _stream_turn(execute, conversation_id: str):
             logger.exception("Agent 会话执行失败")
             events.put_nowait({"type": "error", "content": "Agent 会话执行失败，请稍后重试。"})
         finally:
-            events.put_nowait({"type": "done", "conversation_id": conversation_id})
+            if not effective_cancel.is_set():
+                events.put_nowait({"type": "done", "conversation_id": conversation_id})
 
     task = asyncio.create_task(run())
     try:
         while True:
-            event = await events.get()
+            if effective_cancel.is_set() or (
+                request is not None and await request.is_disconnected()
+            ):
+                effective_cancel.set()
+                task.cancel()
+                break
+            try:
+                event = await asyncio.wait_for(events.get(), timeout=0.1)
+            except TimeoutError:
+                continue
+            if effective_cancel.is_set():
+                task.cancel()
+                break
             yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
             if event["type"] == "done":
                 break
-    finally:
+    except (asyncio.CancelledError, GeneratorExit):
+        effective_cancel.set()
         task.cancel()
-        with suppress(asyncio.CancelledError):
+        raise
+    finally:
+        effective_cancel.set()
+        if not task.done():
+            task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
             await task
 
 

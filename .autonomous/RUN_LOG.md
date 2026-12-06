@@ -128,3 +128,15 @@
   - `tests/test_mcp_client.py`: 新增 9 个离线单元测试
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；58/58 离线单测在 `17.766s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P2-S2`（满足自动续推门禁，继续推进本轮第 2 个切片）
+
+## [RUN-009 / Slice 2] 2026-12-07 00:47 (Asia/Shanghai) — Slice P2-S2
+- **Status**: SUCCESS（第 2/2 轮定向修复后通过）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 含 2 轮定向修复) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/agents/chat_graph.py` & `app/agents/orchestrator_graph.py`: 新增 `cancel_event: asyncio.Event | None` 贯穿图状态与节点/流式循环；兼容捕获 LangGraph `NodeCancelledError` 与 `asyncio.CancelledError`，中止后续 LLM 请求、未执行工具调用与输出流并跳过 `_record_assistant`
+  - `app/memory/service.py`: 新增事务化方法 `search_conversation_sessions`（`_escape_like` 防通配符注入）、`rename_conversation_session`、`withdraw_turn`（按单轮删除 `user` + 后续 `tool`/`assistant` 并清理失效 `ConversationContext` 与 `short_term`）、`truncate_from_message`（支持 `inclusive` 截断与上下文清理），均严格基于 `_visible_user_ids` 隔离
+  - `app/routes/chat.py`: 新增 `GET /chat/sessions/search`（置于动态路由前，并扩展 `GET /chat/sessions?q=`）、`PATCH /chat/sessions/{conversation_id}`、`DELETE /chat/messages/{message_id}`、`POST /chat/sessions/{conversation_id}/truncate`；`_stream_turn` 监听 `request.is_disconnected()` 与 `cancel_event` 及时取消任务并跳过 `record_turn`
+  - `tests/test_chat_management.py`: 新增 8 个离线单元测试覆盖流式中止不执行后续工具、SSE 断连取消、单轮撤回、编辑截断、重命名/搜索与跨用户 404 越权隔离
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；66/66 离线单测在 `25.183s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Avoidance Tip**: LangGraph 节点抛 `asyncio.CancelledError` 会被包装为继承自 `Exception` 的 `langgraph.errors.NodeCancelledError`；且 `/chat/history` 默认过滤 `role == "tool"` 记录，测试校验截断/撤回 ID 列表需直接查数据库 `ConversationMessage`。
+- **Next**: `P2-S3`（满足自动续推门禁，继续推进本轮第 3 个切片）

@@ -45,7 +45,7 @@
   - 为瞬时建连/读超时增加 `1` 次轻量自动重试，并输出结构化诊断错误（区分建连/代理超时 vs 服务端查询慢），补充离线单测。
 
 ## Epic 7：AI 助手商用级交互控制（暂停 / 撤回 / 重发 / 过程透明）
-- [ ] **P2-S2**：扩展 `app/routes/chat.py` 与 `app/agents/chat_graph.py` 的会话与消息管理后端能力：
+- [x] **P2-S2**：扩展 `app/routes/chat.py` 与 `app/agents/chat_graph.py` 的会话与消息管理后端能力：
   - 支持流式生成中断（客户端断开/取消信号及时中止 LLM 流与后续未执行工具调用）；
   - 新增单轮消息撤回 API（删除指定用户消息及对应助手回复）、编辑重发截断 API（从指定轮次截断后续历史）、会话重命名与关键词搜索 API，严格校验用户归属鉴权并补充离线单测。
 - [ ] **P2-S3**：升级 `app/static/app.js`、`app/static/index.html` 与 `app/static/workbench.css` 的 AI 助手前端交互：

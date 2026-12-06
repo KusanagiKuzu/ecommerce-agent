@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, TypedDict
 
+from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 
@@ -128,6 +129,11 @@ def _plain_text(message: dict[str, Any]) -> str | None:
     return None
 
 
+def _check_cancelled(cancel_event: asyncio.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("流式生成已取消")
+
+
 def _taobao_sales_question(question: str) -> bool:
     return (
         "淘宝" in question
@@ -170,6 +176,7 @@ class ChatState(TypedDict, total=False):
     memory_context: str
     emit: object
     stream_tokens: bool
+    cancel_event: asyncio.Event | None
     tool_results: list[dict]
 
 
@@ -282,8 +289,16 @@ class ChatGraph:
                 chunks.append(event.get("content", ""))
         return "".join(chunks)
 
-    async def chat_stream(self, message: str, conversation_id: str = "default"):
+    async def chat_stream(
+        self,
+        message: str,
+        conversation_id: str = "default",
+        cancel_event: asyncio.Event | None = None,
+    ):
         await self.ensure_mcp_tools_loaded()
+        effective_cancel = cancel_event or asyncio.Event()
+        if effective_cancel.is_set():
+            return
         if self.memory_service is not None and hasattr(self.memory_service, "record_user_message"):
             try:
                 self.memory_service.record_user_message(conversation_id, message)
@@ -307,12 +322,16 @@ class ChatGraph:
 
         # 若注入的是测试替身 LLM（无 complete，仅有 generate）或无数据库会话，直接走带记忆上下文的流式回复
         if self.sessions is None or not hasattr(self.llm, "complete"):
+            if effective_cancel.is_set():
+                return
             prompted = _build_memory_contextual_message(memory_context, message)
             try:
                 answer = self.llm.generate(CHAT_PROMPT, prompted)
             except Exception as exc:
                 yield {"type": "error", "content": str(exc)}
                 yield {"type": "done", "conversation_id": conversation_id}
+                return
+            if effective_cancel.is_set():
                 return
             yield {"type": "token", "content": answer}
             yield {"type": "done", "conversation_id": conversation_id}
@@ -331,34 +350,60 @@ class ChatGraph:
                     "use_local_tools": True,
                     "stream_tokens": True,
                     "emit": events_queue.put_nowait,
+                    "cancel_event": effective_cancel,
                 }
             )
             return result
 
         task = asyncio.create_task(run_graph())
         emitted_tokens: list[str] = []
+        cancelled = False
         try:
             while not task.done() or not events_queue.empty():
+                if effective_cancel.is_set():
+                    cancelled = True
+                    task.cancel()
+                    break
                 try:
                     ev = await asyncio.wait_for(events_queue.get(), timeout=0.05)
                 except TimeoutError:
                     continue
+                if effective_cancel.is_set():
+                    cancelled = True
+                    task.cancel()
+                    break
                 if ev.get("type") == "token":
                     emitted_tokens.append(ev.get("content", ""))
                 yield ev
-            result = await task
-            final_answer = result.get("answer", "")
-            if final_answer and not emitted_tokens:
-                yield {"type": "token", "content": final_answer}
-                emitted_tokens.append(final_answer)
-            self._record_assistant(conversation_id, final_answer or "".join(emitted_tokens))
+            if not cancelled and not effective_cancel.is_set():
+                result = await task
+                final_answer = result.get("answer", "")
+                if final_answer and not emitted_tokens:
+                    yield {"type": "token", "content": final_answer}
+                    emitted_tokens.append(final_answer)
+                self._record_assistant(conversation_id, final_answer or "".join(emitted_tokens))
+        except (asyncio.CancelledError, NodeCancelledError):
+            cancelled = True
+            effective_cancel.set()
+            if cancel_event is None:
+                raise
         except Exception as exc:
             yield {"type": "error", "content": str(exc)}
+        finally:
+            if cancelled or effective_cancel.is_set():
+                effective_cancel.set()
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, NodeCancelledError, Exception):
+                pass
         yield {"type": "done", "conversation_id": conversation_id}
 
     # ── LangGraph 核心节点（支持证据聚合 + 多轮工具调用 + 真 Token 流式输出） ──
 
     def gather(self, state: ChatState) -> dict:
+        _check_cancelled(state.get("cancel_event"))
         if state.get("data_source") == "external" or self.sessions is None:
             return {"sources": []}
         with self.sessions() as db:
@@ -407,6 +452,7 @@ class ChatGraph:
         return {"sources": sources}
 
     async def prepare(self, state: ChatState) -> dict:
+        _check_cancelled(state.get("cancel_event"))
         payload: dict[str, Any] = {
             "question": state["message"],
             "materials": state.get("materials"),
@@ -429,6 +475,7 @@ class ChatGraph:
             if complete and self.sessions is not None and not state.get("local_only")
             else ({}, [])
         )
+        _check_cancelled(state.get("cancel_event"))
         if complete and (state.get("local_only") or state.get("use_local_tools")):
             tools.update(
                 {
@@ -530,7 +577,10 @@ class ChatGraph:
         return await asyncio.to_thread(self.llm.complete, messages, **kwargs)
 
     async def agent(self, state: ChatState) -> dict:
+        cancel_event = state.get("cancel_event")
+        _check_cancelled(cancel_event)
         reply = await self._call_complete(state["messages"], tools=state["functions"])
+        _check_cancelled(cancel_event)
         calls = reply.get("tool_calls") or []
         if not isinstance(calls, list) or any(
             not isinstance(call, dict)
@@ -546,6 +596,8 @@ class ChatGraph:
         return "tools" if state["reply"].get("tool_calls") else "answer"
 
     async def tools(self, state: ChatState) -> dict:
+        cancel_event = state.get("cancel_event")
+        _check_cancelled(cancel_event)
         reply = state["reply"]
         calls = reply["tool_calls"]
         assistant: dict[str, Any] = {
@@ -563,6 +615,7 @@ class ChatGraph:
         remaining, directory_calls = state["remaining"], state["directory_calls"]
 
         for call in calls:
+            _check_cancelled(cancel_event)
             name = call["function"].get("name")
             raw_args = call["function"].get("arguments")
             tool = state["tool_bindings"].get(name) if isinstance(name, str) else None
@@ -630,6 +683,7 @@ class ChatGraph:
                 observations[result_key] = content
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": content})
 
+        _check_cancelled(cancel_event)
         return {
             "messages": messages,
             "sources": sources,
@@ -651,11 +705,14 @@ class ChatGraph:
         return "agent" if state["remaining"] and state["rounds"] < MAX_MCP_CALLS else "answer"
 
     async def answer(self, state: ChatState) -> dict:
+        cancel_event = state.get("cancel_event")
+        _check_cancelled(cancel_event)
         emit = state.get("emit")
         stream_tokens = bool(state.get("stream_tokens") and callable(emit))
 
         if state.get("answer"):
             if stream_tokens:
+                _check_cancelled(cancel_event)
                 emit({"type": "token", "content": state["answer"]})
             return {}
 
@@ -667,6 +724,7 @@ class ChatGraph:
                 # 若本轮已经在 agent 节点取得了完整无工具调用回复，按短片段平滑推送至前端流
                 step = 18
                 for i in range(0, len(cleaned), step):
+                    _check_cancelled(cancel_event)
                     emit({"type": "token", "content": cleaned[i : i + step]})
                     await asyncio.sleep(0)
             return {"answer": cleaned}
@@ -688,19 +746,23 @@ class ChatGraph:
         if stream_tokens and hasattr(self.llm, "stream_messages") and getattr(self.llm, "api_key", ""):
             chunks: list[str] = []
             async for token in self.llm.stream_messages(messages):
+                _check_cancelled(cancel_event)
                 chunks.append(token)
                 emit({"type": "token", "content": token})
+            _check_cancelled(cancel_event)
             joined = "".join(chunks).strip()
             if joined and not has_tool_markup(joined):
                 content = filter_thinking(joined) if state.get("tool_results") else joined
 
         if content is None:
+            _check_cancelled(cancel_event)
             if state.get("tool_bindings") and hasattr(self.llm, "complete"):
                 content = _plain_text(
                     await self._call_complete(messages, concise=True)
                 )
             else:
                 content = await asyncio.to_thread(self.llm.generate, prompt, payload)
+            _check_cancelled(cancel_event)
             if content and state.get("tool_results"):
                 content = filter_thinking(content)
             if stream_tokens and content and not has_tool_markup(content):
@@ -712,6 +774,7 @@ class ChatGraph:
             else:
                 content = "本轮未获得可引用的数据。请核对查询平台、商品范围或 MCP 服务权限后重试。"
             if stream_tokens:
+                _check_cancelled(cancel_event)
                 emit({"type": "token", "content": content})
 
         return {"answer": content}

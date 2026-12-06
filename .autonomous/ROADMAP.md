@@ -54,7 +54,7 @@
   - 新增可折叠「工具执行轨迹」卡片（展示调用工具名、是否命中缓存、积分消耗提示）与空会话「电商高频快捷提问卡片」；会话侧边栏补齐搜索与重命名。
 
 ## Epic 8：商用级全局界面美化（Design System）
-- [ ] **P2-S4**：重构 `app/static/theme.css`、`app/static/styles.css`、`app/static/workbench.css` 与 `app/static/index.html`：
+- [x] **P2-S4**：重构 `app/static/theme.css`、`app/static/styles.css`、`app/static/workbench.css` 与 `app/static/index.html`：
   - 建立统一商用 SaaS Design Tokens（浅灰画布 + 纯白微阴影卡片、细腻 1px 边框、数字等宽 `tabular-nums`、语义色规范、浅色/深色主题切换并持久化至 `localStorage`）；
   - 商业化排版优化：侧边栏视觉层级升级、AI 对话阅读宽度与 Markdown 表格/引用/代码块美化（宽表横向滚动不撑破布局），保持现有所有业务 DOM 钩子兼容并补充静态资源完整性测试。
 

@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=8" />
+    <link rel="stylesheet" href="/static/workbench.css?v=9" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=12" type="module"></script>
+    <script src="/static/app.js?v=13" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -82,7 +82,13 @@
           </div>
         </nav>
         <div class="sidebar-footer">
-          <div class="workspace-status"><span class="connection-dot" aria-hidden="true"></span><span id="connections">连接中…</span></div>
+          <div class="sidebar-footer-row">
+            <div class="workspace-status"><span class="connection-dot" aria-hidden="true"></span><span id="connections">连接中…</span></div>
+            <button class="theme-toggle-btn" id="theme-toggle" type="button" aria-pressed="false" aria-label="切换到深色模式" title="切换外观主题">
+              <span class="theme-toggle-indicator" aria-hidden="true"></span>
+              <span class="theme-toggle-label">浅色</span>
+            </button>
+          </div>
           <div class="sidebar-user-wrap">
             <button class="sidebar-user-card" id="sidebar-user-menu" type="button" aria-expanded="false" aria-controls="sidebar-user-popover">
               <span class="sidebar-user-avatar" id="sidebar-user-avatar">U</span>

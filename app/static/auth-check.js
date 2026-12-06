@@ -1,6 +1,18 @@
 /** 认证门禁检查 —— 未登录或令牌过期时自动跳转至 /login */
 (function () {
+  var THEME_STORAGE_KEY = "app_theme";
   var AUTH_KEYS = ["access_token", "username", "display_name", "role"];
+
+  function applyInitialTheme() {
+    var theme = "light";
+    try {
+      var saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === "dark" || saved === "light") theme = saved;
+    } catch (_err) {}
+    document.documentElement.dataset.theme = theme;
+  }
+
+  applyInitialTheme();
 
   function clearAuth() {
     for (var i = 0; i < AUTH_KEYS.length; i++) {

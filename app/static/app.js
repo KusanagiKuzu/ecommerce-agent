@@ -17,6 +17,44 @@ const chatHistoryBackdrop = $("#chat-history-backdrop");
 const chatHistoryPanel = $("#chat-history-drawer");
 const watchLabels = { price: "价格", promotion: "促销", main_image: "主图", selling_points: "卖点", title: "标题" };
 
+// ── 全局主题切换与持久化 ──
+const THEME_STORAGE_KEY = "app_theme";
+const themeToggleBtn = $("#theme-toggle");
+
+function getActiveTheme() {
+  if (document.documentElement.dataset.theme === "dark") return "dark";
+  if (document.documentElement.dataset.theme === "light") return "light";
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "dark" || saved === "light") return saved;
+  } catch { /* ignore storage access errors */ }
+  return "light";
+}
+
+function applyTheme(theme, { persist = false } = {}) {
+  const normalized = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = normalized;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch { /* ignore storage access errors */ }
+  }
+  if (themeToggleBtn) {
+    const isDark = normalized === "dark";
+    themeToggleBtn.setAttribute("aria-pressed", String(isDark));
+    themeToggleBtn.setAttribute("aria-label", isDark ? "切换到浅色模式" : "切换到深色模式");
+    themeToggleBtn.title = isDark ? "当前：深色模式（点击切换浅色）" : "当前：浅色模式（点击切换深色）";
+    const labelNode = $(".theme-toggle-label", themeToggleBtn);
+    if (labelNode) labelNode.textContent = isDark ? "深色" : "浅色";
+  }
+}
+
+applyTheme(getActiveTheme());
+themeToggleBtn?.addEventListener("click", () => {
+  const nextTheme = getActiveTheme() === "dark" ? "light" : "dark";
+  applyTheme(nextTheme, { persist: true });
+});
+
 // ── 用户身份、修改密码与管理员用户管理 ──
 const userMenuBtn = $("#sidebar-user-menu");
 const userPopover = $("#sidebar-user-popover");

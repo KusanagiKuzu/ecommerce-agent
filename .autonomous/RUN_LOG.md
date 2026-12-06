@@ -152,3 +152,15 @@
   - `tests/test_chat_ui_contracts.py`: 新增 6 个离线契约与 XSS 安全测试
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；72/72 离线单测在 `25.112s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
 - **Next**: `P2-S4`（本轮已完成 `3/3` 切片上限，下一周期从 `P2-S4` 商用级全局界面美化 Design System 起步）
+
+
+## [RUN-010 / Slice 1] 2026-12-07 01:58 (Asia/Shanghai) — Slice P2-S4
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/theme.css`: 建立统一商用 SaaS Design Tokens（`--app-canvas: #f5f7fb`、`--app-surface: #ffffff`、微阴影 `--app-shadow*`、1px `--app-line`、语义色 `--app-primary`/`--app-success`/`--app-warning`/`--app-error`/`--app-info` 及其 `-soft`/`-border`）与完整 `[data-theme="dark"]` 覆写
+  - `app/static/styles.css` & `app/static/workbench.css`: 清理硬编码浅色渐变与低对比度样式并收口至语义变量；升级侧边栏层级与卡片边框微阴影；统一数字与表格 `tabular-nums`；限定 `.chat-markdown` 阅读宽度（`max-width: 72ch`）并强化 `.chat-table-scroll` 宽表横向滚动容器
+  - `app/static/index.html` & `app/static/auth-check.js` & `app/static/app.js`: 保留全部既有 DOM 钩子并新增 `#theme-toggle` 浅/深主题切换（无内联 `on*`、同步首屏读取与 `localStorage` `app_theme` 持久化），递增 `workbench.css?v=9` 与 `app.js?v=13`
+  - `tests/test_static_design_system.py`: 新增 5 个静态资源完整性与主题契约离线单测
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；77/77 离线单测在 `25.290s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P2-S5`（满足自动续推门禁，继续推进本轮第 2 个切片）

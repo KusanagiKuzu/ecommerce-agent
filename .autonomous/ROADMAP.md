@@ -29,6 +29,6 @@
   - 严格限定只读工具白名单与进程超时清理，补充离线 `stdio` 测试。
 
 ## Epic 5：解除 SQLite 硬限制，兼容 Docker `PostgreSQL 16`
-- [ ] **E5-S1**：重构 `app/db/session.py` 与 `app/main.py`：
+- [x] **E5-S1**：重构 `app/db/session.py` 与 `app/main.py`：
   - 兼容 `sqlite+pysqlite`（默认开发与单测）与 `postgresql+psycopg`（中型生产部署），条件化执行 SQLite 专属 `PRAGMA`/`BEGIN IMMEDIATE`；
   - 新增 `docker-compose.yml`（PostgreSQL 16 服务定义）与双后端连接工厂单测。

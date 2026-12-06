@@ -61,7 +61,7 @@ def _init_database_and_admin(sessions, settings: Settings) -> None:
             Base.metadata.create_all(connection)
             ensure_sqlite_dev_schema(connection)
     except OperationalError as exc:
-        raise RuntimeError("SQLite 初始化失败，请检查数据库文件路径及目录写入权限") from exc
+        raise RuntimeError("数据库初始化失败，请检查数据库连接配置及权限") from exc
 
     with sessions() as db:
         ensure_default_admin(
@@ -208,8 +208,12 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         enabled_mcp = db.scalar(
             select(func.count(McpConnection.id)).where(McpConnection.enabled.is_(True))
         )
+        bind = db.get_bind()
+        database_dialect = (
+            bind.dialect.name if bind is not None else sessions.kw["bind"].dialect.name
+        )
         return {
-            "database": "sqlite",
+            "database": database_dialect,
             "model": bool(settings.deepseek_key),
             "market_source": source.name if source else None,
             "daily_hour": settings.daily_hour,

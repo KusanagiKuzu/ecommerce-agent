@@ -5,12 +5,11 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
 from app.db.models import McpConnection, Watch, WatchProductSearch
-from app.db.session import begin_immediate
+from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
     MCP_QUERY_CREDIT_LIMIT,
@@ -154,7 +153,7 @@ async def _create_watch_search(db, body, search_id):
             "quote": quote if is_task else None,
         }
         statement = (
-            insert(WatchProductSearch)
+            dialect_insert(db, WatchProductSearch)
             .values(
                 id=search_id,
                 keyword=body.keyword,
@@ -296,7 +295,7 @@ def competitor_analysis_report(
 @router.post("")
 def create_watch(body: WatchCreate, db=Depends(get_db)):
     platform, product_id = _identity(body.url)
-    statement = insert(Watch).values(
+    statement = dialect_insert(db, Watch).values(
         **body.model_dump(), platform=platform, product_id=product_id, active=True
     )
     db.execute(statement.on_conflict_do_nothing(index_elements=["platform", "product_id"]))

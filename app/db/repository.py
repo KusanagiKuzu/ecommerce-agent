@@ -6,10 +6,10 @@ from typing import Any
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.orm import Session
 
 from app.db.models import AlertTask, DailyReport, SkuMetricsDaily, StoreDaily, utc_now
+from app.db.session import dialect_insert
 from app.reports.director import build_director_report
 
 VALID_ALERT_STATUSES = {"pending", "processing", "done", "reviewed", "ignored"}
@@ -22,7 +22,7 @@ def upsert_operating_rows(db: Session, rows: list[dict[str, Any]]) -> None:
     for columns, values in sorted(groups.items()):
         batch_size = 999 // len(columns)
         for start in range(0, len(values), batch_size):
-            statement = insert(StoreDaily).values(values[start : start + batch_size])
+            statement = dialect_insert(db, StoreDaily).values(values[start : start + batch_size])
             db.execute(
                 statement.on_conflict_do_update(
                     index_elements=["day", "store", "sku"],
@@ -180,7 +180,7 @@ def save_daily_report(db: Session, day: date, data: dict[str, Any]) -> None:
     alerts = data.get("alerts", [])
     director = data.get("director_report") or build_director_report(day.isoformat(), alerts)
     payload = jsonable_encoder({**data, "director_report": director})
-    statement = insert(DailyReport).values(
+    statement = dialect_insert(db, DailyReport).values(
         day=day,
         summary=director["summary"],
         risk_count=director["risk_count"],

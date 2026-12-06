@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.sqlite import insert
 
 from app.db.models import KnowledgeChunk, KnowledgeDocument
+from app.db.session import dialect_insert
 from app.rag.config import ALLOWED_EXTENSIONS, CHUNK_OVERLAP, CHUNK_SIZE, RETRIEVE_TOP_K
 from app.rag.document_loader import extract_text, load_chunks
 from app.rag.retriever import Retriever
@@ -173,7 +173,7 @@ class RAGEngine:
             already_indexed = False
             if session is not None:
                 stmt = (
-                    insert(KnowledgeDocument)
+                    dialect_insert(session, KnowledgeDocument)
                     .values(name=filename, digest=digest)
                     .on_conflict_do_nothing(index_elements=["digest"])
                 )
@@ -266,7 +266,7 @@ class RAGEngine:
                         "existing": True,
                     }
                 stmt = (
-                    insert(KnowledgeDocument)
+                    dialect_insert(session, KnowledgeDocument)
                     .values(name=display_name, digest=digest)
                     .on_conflict_do_nothing(index_elements=["digest"])
                 )

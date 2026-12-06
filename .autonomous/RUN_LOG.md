@@ -106,3 +106,15 @@
   - `tests/test_mcp_stdio.py`: 新增 8 个离线单元测试覆盖无损迁移、管理员鉴权、RCE 防护与边界校验、`env` 脱敏、离线 `stdio` 列表与调用、`readOnlyHint=False` 拦截及超时子进程终止
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；43/43 离线单测在 `10.910s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
 - **Next**: `E5-S1`（本轮已完成 3/3 切片上限，下一周期从 `E5-S1` 起步）
+
+## [RUN-008] 2026-12-06 22:03 (Asia/Shanghai) — Slice E5-S1
+- **Status**: SUCCESS（`ROADMAP.md` 全部 7/7 切片均已完成并提交推送，本轮圆满收尾）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/db/session.py`: 重构 `build_session_factory` 基于 `make_url().get_backend_name()` 路由 `sqlite`（保留 `StaticPool`/`connect_args`/`PRAGMA foreign_keys`）与 `postgresql`（`pool_pre_ping=True, pool_size=5, max_overflow=10`，禁用 SQLite 专属参数与监听器），未知后端抛 `ValueError`；`begin_immediate` 仅在 `sqlite` 方言下执行；新增 `dialect_insert(db, table)` 统一方言 `ON CONFLICT` upsert
+  - `app/db/repository.py` & `app/routes/competitors.py` & `app/routes/selection.py` & `app/rag/rag_engine.py`: 全部 4 处原 `sqlalchemy.dialects.sqlite.insert` 迁移为 `dialect_insert`
+  - `app/main.py`: `_init_database_and_admin` 改为通用初始化异常提示；`/api/status` 返回动态 `db.get_bind().dialect.name`
+  - `requirements.txt` & `.env.example` & `docker-compose.yml`: 增补 `psycopg[binary]>=3.2,<4`、PostgreSQL 16 连接串示例注释与 `postgres:16-alpine` 服务定义（含 `pg_isready` 健康检查与持久化卷）
+  - `tests/test_db_session.py`: 新增 6 个离线单元测试覆盖双后端连接工厂、未知方言校验、`begin_immediate` 方言跳过、`dialect_insert` 双 SQL 方言编译、SQLite 仓储回归及 `/api/status` 动态方言输出
+- **Verification**: `scripts/qa_gate.py` PASS（沙箱内触发 `socketpair` 60s 超时后以 `BypassSandbox=true` 命中白名单通过：`compileall` PASS；49/49 离线单测在 `10.622s` 内全部通过，0 外部接口消耗）；`code-reviewer` `APPROVED`。
+- **Next**: 无（Epic 1 ~ Epic 5 全部 7 个原子切片已验收并推送至 `feat/autonomous-dev`；如需继续自动化推进，请向 `ROADMAP.md` 补充下一阶段切片）

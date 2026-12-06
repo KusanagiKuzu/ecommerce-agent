@@ -1,33 +1,65 @@
 from __future__ import annotations
 
+from typing import Any
+
 from sqlalchemy import create_engine, event, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL, Connection, Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 
 def build_session_factory(database_url: str | URL) -> sessionmaker[Session]:
+    """根据 DATABASE_URL 构建 SQLite 或 PostgreSQL 会话工厂。"""
     url = make_url(database_url)
-    if url.drivername not in {"sqlite", "sqlite+pysqlite"}:
-        raise ValueError("DATABASE_URL 需指定 SQLite，例如 sqlite:///electric_agent.db")
-    memory = not url.database or url.database == ":memory:"
-    options = {"poolclass": StaticPool} if memory else {}
-    engine = create_engine(
-        url,
-        connect_args={"timeout": 15, "check_same_thread": False},
-        **options,
+    backend = url.get_backend_name()
+
+    if backend == "sqlite":
+        memory = not url.database or url.database == ":memory:"
+        options = {"poolclass": StaticPool} if memory else {}
+        engine = create_engine(
+            url,
+            connect_args={"timeout": 15, "check_same_thread": False},
+            **options,
+        )
+
+        @event.listens_for(engine, "connect")
+        def enable_foreign_keys(connection, _):
+            connection.execute("PRAGMA foreign_keys = ON").close()
+
+        return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    if backend == "postgresql":
+        engine = create_engine(
+            url,
+            pool_pre_ping=True,
+            pool_size=5,
+            max_overflow=10,
+        )
+        return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    raise ValueError(
+        f"不支持的数据库后端: {backend!r}，DATABASE_URL 需使用 SQLite 或 PostgreSQL"
     )
-
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, _):
-        connection.execute("PRAGMA foreign_keys = ON").close()
-
-    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
 
 def begin_immediate(db: Session) -> None:
     """Reserve the SQLite writer slot before reading state that the transaction will update."""
-    db.execute(text("BEGIN IMMEDIATE"))
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        db.execute(text("BEGIN IMMEDIATE"))
+
+
+def dialect_insert(db: Session, table: Any):
+    """返回适配当前会话方言的 INSERT 语句对象，统一支持 ON CONFLICT upsert。"""
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else "sqlite"
+    if dialect_name == "postgresql":
+        return pg_insert(table)
+    if dialect_name == "sqlite":
+        return sqlite_insert(table)
+    raise ValueError(f"不支持的数据库方言: {dialect_name!r}")
 
 
 def ensure_mcp_settings_schema(connection: Connection) -> None:

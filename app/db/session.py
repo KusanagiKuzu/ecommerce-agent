@@ -184,6 +184,26 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
                 {"content": content, "ts": updated_at},
             )
 
+    # category_aliases
+    from app.db.models import CategoryAlias
+
+    CategoryAlias.__table__.create(connection, checkfirst=True)
+    _add_column_if_missing(
+        connection, "category_aliases", "confirmed", "BOOLEAN NOT NULL DEFAULT 1"
+    )
+    _add_column_if_missing(
+        connection,
+        "category_aliases",
+        "created_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+    _add_column_if_missing(
+        connection,
+        "category_aliases",
+        "updated_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+
 
 def _table_columns(connection: Connection, table_name: str) -> set[str]:
     return {

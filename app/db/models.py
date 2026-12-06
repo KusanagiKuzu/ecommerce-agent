@@ -328,3 +328,23 @@ class MemoryItem(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now, onupdate=utc_now, index=True
     )
+
+
+class CategoryAlias(Base):
+    """口语词/简称到平台标准类目字段与原值的同义词映射表。"""
+
+    __tablename__ = "category_aliases"
+    __table_args__ = (
+        UniqueConstraint("platform", "user_term", name="uq_category_alias_platform_term"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    user_term: Mapped[str] = mapped_column(String(120), index=True)
+    field: Mapped[str] = mapped_column(String(32))
+    canonical_value: Mapped[str] = mapped_column(String(200))
+    confirmed: Mapped[bool] = mapped_column(default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now, index=True
+    )

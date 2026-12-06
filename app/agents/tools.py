@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from app.db.models import AlertTask, DailyReport, StoreDaily, Watch
+from app.db.models import AlertTask, CategoryAlias, DailyReport, StoreDaily, Watch, utc_now
 from app.metrics.calculator import calculate_daily_metrics, growth, known_sum, ratio
 from app.services.competitors import history_items
 
@@ -22,8 +22,46 @@ LOCAL_TOOLS = {
     "query_competitor_watches": "查询当前关注的外部市场商品及其最近快照变动记录。",
 }
 
+CATEGORY_ALIAS_TOOLS = {
+    "confirm_category_alias": (
+        "将用户确认过的口语词或简称与平台标准类目字段和原值固化写入本地同义词映射表，"
+        "后续查询同一口语词时可 0 积分直接命中。"
+    ),
+}
+
 
 def tool_schema(name: str) -> dict[str, Any]:
+    if name == "confirm_category_alias":
+        return {
+            "type": "object",
+            "properties": {
+                "platform": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32,
+                    "description": "平台标识，如 tmall、jd、douyin、taobao",
+                },
+                "user_term": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120,
+                    "description": "用户使用的口语词或简称，如 游戏主机、PS5",
+                },
+                "field": {
+                    "type": "string",
+                    "enum": ["category_l1", "category_l2", "category_l3", "category_name"],
+                    "description": "平台标准类目字段层级",
+                },
+                "canonical_value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "平台标准类目原值",
+                },
+            },
+            "required": ["platform", "user_term", "field", "canonical_value"],
+            "additionalProperties": False,
+        }
     if name == "query_competitor_watches":
         return {
             "type": "object",
@@ -289,6 +327,59 @@ class ChatTools:
                 )
         return {"items": items, "count": len(items)}
 
+    def confirm_category_alias(
+        self,
+        platform: str,
+        user_term: str,
+        field: str,
+        canonical_value: str,
+    ) -> dict[str, Any]:
+        norm_platform = str(platform or "").strip().lower()
+        norm_term = str(user_term or "").strip().lower()
+        norm_field = str(field or "").strip()
+        norm_value = str(canonical_value or "").strip()
+        if not (norm_platform and norm_term and norm_field and norm_value):
+            raise ValueError("platform、user_term、field、canonical_value 均不能为空")
+
+        with self.sessions() as db:
+            existing = db.scalar(
+                select(CategoryAlias).where(
+                    CategoryAlias.platform == norm_platform,
+                    CategoryAlias.user_term == norm_term,
+                )
+            )
+            if existing is not None:
+                existing.field = norm_field
+                existing.canonical_value = norm_value
+                existing.confirmed = True
+                existing.updated_at = utc_now()
+                alias = existing
+                action = "updated"
+            else:
+                alias = CategoryAlias(
+                    platform=norm_platform,
+                    user_term=norm_term,
+                    field=norm_field,
+                    canonical_value=norm_value,
+                    confirmed=True,
+                )
+                db.add(alias)
+                action = "created"
+            db.commit()
+            db.refresh(alias)
+            return {
+                "status": "confirmed",
+                "action": action,
+                "alias": {
+                    "id": alias.id,
+                    "platform": alias.platform,
+                    "user_term": alias.user_term,
+                    "field": alias.field,
+                    "canonical_value": alias.canonical_value,
+                    "confirmed": alias.confirmed,
+                },
+            }
+
 
 def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
     """将 ChatTools 方法封装为 LangChain @tool 对象，供 LangGraph ToolNode 执行。"""
@@ -351,6 +442,20 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
             chat_tools.query_competitor_watches(keyword=keyword, product_type=product_type)
         )
 
+    @tool
+    def confirm_category_alias(
+        platform: str, user_term: str, field: str, canonical_value: str
+    ) -> str:
+        """将用户确认过的口语词与平台标准类目映射固化写入本地同义词表。"""
+        return _json_str(
+            chat_tools.confirm_category_alias(
+                platform=platform,
+                user_term=user_term,
+                field=field,
+                canonical_value=canonical_value,
+            )
+        )
+
     return [
         query_sku_list,
         query_sales,
@@ -359,4 +464,5 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
         query_alerts,
         query_returns,
         query_competitor_watches,
+        confirm_category_alias,
     ]

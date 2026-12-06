@@ -6,7 +6,7 @@
 - [x] **E1-S1**：升级 `app/agents/mcp_tools.py` 与 `app/agents/chat_graph.py` 的类目/品牌词消歧能力：
   - 将 `MAX_DIRECTORY_CALLS` 从 2 适度放宽并在 `search_values` 未命中时支持利用 KlearData `additional_searches` 打包并行拆词（如「家用游戏机」自动拆出「游戏机」「主机」「电玩」并跨 `category_l3`/`category_l2` 探测）。
   - 编写完整离线单元测试验证多词拆解与候选汇总逻辑。
-- [ ] **E1-S2**：实现「以品定类（Product-to-Category）」反推兜底 + 本地数据库同义词映射表（`CategoryAlias`）：
+- [x] **E1-S2**：实现「以品定类（Product-to-Category）」反推兜底 + 本地数据库同义词映射表（`CategoryAlias`）：
   - 当词典未命中时调用 `search_products` 搜标题提取高频归属类目；
   - 持久化用户确认过的 `(platform, user_term) -> (field, canonical_value)`，二次查询 0 积分直命中。
 

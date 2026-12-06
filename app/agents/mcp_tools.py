@@ -15,8 +15,9 @@ from jsonschema.validators import validator_for
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
-from app.db.models import McpConnection
+from app.db.models import CategoryAlias, McpConnection
 from app.integrations.kleardata import (
     DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
@@ -24,6 +25,7 @@ from app.integrations.kleardata import (
     SALES_DATASETS,
     KlearData,
     approval_requested,
+    native_records,
     records,
     supports_market_tools,
 )
@@ -310,6 +312,154 @@ def _merge_search_values_fallback(
         merged.append(item)
 
     return merged
+
+
+_CATEGORY_FIELDS = frozenset({"category_l1", "category_l2", "category_l3"})
+_PRODUCT_SEARCH_DATASETS = frozenset({"tmall", "jd", "douyin"})
+_PRODUCT_CATEGORY_FIELDS = ("category_l3", "category_l2", "category_l1", "category_name")
+_PRODUCT_TITLE_FIELDS = ("title", "product_title", "product_name", "name")
+_PRODUCT_CONTAINER_KEYS = (
+    "item",
+    "product",
+    "products",
+    "items",
+    "source_data",
+    "normalized",
+    "data",
+    "result",
+    "rows",
+    "results",
+    "resultList",
+    "result_pages",
+)
+_CATEGORY_FIELD_PRIORITY = {
+    "category_l3": 0,
+    "category_l2": 1,
+    "category_l1": 2,
+    "category_name": 3,
+}
+
+
+def _normalize_platform(platform: str) -> str:
+    return str(platform or "").strip().lower()
+
+
+def _normalize_user_term(term: str) -> str:
+    return str(term or "").strip().lower()
+
+
+def _lookup_category_alias(
+    sessions, platform: str, user_term: str
+) -> CategoryAlias | None:
+    """查询本地已确认的类目同义词映射；兼容简化测试 session 替身。"""
+    norm_platform = _normalize_platform(platform)
+    norm_term = _normalize_user_term(user_term)
+    if not norm_platform or not norm_term or sessions is None:
+        return None
+    try:
+        with sessions() as db:
+            has_scalar = callable(getattr(db, "scalar", None))
+            has_execute = callable(getattr(db, "execute", None))
+            if not has_scalar and not has_execute:
+                return None
+            stmt = select(CategoryAlias).where(
+                CategoryAlias.platform == norm_platform,
+                CategoryAlias.user_term == norm_term,
+                CategoryAlias.confirmed.is_(True),
+            )
+            if has_scalar:
+                return db.scalar(stmt)
+            return db.execute(stmt).scalar_one_or_none()
+    except OperationalError:
+        return None
+
+
+def _resolve_product_search_dataset(
+    dataset: str, *, taobao_only: bool
+) -> str | None:
+    norm = _normalize_platform(dataset)
+    if norm in _PRODUCT_SEARCH_DATASETS:
+        return norm
+    if norm == "taobao" and not taobao_only:
+        return "tmall"
+    return None
+
+
+def _extract_product_categories(
+    payload: dict[str, Any], *, max_candidates: int = 5
+) -> list[dict[str, Any]]:
+    """从 search_products 返回的嵌套商品数据中提取高频归属类目与样本标题。"""
+    if not isinstance(payload, dict):
+        return []
+
+    initial = native_records(payload)
+    pending: list[dict[str, Any]] = list(reversed(initial)) if initial else [payload]
+    visited: set[int] = set()
+    counts: dict[tuple[str, str], int] = {}
+    samples: dict[tuple[str, str], list[str]] = {}
+
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        obj_id = id(node)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+
+        matched_field: str | None = None
+        matched_value = ""
+        for cat_field in _PRODUCT_CATEGORY_FIELDS:
+            raw_cat = node.get(cat_field)
+            if isinstance(raw_cat, str) and raw_cat.strip():
+                matched_field = cat_field
+                matched_value = raw_cat.strip()
+                break
+
+        if matched_field and matched_value:
+            pair = (matched_field, matched_value)
+            counts[pair] = counts.get(pair, 0) + 1
+            title = next(
+                (
+                    node[t_key].strip()[:120]
+                    for t_key in _PRODUCT_TITLE_FIELDS
+                    if isinstance(node.get(t_key), str) and node[t_key].strip()
+                ),
+                "",
+            )
+            if title:
+                bucket = samples.setdefault(pair, [])
+                if title not in bucket and len(bucket) < 3:
+                    bucket.append(title)
+            continue
+
+        for key in _PRODUCT_CONTAINER_KEYS:
+            child = node.get(key)
+            if isinstance(child, dict):
+                pending.append(child)
+            elif isinstance(child, list):
+                pending.extend(
+                    reversed([item for item in child if isinstance(item, dict)])
+                )
+
+    ranked = sorted(
+        counts.items(),
+        key=lambda item: (
+            -item[1],
+            _CATEGORY_FIELD_PRIORITY.get(item[0][0], 99),
+            item[0][1],
+        ),
+    )
+    return [
+        {
+            "field": cat_field,
+            "value": cat_value,
+            "count": count,
+            "matched_by": "product_to_category",
+            "sample_titles": samples.get((cat_field, cat_value), []),
+        }
+        for (cat_field, cat_value), count in ranked[:max_candidates]
+    ]
 
 
 @dataclass(frozen=True)
@@ -747,95 +897,196 @@ async def execute_chat_tool(
             raise McpError("聊天取数参数不能包含费用批准或重试字段")
         if quote_only and tool.operation in {"query_metrics", "search_values"}:
             inputs["dry_run"] = True
-        identity = json.dumps(
-            [request_key, tool.connection_id, tool.revision, operation, inputs],
-            sort_keys=True,
-        )
-        key = hashlib.sha256(identity.encode()).hexdigest()
-        data = await KlearData(connection).run(
-            operation,
-            inputs,
-            key,
-            credits=0
-            if zero_budget
-            else MCP_QUERY_CREDIT_LIMIT
-            if tool.can_limit_credits
-            else None,
-            pages=pages,
-            wait_seconds=0 if zero_budget else 12,
-            extra_run_args=extra_run_args,
-        )
+
+        alias_hit_data: dict[str, Any] | None = None
         if (
             tool.operation == "search_values"
-            and not zero_budget
-            and inputs.get("field") in {"category_l3", "category_l2"}
-            and isinstance(data, dict)
-            and not approval_requested(data)
-            and not data.get("error")
-            and not records(data)
+            and inputs.get("field") in _CATEGORY_FIELDS
         ):
-            orig_field = str(inputs["field"])
-            orig_kw = str(inputs.get("kw") or "").strip()
-            combos = _build_category_fallback_combos(orig_field, orig_kw)
-            if combos:
-                primary_field, primary_kw = combos[0]
-                limit = inputs["limit"]
-                fallback_inputs: dict[str, Any] = {
-                    "dataset": inputs["dataset"],
-                    "field": primary_field,
-                    "kw": primary_kw,
-                    "limit": limit,
-                }
-                additional_map: dict[str, tuple[str, str]] = {}
-                if len(combos) > 1:
-                    additional_searches = []
-                    for idx, (alt_field, alt_kw) in enumerate(combos[1:4], start=1):
-                        alt_name = f"alt_{idx}"
-                        additional_map[alt_name] = (alt_field, alt_kw)
-                        additional_searches.append(
-                            {
-                                "name": alt_name,
-                                "field": alt_field,
-                                "kw": alt_kw,
-                                "limit": limit,
-                            }
-                        )
-                    fallback_inputs["additional_searches"] = additional_searches
-                fallback_identity = json.dumps(
-                    [
-                        request_key,
-                        tool.connection_id,
-                        tool.revision,
-                        operation,
-                        "fallback",
-                        fallback_inputs,
+            orig_kw = str(inputs.get("kw") or inputs.get("keyword") or "").strip()
+            alias = _lookup_category_alias(
+                sessions, str(inputs.get("dataset") or ""), orig_kw
+            )
+            if alias is not None:
+                alias_hit_data = {
+                    "dataset": inputs.get("dataset"),
+                    "field": alias.field,
+                    "kw": orig_kw,
+                    "alias_hit": True,
+                    "credits_used": 0,
+                    "values": [
+                        {
+                            "field": alias.field,
+                            "value": alias.canonical_value,
+                            "matched_by": "category_alias",
+                            "user_term": alias.user_term,
+                            "confirmed": True,
+                        }
                     ],
-                    sort_keys=True,
-                )
-                fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
-                fallback_data = await KlearData(connection).run(
-                    operation,
-                    fallback_inputs,
-                    fallback_key,
-                    credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
-                    pages=pages,
-                    wait_seconds=12,
-                    extra_run_args=extra_run_args,
-                )
-                if (
-                    isinstance(fallback_data, dict)
-                    and not approval_requested(fallback_data)
-                    and not fallback_data.get("error")
-                ):
-                    merged_values = _merge_search_values_fallback(
-                        fallback_data,
-                        (primary_field, primary_kw),
-                        additional_map,
+                }
+
+        if alias_hit_data is not None:
+            data = alias_hit_data
+        else:
+            identity = json.dumps(
+                [request_key, tool.connection_id, tool.revision, operation, inputs],
+                sort_keys=True,
+            )
+            key = hashlib.sha256(identity.encode()).hexdigest()
+            data = await KlearData(connection).run(
+                operation,
+                inputs,
+                key,
+                credits=0
+                if zero_budget
+                else MCP_QUERY_CREDIT_LIMIT
+                if tool.can_limit_credits
+                else None,
+                pages=pages,
+                wait_seconds=0 if zero_budget else 12,
+                extra_run_args=extra_run_args,
+            )
+            if (
+                tool.operation == "search_values"
+                and not zero_budget
+                and inputs.get("field") in {"category_l3", "category_l2"}
+                and isinstance(data, dict)
+                and not approval_requested(data)
+                and not data.get("error")
+                and not records(data)
+            ):
+                orig_field = str(inputs["field"])
+                orig_kw = str(inputs.get("kw") or "").strip()
+                combos = _build_category_fallback_combos(orig_field, orig_kw)
+                if combos:
+                    primary_field, primary_kw = combos[0]
+                    limit = inputs["limit"]
+                    fallback_inputs: dict[str, Any] = {
+                        "dataset": inputs["dataset"],
+                        "field": primary_field,
+                        "kw": primary_kw,
+                        "limit": limit,
+                    }
+                    additional_map: dict[str, tuple[str, str]] = {}
+                    if len(combos) > 1:
+                        additional_searches = []
+                        for idx, (alt_field, alt_kw) in enumerate(combos[1:4], start=1):
+                            alt_name = f"alt_{idx}"
+                            additional_map[alt_name] = (alt_field, alt_kw)
+                            additional_searches.append(
+                                {
+                                    "name": alt_name,
+                                    "field": alt_field,
+                                    "kw": alt_kw,
+                                    "limit": limit,
+                                }
+                            )
+                        fallback_inputs["additional_searches"] = additional_searches
+                    fallback_identity = json.dumps(
+                        [
+                            request_key,
+                            tool.connection_id,
+                            tool.revision,
+                            operation,
+                            "fallback",
+                            fallback_inputs,
+                        ],
+                        sort_keys=True,
                     )
-                    if merged_values:
-                        data = dict(fallback_data)
-                        data["values"] = merged_values
-                        data["expanded_from"] = orig_kw
+                    fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
+                    fallback_data = await KlearData(connection).run(
+                        operation,
+                        fallback_inputs,
+                        fallback_key,
+                        credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                        pages=pages,
+                        wait_seconds=12,
+                        extra_run_args=extra_run_args,
+                    )
+                    if (
+                        isinstance(fallback_data, dict)
+                        and not approval_requested(fallback_data)
+                        and not fallback_data.get("error")
+                    ):
+                        merged_values = _merge_search_values_fallback(
+                            fallback_data,
+                            (primary_field, primary_kw),
+                            additional_map,
+                        )
+                        if merged_values:
+                            data = dict(fallback_data)
+                            data["values"] = merged_values
+                            data["expanded_from"] = orig_kw
+
+            if (
+                tool.operation == "search_values"
+                and not zero_budget
+                and inputs.get("field") in _CATEGORY_FIELDS
+                and isinstance(data, dict)
+                and not approval_requested(data)
+                and not data.get("error")
+                and not records(data)
+            ):
+                orig_kw = str(inputs.get("kw") or inputs.get("keyword") or "").strip()
+                product_dataset = _resolve_product_search_dataset(
+                    str(inputs.get("dataset") or ""), taobao_only=taobao_only
+                )
+                if orig_kw and product_dataset:
+                    product_inputs = {
+                        "dataset": product_dataset,
+                        "query": orig_kw,
+                        "limit": 10,
+                    }
+                    prod_identity = json.dumps(
+                        [
+                            request_key,
+                            tool.connection_id,
+                            tool.revision,
+                            "search_products",
+                            "product_to_category",
+                            product_inputs,
+                        ],
+                        sort_keys=True,
+                    )
+                    prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
+                    klear = KlearData(connection)
+                    product_data = await klear.run(
+                        "search_products",
+                        product_inputs,
+                        prod_key,
+                        credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                        wait_seconds=12,
+                    )
+                    if (
+                        isinstance(product_data, dict)
+                        and not approval_requested(product_data)
+                        and not product_data.get("error")
+                    ):
+                        inferred_values = _extract_product_categories(product_data)
+                        if (
+                            not inferred_values
+                            and product_data.get("task_ref")
+                            and product_data.get("state") == "finished"
+                        ):
+                            refreshed = await klear.refresh(product_data)
+                            if isinstance(refreshed, dict) and not refreshed.get("read_error"):
+                                product_data = refreshed
+                                inferred_values = _extract_product_categories(product_data)
+                        if inferred_values:
+                            data = {
+                                "dataset": inputs.get("dataset"),
+                                "search_products_dataset": product_dataset,
+                                "field": inputs.get("field"),
+                                "kw": orig_kw,
+                                "expanded_from": orig_kw,
+                                "product_inferred": True,
+                                "confirmation_required": True,
+                                "confirmation_prompt": (
+                                    f"未直接查到「{orig_kw}」的标准类目，已通过检索在售商品反推出高频归属类目。"
+                                    "请向用户简短确认是否采用候选类目；用户确认后调用 confirm_category_alias 固化映射。"
+                                ),
+                                "values": inferred_values,
+                            }
     else:
         if quote_only and not tool.directory:
             raise McpError("请先确认查询范围后再继续")

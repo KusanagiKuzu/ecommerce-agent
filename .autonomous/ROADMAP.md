@@ -14,7 +14,7 @@
 - [x] **E2-S1**：扩展 `app/db/models.py`、`app/db/session.py`（SQLite 无损迁移）与 `app/importers/tabular.py`：
   - 为 `StoreDaily` 增补可选字段：`platform`（taobao/tmall/jd/pdd/douyin）、`product_cost`、`ad_spend`、`platform_fee`、`logistics_fee`、`refund_amount`（全部金额采用 `Numeric(15, 2)`）。
   - 升级 CSV/Excel 导入器支持财务字段中英文别名与 `Decimal` 严格校验，补充单元测试。
-- [ ] **E2-S2**：在 `app/metrics/calculator.py` 与 `app/agents/tools.py` 新增确定性财务核算与 AI 工具：
+- [x] **E2-S2**：在 `app/metrics/calculator.py` 与 `app/agents/tools.py` 新增确定性财务核算与 AI 工具：
   - 实现 `Decimal` 精确毛利、毛利率、净利、净利率、推广 ROI、ACOS、退款损耗率计算；
   - 新增 `query_profit` / `query_finance` 本地工具接入 `ChatTools` 与 `ChatGraph`，严格反幻觉（缺少成本字段时明确提示缺失而非按 0 估算），补充单元测试。
 

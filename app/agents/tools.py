@@ -9,7 +9,13 @@ from typing import Any
 from sqlalchemy import func, select
 
 from app.db.models import AlertTask, CategoryAlias, DailyReport, StoreDaily, Watch, utc_now
-from app.metrics.calculator import calculate_daily_metrics, growth, known_sum, ratio
+from app.metrics.calculator import (
+    calculate_daily_metrics,
+    calculate_finance_metrics,
+    growth,
+    known_sum,
+    ratio,
+)
 from app.services.competitors import history_items
 
 LOCAL_TOOLS = {
@@ -19,6 +25,8 @@ LOCAL_TOOLS = {
     "query_inventory": "读取本地经营表里每件商品最近一次库存记录及可售天数。",
     "query_alerts": "按日期范围与处理状态读取本地经营告警任务（转化、退款、库存、销量异常）。",
     "query_returns": "查询已导入的退款订单、退款率和商品真实评价摘要。",
+    "query_profit": "按店铺、SKU、平台与周期确定性核算毛利、毛利率、净利、净利率，缺失成本字段时不估算并提示缺失项。",
+    "query_finance": "按店铺、SKU、平台与周期确定性核算完整财务指标（毛利、净利、推广 ROI、ACOS、退款损耗率）及按日/按平台明细。",
     "query_competitor_watches": "查询当前关注的外部市场商品及其最近快照变动记录。",
 }
 
@@ -71,6 +79,21 @@ def tool_schema(name: str) -> dict[str, Any]:
             },
             "additionalProperties": False,
         }
+    if name in {"query_profit", "query_finance"}:
+        return {
+            "type": "object",
+            "properties": {
+                "store": {"type": "string", "maxLength": 100},
+                "sku": {"type": "string", "maxLength": 100},
+                "days": {"type": "integer", "minimum": 1, "maximum": 365},
+                "platform": {
+                    "type": "string",
+                    "maxLength": 32,
+                    "description": "平台标识，如 taobao、tmall、jd、pdd、douyin",
+                },
+            },
+            "additionalProperties": False,
+        }
     properties: dict[str, Any] = {"store": {"type": "string", "maxLength": 100}}
     if name == "query_sku_list":
         properties["keyword"] = {"type": "string", "maxLength": 100}
@@ -113,12 +136,17 @@ class ChatTools:
             "truncated": len(rows) > 100,
         }
 
-    def _get_rows(self, sku: str, days: int, store: str):
+    def _get_rows(
+        self, sku: str = "", days: int = 30, store: str = "", platform: str = ""
+    ):
         query = select(StoreDaily)
         if sku:
             query = query.where(func.lower(StoreDaily.sku) == sku.lower())
         if store:
             query = query.where(StoreDaily.store == store)
+        norm_platform = str(platform or "").strip().lower()
+        if norm_platform:
+            query = query.where(func.lower(StoreDaily.platform) == norm_platform)
         with self.sessions() as db:
             end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
             if end is None:
@@ -129,7 +157,15 @@ class ChatTools:
                     StoreDaily.day, StoreDaily.id
                 )
             ).all()
-        return {"start": start, "end": end, "sku": sku or None, "store": store or None}, rows
+        scope: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "sku": sku or None,
+            "store": store or None,
+        }
+        if norm_platform:
+            scope["platform"] = norm_platform
+        return scope, rows
 
     def query_sales(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
         scope, rows = self._get_rows(sku, days, store)
@@ -223,6 +259,136 @@ class ChatTools:
                 if row.review
             ][:20],
         }
+
+    def _build_finance_report(
+        self,
+        store: str = "",
+        sku: str = "",
+        days: int = 30,
+        platform: str = "",
+    ) -> dict[str, Any]:
+        norm_platform = str(platform or "").strip().lower()
+        raw_scope, rows = self._get_rows(
+            sku=sku, days=days, store=store, platform=norm_platform
+        )
+        overall = calculate_finance_metrics(rows)
+
+        by_day = defaultdict(list)
+        by_platform = defaultdict(list)
+        for row in rows:
+            by_day[row.day].append(row)
+            plat_key = (row.platform or "unknown").strip().lower() or "unknown"
+            by_platform[plat_key].append(row)
+
+        daily_items = []
+        for day_key in sorted(by_day.keys()):
+            day_metrics = calculate_finance_metrics(by_day[day_key])
+            daily_items.append(
+                {
+                    "day": day_key.isoformat(),
+                    "row_count": day_metrics["row_count"],
+                    "sales": day_metrics["sales"],
+                    "product_cost": day_metrics["product_cost"],
+                    "ad_spend": day_metrics["ad_spend"],
+                    "platform_fee": day_metrics["platform_fee"],
+                    "logistics_fee": day_metrics["logistics_fee"],
+                    "refund_amount": day_metrics["refund_amount"],
+                    "gross_profit": day_metrics["gross_profit"],
+                    "gross_margin": day_metrics["gross_margin"],
+                    "net_profit": day_metrics["net_profit"],
+                    "net_margin": day_metrics["net_margin"],
+                    "ad_roi": day_metrics["ad_roi"],
+                    "acos": day_metrics["acos"],
+                    "refund_rate": day_metrics["refund_rate"],
+                    "missing_fields": day_metrics["missing_fields"],
+                    "is_complete": day_metrics["is_complete"],
+                }
+            )
+
+        platform_items = []
+        for plat_key in sorted(by_platform.keys()):
+            plat_metrics = calculate_finance_metrics(by_platform[plat_key])
+            platform_items.append(
+                {
+                    "platform": plat_key,
+                    "row_count": plat_metrics["row_count"],
+                    "sales": plat_metrics["sales"],
+                    "product_cost": plat_metrics["product_cost"],
+                    "ad_spend": plat_metrics["ad_spend"],
+                    "platform_fee": plat_metrics["platform_fee"],
+                    "logistics_fee": plat_metrics["logistics_fee"],
+                    "refund_amount": plat_metrics["refund_amount"],
+                    "gross_profit": plat_metrics["gross_profit"],
+                    "gross_margin": plat_metrics["gross_margin"],
+                    "net_profit": plat_metrics["net_profit"],
+                    "net_margin": plat_metrics["net_margin"],
+                    "ad_roi": plat_metrics["ad_roi"],
+                    "acos": plat_metrics["acos"],
+                    "refund_rate": plat_metrics["refund_rate"],
+                    "missing_fields": plat_metrics["missing_fields"],
+                    "missing_row_counts": plat_metrics["missing_row_counts"],
+                    "is_complete": plat_metrics["is_complete"],
+                }
+            )
+
+        scope: dict[str, Any] = {
+            "start": raw_scope.get("start"),
+            "end": raw_scope.get("end"),
+            "store": store or None,
+            "sku": sku or None,
+            "days": days,
+            "platform": norm_platform or None,
+            "row_count": len(rows),
+        }
+        summary: dict[str, Any] = {
+            "sales": overall["sales"],
+            "product_cost": overall["product_cost"],
+            "ad_spend": overall["ad_spend"],
+            "platform_fee": overall["platform_fee"],
+            "logistics_fee": overall["logistics_fee"],
+            "refund_amount": overall["refund_amount"],
+            "gross_profit": overall["gross_profit"],
+            "gross_margin": overall["gross_margin"],
+            "net_profit": overall["net_profit"],
+            "net_margin": overall["net_margin"],
+            "ad_roi": overall["ad_roi"],
+            "acos": overall["acos"],
+            "refund_rate": overall["refund_rate"],
+            "formulas": overall["formulas"],
+        }
+        notice = (
+            overall["missing_notice"]
+            if overall["missing_notice"]
+            else "参与核算的财务字段完整，指标均为确定性 Decimal 精确计算结果。"
+        )
+        return {
+            "scope": scope,
+            "summary": summary,
+            "missing_fields": overall["missing_fields"],
+            "missing_row_counts": overall["missing_row_counts"],
+            "is_complete": overall["is_complete"],
+            "notice": notice,
+            "anti_hallucination_rule": (
+                "严禁将缺失的成本或费用字段按 0 估算或自行补全；凡值为 null/None 的财务指标均因缺失对应字段无法计算，"
+                "必须明确告知用户缺失字段并建议补齐导入。"
+            ),
+            "daily": daily_items,
+            "by_platform": platform_items,
+        }
+
+    def query_profit(
+        self, store: str = "", sku: str = "", days: int = 30, platform: str = ""
+    ) -> dict[str, Any]:
+        return self._build_finance_report(
+            store=store, sku=sku, days=days, platform=platform
+        )
+
+    def query_finance(
+        self, store: str = "", sku: str = "", days: int = 30, platform: str = ""
+    ) -> dict[str, Any]:
+        return self._build_finance_report(
+            store=store, sku=sku, days=days, platform=platform
+        )
 
     def query_alerts(
         self, sku: str = "", days: int = 7, store: str = "", status: str = ""
@@ -436,6 +602,34 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
         )
 
     @tool
+    def query_profit(
+        store: str = "", sku: str = "", days: int = 30, platform: str = ""
+    ) -> str:
+        """确定性核算本地经营数据的毛利、毛利率、净利、净利率，缺失成本字段时不估算并提示缺失项。参数: store, sku, days(1-365), platform。"""
+        return _json_str(
+            chat_tools.query_profit(
+                store=store,
+                sku=sku,
+                days=max(1, min(365, days)),
+                platform=platform,
+            )
+        )
+
+    @tool
+    def query_finance(
+        store: str = "", sku: str = "", days: int = 30, platform: str = ""
+    ) -> str:
+        """确定性核算本地经营数据的完整财务指标（毛利/净利、推广 ROI、ACOS、退款损耗率）及按日/按平台明细。缺失字段时不估算。参数: store, sku, days(1-365), platform。"""
+        return _json_str(
+            chat_tools.query_finance(
+                store=store,
+                sku=sku,
+                days=max(1, min(365, days)),
+                platform=platform,
+            )
+        )
+
+    @tool
     def query_competitor_watches(keyword: str = "", product_type: str = "") -> str:
         """查询已添加关注的外部市场商品及最近采集快照的价格、促销、卖点变化。"""
         return _json_str(
@@ -463,6 +657,8 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
         query_inventory,
         query_alerts,
         query_returns,
+        query_profit,
+        query_finance,
         query_competitor_watches,
         confirm_category_alias,
     ]

@@ -58,3 +58,28 @@
 - **Verification**: 复跑 `C:\workspace\workspace-ec_work\ecommerce-agent\.venv\Scripts\python.exe scripts/qa_gate.py`（沙箱内触发 `socket._fallback_socketpair` 60s 超时后，以 `BypassSandbox=true` 命中白名单通过）：`compileall` PASS；22/22 离线单测在 `4.829s` 内全部通过，0 KlearData 积分消耗。
 - **Decision**: 为避免将 `E2-S2` 与未提交的 `E2-S1` 脏改动混杂并遵循续推门禁（a）“工作区干净”要求，本轮保持 `ROADMAP.md` 中 `E2-S2` 为 `[ ]` 不启动开发，干净结束本轮。
 - **Next**: 请用户手动提交并推送工作区 `E2-S1` 改动（或放行 `git add`/`git commit`/`git push` 沙箱外白名单），下一轮将直接从 `E2-S2` 起步。
+
+## [RUN-006] 2026-12-06 20:00 (Asia/Shanghai) — Slice E2-S2
+- **Status**: FAILED (WATCHDOG_TIMEOUT) — Consecutive Slice Failures: `1 / 2`
+- **Branch & Quota Check**: 当前分支 `feat/autonomous-dev`（HEAD `2ad2040`，启动前工作区干净）；`budget.json` `mode=normal`，`last_quota_warning=null`。
+- **Agents Used**: `codebase-researcher` (flash, 完成调研) -> `feature-developer` (inherit, 480s 看门狗超时并已强制 `kill`)
+- **Failure Scene**:
+  - `feature-developer` 完成 `app/metrics/calculator.py`、`app/agents/tools.py`、`app/agents/chat_graph.py` 与 `tests/test_finance_tools.py` 编写后，直接在 Windows 沙箱内运行 `python -m unittest tests/test_finance_tools.py -v`。
+  - 因 `tests/test_finance_tools.py` 使用了 `unittest.IsolatedAsyncioTestCase`，触发 Windows 沙箱拦截 `asyncio.ProactorEventLoop._make_self_pipe()` 的 `socketpair` 回环调用导致测试命令永久挂死，于 480s 触发 `WATCHDOG_TIMEOUT` 后被 `manage_subagents(Action='kill')` 强制终止。
+- **Cleanup**:
+  - 已删除未追踪文件 `tests/test_finance_tools.py`。
+  - 尝试回滚 `app/agents/chat_graph.py`、`app/agents/tools.py`、`app/metrics/calculator.py` 未提交改动：沙箱内 `git checkout -- ...` 报 `.git/index.lock: Permission denied`，沙箱外重试被权限系统拒绝（`user denied permission to run command`），故上述 3 个业务文件当前仍保留工作区未提交改动，绝未提交坏代码。
+- **Avoidance Tip for Next Run**:
+  - 下轮提示 `feature-developer` 仅使用同步 `unittest.TestCase` 或跳过在沙箱内直接执行 `IsolatedAsyncioTestCase`（异步/FastAPI 测试统一交由 `qa-verifier` 通过带 60s `faulthandler` 与白名单放行的 `scripts/qa_gate.py` 执行）。
+- **Next**: `E2-S2` 保持 `[ ]`（累计连续失败 `1 / 2`）；需先清理工作区上述 3 个文件未提交改动（或放行 `git` 读写白名单），下一轮继续从 `E2-S2` 起步。
+
+## [RUN-007] 2026-12-06 20:35 (Asia/Shanghai) — Slice E2-S2
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash, 复用同会话最新调研) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/metrics/calculator.py`: 新增 `calculate_finance_metrics`（`Decimal` + `ROUND_HALF_UP` 量化 `0.01` 精确计算毛利、毛利率、净利、净利率、推广 ROI、ACOS、退款损耗率；任一统计行字段缺失时严禁按 `0` 估算，明确输出 `missing_fields`、`missing_row_counts`、`missing_notice` 并将受影响指标置 `None`）
+  - `app/agents/tools.py`: 注册 `query_profit` / `query_finance`（`LOCAL_TOOLS`、`tool_schema`、`ChatTools`、`create_chat_tools`），扩展 `_get_rows` 支持 `platform` 过滤，返回非空 `scope` 满足 `ChatGraph._execute_local` 证据判定
+  - `app/agents/chat_graph.py`: 增强 `CHAT_PROMPT` 财务反幻觉纪律
+  - `tests/test_finance_tools.py`: 新增 6 个离线单元测试覆盖全字段精度、部分/全字段缺失反幻觉、Schema 校验、平台过滤、`ChatGraph._execute_local` 与空数据边界
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；28/28 离线单测在 `7.310s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
+- **Next**: `E3-S1`（满足自动续推门禁，本轮继续推进）

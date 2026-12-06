@@ -1,0 +1,11 @@
+{
+  "mode": "normal",
+  "cadence_hours": 5,
+  "max_slices_per_run": 1,
+  "max_fix_retries": 2,
+  "allow_paid_mcp_in_auto": false,
+  "target_branch": "feat/autonomous-dev",
+  "auto_push": true,
+  "forbidden_branches": ["main", "master"],
+  "last_quota_warning": null
+}

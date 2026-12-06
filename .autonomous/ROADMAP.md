@@ -40,7 +40,7 @@
 > 约束：前端保持原生 HTML/CSS/JS（`app/static/`，不引入 Node/npm 构建链），严格防范 XSS（Markdown/富文本渲染必须转义或白名单过滤），所有新增接口与核心逻辑必须配有离线 `unittest` 测试并通过 `scripts/qa_gate.py`。
 
 ## Epic 6：MCP 连接稳定性与网络容错
-- [ ] **P2-S1**：增强 `app/integrations/mcp_client.py` 的公网连接鲁棒性：
+- [x] **P2-S1**：增强 `app/integrations/mcp_client.py` 的公网连接鲁棒性：
   - 支持 `.env` 可配置超时（默认连接 `20s` / 读取 `60s` / 会话 `90s`）与代理开关（`MCP_TRUST_ENV`，便于解决 Windows TUN/系统代理冲突）；
   - 为瞬时建连/读超时增加 `1` 次轻量自动重试，并输出结构化诊断错误（区分建连/代理超时 vs 服务端查询慢），补充离线单测。
 

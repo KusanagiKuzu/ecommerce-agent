@@ -1,7 +1,10 @@
 import asyncio
 import json
+import math
+import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from typing import Any
 
 import httpx
 from mcp import ClientSession
@@ -13,9 +16,63 @@ from sqlalchemy import select
 
 from app.db.models import McpConnection
 
+DEFAULT_MCP_CONNECT_TIMEOUT = 20.0
+DEFAULT_MCP_READ_TIMEOUT = 60.0
+DEFAULT_MCP_SESSION_TIMEOUT = 90.0
+DEFAULT_MCP_TRUST_ENV = False
+HANDSHAKE_RETRY_LIMIT = 1
+HANDSHAKE_RETRY_BACKOFF_SECONDS = 0.2
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _read_positive_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    return value
+
+
+def get_mcp_connect_timeout() -> float:
+    return _read_positive_float_env("MCP_CONNECT_TIMEOUT", DEFAULT_MCP_CONNECT_TIMEOUT)
+
+
+def get_mcp_read_timeout() -> float:
+    return _read_positive_float_env("MCP_READ_TIMEOUT", DEFAULT_MCP_READ_TIMEOUT)
+
+
+def get_mcp_session_timeout() -> float:
+    return _read_positive_float_env("MCP_SESSION_TIMEOUT", DEFAULT_MCP_SESSION_TIMEOUT)
+
+
+def get_mcp_trust_env() -> bool:
+    raw = os.getenv("MCP_TRUST_ENV")
+    if raw is None:
+        return DEFAULT_MCP_TRUST_ENV
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
+
 
 class McpError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str | None = None,
+        stage: str | None = None,
+        diagnostic: dict[str, Any] | str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.error_code = error_code
+        self.stage = stage
+        self.diagnostic = diagnostic
 
 
 STDIO_READONLY_TOOL_WHITELIST = frozenset(
@@ -80,21 +137,185 @@ def market_connection(db):
     return None
 
 
-def _http_status(exc):
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code
-    if isinstance(exc, BaseExceptionGroup):
-        for cause in exc.exceptions:
-            status = _http_status(cause)
-            if status:
-                return status
+def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:
+    if exc is None:
+        return []
+    visited: set[int] = set()
+    stack: list[BaseException] = [exc]
+    chain: list[BaseException] = []
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        chain.append(current)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if isinstance(current, BaseExceptionGroup):
+            for child in reversed(current.exceptions):
+                stack.append(child)
+    return chain
+
+
+def _contains_cancelled_error(exc: BaseException) -> bool:
+    return any(isinstance(item, asyncio.CancelledError) for item in _iter_exception_chain(exc))
+
+
+def _http_status(exc: BaseException) -> int | None:
+    for item in _iter_exception_chain(exc):
+        if isinstance(item, httpx.HTTPStatusError):
+            return item.response.status_code
     return None
 
 
-def _http_client(headers=None, timeout=None, auth=None):
+def _is_connect_or_proxy_error(exc: BaseException) -> bool:
+    return isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError))
+
+
+def _is_retryable_handshake_error(exc: BaseException) -> bool:
+    chain = _iter_exception_chain(exc)
+    if any(isinstance(item, McpError) for item in chain):
+        return False
+    if _http_status(exc) is not None:
+        return False
+    return any(
+        isinstance(
+            item,
+            (
+                httpx.ConnectTimeout,
+                httpx.ConnectError,
+                httpx.ProxyError,
+                httpx.ReadTimeout,
+                httpx.TimeoutException,
+                TimeoutError,
+            ),
+        )
+        for item in chain
+    )
+
+
+def _resolve_positive_timeout(value: float | int | None, fallback: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return fallback
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(parsed) or parsed <= 0:
+        return fallback
+    return parsed
+
+
+def _resolve_http_timeout(timeout: httpx.Timeout | float | int | None = None) -> httpx.Timeout:
+    default_connect = get_mcp_connect_timeout()
+    default_read = get_mcp_read_timeout()
+    if timeout is None:
+        return httpx.Timeout(
+            connect=default_connect,
+            read=default_read,
+            write=default_connect,
+            pool=default_connect,
+        )
+    if isinstance(timeout, httpx.Timeout):
+        connect = _resolve_positive_timeout(timeout.connect, default_connect)
+        read = _resolve_positive_timeout(timeout.read, default_read)
+        write = _resolve_positive_timeout(timeout.write, connect)
+        pool = _resolve_positive_timeout(timeout.pool, connect)
+        return httpx.Timeout(connect=connect, read=read, write=write, pool=pool)
+    scalar = _resolve_positive_timeout(timeout, default_connect)
+    return httpx.Timeout(connect=scalar, read=scalar, write=scalar, pool=scalar)
+
+
+def create_mcp_http_client(headers=None, timeout=None, auth=None) -> httpx.AsyncClient:
     return httpx.AsyncClient(
-        headers=headers, auth=auth, follow_redirects=False,
-        timeout=timeout or httpx.Timeout(12, read=45),
+        headers=headers,
+        auth=auth,
+        follow_redirects=False,
+        trust_env=get_mcp_trust_env(),
+        timeout=_resolve_http_timeout(timeout),
+    )
+
+
+_http_client = create_mcp_http_client
+
+
+def _build_mcp_error(
+    exc: BaseException,
+    *,
+    transport: str,
+    stage: str,
+    has_headers: bool,
+    retry_count: int,
+    connect_timeout: float,
+    read_timeout: float,
+    session_timeout: float,
+) -> McpError:
+    chain = _iter_exception_chain(exc)
+    status = _http_status(exc)
+    exception_types = list(dict.fromkeys(type(item).__name__ for item in chain))
+
+    if status == 401:
+        error_code = "mcp_http_401"
+        if has_headers:
+            message = "MCP 鉴权失败（HTTP 401），请核对当前凭证是否由该服务签发且仍然有效"
+        else:
+            message = "MCP 服务要求鉴权（HTTP 401），请填写服务签发的 Bearer 密钥或配置鉴权请求头"
+        hint = message
+    elif status == 403:
+        error_code = "mcp_http_403"
+        message = "MCP 拒绝访问（HTTP 403），请核对账号或凭证是否有该 MCP 服务的访问权限"
+        hint = message
+    elif status is not None:
+        error_code = f"mcp_http_{status}"
+        message = f"MCP 服务返回 HTTP {status}，请核对地址和传输方式"
+        hint = message
+    elif transport == "stdio" and any(isinstance(item, TimeoutError) for item in chain):
+        error_code = "mcp_read_timeout" if stage == "session" else "mcp_connect_timeout"
+        message = "MCP stdio 连接或调用超时，已终止子进程"
+        hint = message
+    elif any(_is_connect_or_proxy_error(item) for item in chain):
+        error_code = "mcp_connect_timeout"
+        hint = "请检查公网连通性、防火墙，或尝试设置 MCP_TRUST_ENV=false 避开系统代理/TUN 冲突"
+        message = f"MCP 连接或代理超时，{hint}"
+    elif any(isinstance(item, httpx.ReadTimeout) for item in chain):
+        error_code = "mcp_read_timeout"
+        hint = "服务端查询耗时较长，可适当调大 MCP_READ_TIMEOUT 或 MCP_SESSION_TIMEOUT 后重试"
+        message = f"MCP 服务端查询或读取超时，{hint}"
+    elif any(isinstance(item, (TimeoutError, httpx.TimeoutException)) for item in chain):
+        if stage == "connect":
+            error_code = "mcp_connect_timeout"
+            hint = "请检查公网连通性、防火墙，或尝试设置 MCP_TRUST_ENV=false 避开系统代理/TUN 冲突"
+            message = f"MCP 连接或代理超时，{hint}"
+        else:
+            error_code = "mcp_read_timeout"
+            hint = "服务端查询耗时较长，可适当调大 MCP_READ_TIMEOUT 或 MCP_SESSION_TIMEOUT 后重试"
+            message = f"MCP 服务端查询或读取超时，{hint}"
+    else:
+        error_code = "mcp_connection_error"
+        message = "MCP 连接或调用失败，请核对服务地址、传输方式和工具参数"
+        hint = message
+
+    diagnostic = {
+        "error_code": error_code,
+        "stage": stage,
+        "transport": transport,
+        "retry_count": retry_count,
+        "trust_env": get_mcp_trust_env(),
+        "connect_timeout": connect_timeout,
+        "read_timeout": read_timeout,
+        "session_timeout": session_timeout,
+        "http_status": status,
+        "exception_types": exception_types,
+        "hint": hint,
+    }
+    return McpError(
+        message,
+        error_code=error_code,
+        stage=stage,
+        diagnostic=diagnostic,
     )
 
 
@@ -117,59 +338,124 @@ class McpClient:
             self.headers["Authorization"] = f"Bearer {api_key}"
 
     @asynccontextmanager
-    async def session(self, timeout=60):
+    async def session(self, timeout: float | None = None):
+        default_session_timeout = get_mcp_session_timeout()
+        if timeout is None:
+            session_timeout = default_session_timeout
+        else:
+            session_timeout = _resolve_positive_timeout(timeout, default_session_timeout)
+
+        connect_timeout = min(get_mcp_connect_timeout(), session_timeout)
+        read_timeout = min(get_mcp_read_timeout(), session_timeout)
+        state: dict[str, Any] = {
+            "stage": "connect",
+            "yielded": False,
+            "retries": 0,
+        }
+
         try:
             if self.transport == "stdio":
                 if not self.command:
-                    raise McpError("MCP stdio 传输缺少可执行命令")
+                    raise McpError(
+                        "MCP stdio 传输缺少可执行命令",
+                        error_code="mcp_stdio_invalid",
+                        stage="connect",
+                    )
                 params = StdioServerParameters(
                     command=self.command,
                     args=list(self.args),
                     env=self.env or None,
                 )
-                async with asyncio.timeout(timeout):
+                async with asyncio.timeout(session_timeout):
                     async with stdio_client(params) as (reader, writer):
-                        async with self._setup(reader, writer) as session:
+                        state["stage"] = "initialize"
+                        async with self._setup(
+                            reader, writer, read_timeout=read_timeout
+                        ) as session:
+                            state["stage"] = "session"
+                            state["yielded"] = True
                             yield session
                 return
-            async with asyncio.timeout(timeout):
-                if self.transport == "sse":
-                    transport = sse_client(
-                        self.endpoint, dict(self.headers), timeout=12, sse_read_timeout=60,
-                        httpx_client_factory=_http_client,
-                    )
-                    async with transport as (reader, writer):
-                        async with self._setup(reader, writer) as session:
-                            yield session
-                else:
-                    async with _http_client(headers=self.headers) as client:
-                        async with streamable_http_client(self.endpoint, http_client=client) as streams:
-                            async with self._setup(streams[0], streams[1]) as session:
-                                yield session
+
+            async with asyncio.timeout(session_timeout):
+                for attempt in range(HANDSHAKE_RETRY_LIMIT + 1):
+                    try:
+                        if self.transport == "sse":
+                            transport = sse_client(
+                                self.endpoint,
+                                dict(self.headers),
+                                timeout=connect_timeout,
+                                sse_read_timeout=read_timeout,
+                                httpx_client_factory=_http_client,
+                            )
+                            async with transport as (reader, writer):
+                                state["stage"] = "initialize"
+                                async with self._setup(
+                                    reader, writer, read_timeout=read_timeout
+                                ) as session:
+                                    state["stage"] = "session"
+                                    state["yielded"] = True
+                                    yield session
+                            return
+                        else:
+                            http_timeout = httpx.Timeout(
+                                connect=connect_timeout,
+                                read=read_timeout,
+                                write=connect_timeout,
+                                pool=connect_timeout,
+                            )
+                            async with _http_client(
+                                headers=self.headers, timeout=http_timeout
+                            ) as client:
+                                async with streamable_http_client(
+                                    self.endpoint, http_client=client
+                                ) as streams:
+                                    state["stage"] = "initialize"
+                                    async with self._setup(
+                                        streams[0], streams[1], read_timeout=read_timeout
+                                    ) as session:
+                                        state["stage"] = "session"
+                                        state["yielded"] = True
+                                        yield session
+                            return
+                    except BaseException as exc:
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)) or _contains_cancelled_error(exc):
+                            raise
+                        if (
+                            state["yielded"]
+                            or attempt >= HANDSHAKE_RETRY_LIMIT
+                            or not _is_retryable_handshake_error(exc)
+                        ):
+                            raise
+                        state["retries"] += 1
+                        state["stage"] = "connect"
+                        await asyncio.sleep(HANDSHAKE_RETRY_BACKOFF_SECONDS)
         except McpError:
             raise
-        except TimeoutError:
-            if self.transport == "stdio":
-                raise McpError("MCP stdio 连接或调用超时，已终止子进程") from None
-            raise McpError("MCP 请求超时，请检查服务或稍后重试") from None
-        except Exception as exc:
-            status = _http_status(exc)
-            if status == 401:
-                if self.headers:
-                    message = "MCP 鉴权失败（HTTP 401），请核对当前凭证是否由该服务签发且仍然有效"
-                else:
-                    message = "MCP 服务要求鉴权（HTTP 401），请填写服务签发的 Bearer 密钥或配置鉴权请求头"
-            elif status == 403:
-                message = "MCP 拒绝访问（HTTP 403），请核对账号或凭证是否有该 MCP 服务的访问权限"
-            elif status:
-                message = f"MCP 服务返回 HTTP {status}，请核对地址和传输方式"
-            else:
-                message = "MCP 连接或调用失败，请核对服务地址、传输方式和工具参数"
-            raise McpError(message) from None
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            if _contains_cancelled_error(exc) and not any(
+                isinstance(item, TimeoutError) for item in _iter_exception_chain(exc)
+            ):
+                raise
+            raise _build_mcp_error(
+                exc,
+                transport=self.transport,
+                stage=state["stage"],
+                has_headers=bool(self.headers),
+                retry_count=state["retries"],
+                connect_timeout=connect_timeout,
+                read_timeout=read_timeout,
+                session_timeout=session_timeout,
+            ) from None
 
     @asynccontextmanager
-    async def _setup(self, reader, writer):
-        async with ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=45)) as session:
+    async def _setup(self, reader, writer, *, read_timeout: float | None = None):
+        effective_read = read_timeout if read_timeout is not None else get_mcp_read_timeout()
+        async with ClientSession(
+            reader, writer, read_timeout_seconds=timedelta(seconds=effective_read)
+        ) as session:
             await session.initialize()
             yield session
 

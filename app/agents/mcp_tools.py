@@ -38,6 +38,7 @@ from app.integrations.kleardata import (
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
+    create_mcp_http_client,
     ensure_stdio_tool_allowed,
     is_stdio_tool_allowed,
     listed_tools,
@@ -644,7 +645,7 @@ class StreamableHttpMCPClient:
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
 
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with create_mcp_http_client() as client:
             response = await client.post(self.url, json=payload, headers=headers)
         response.raise_for_status()
 

@@ -118,3 +118,13 @@
   - `tests/test_db_session.py`: 新增 6 个离线单元测试覆盖双后端连接工厂、未知方言校验、`begin_immediate` 方言跳过、`dialect_insert` 双 SQL 方言编译、SQLite 仓储回归及 `/api/status` 动态方言输出
 - **Verification**: `scripts/qa_gate.py` PASS（沙箱内触发 `socketpair` 60s 超时后以 `BypassSandbox=true` 命中白名单通过：`compileall` PASS；49/49 离线单测在 `10.622s` 内全部通过，0 外部接口消耗）；`code-reviewer` `APPROVED`。
 - **Next**: 无（Epic 1 ~ Epic 5 全部 7 个原子切片已验收并推送至 `feat/autonomous-dev`；如需继续自动化推进，请向 `ROADMAP.md` 补充下一阶段切片）
+
+## [RUN-009 / Slice 1] 2026-12-07 00:35 (Asia/Shanghai) — Slice P2-S1
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/integrations/mcp_client.py` & `app/env.py` & `.env.example`: 新增可配置超时（`MCP_CONNECT_TIMEOUT=20`、`MCP_READ_TIMEOUT=60`、`MCP_SESSION_TIMEOUT=90`）与代理开关（`MCP_TRUST_ENV=false`）；`create_mcp_http_client` / `McpClient.session` 协同超时与 `trust_env`；握手阶段瞬时超时/连接异常自动重试 1 次（401/403/CancelledError 不重试）；扩展异常链递归并输出结构化 `McpError` 诊断（区分 `mcp_connect_timeout` 建连/代理超时 vs `mcp_read_timeout` 服务端查询慢）
+  - `app/agents/mcp_tools.py`: `StreamableHttpMCPClient._post` 统一复用 `create_mcp_http_client()`
+  - `tests/test_mcp_client.py`: 新增 9 个离线单元测试
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；58/58 离线单测在 `17.766s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P2-S2`（满足自动续推门禁，继续推进本轮第 2 个切片）

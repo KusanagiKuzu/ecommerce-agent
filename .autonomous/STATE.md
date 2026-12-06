@@ -2,7 +2,7 @@
 
 - **Active Branch**: `feat/autonomous-dev` (严禁向 `main` 提交/合并/推送，严禁删除任何分支)
 - **Current Mode**: `normal` (验收与额度正常时自动连续推进，单轮上限 3 个原子切片 / 90 分钟，2 小时 cron 兜底续跑)
-- **Next Recommended Slice**: `P2-S1`（Phase 2 已启动：共 8 个切片 `P2-S1` ~ `P2-S8`，聚焦 MCP 连接稳定性、AI 助手暂停/撤回/重发/轨迹透明、商用级 UI 美化、财务利润看板与保本 ROI 预警、Stdio/缓存管理 UI 与一键导出）
-- **Last Run**: `2026-12-06 23:21 (Asia/Shanghai)` — Phase 1（`E1-S1` ~ `E5-S1`，7/7）全部收官并通过独立复验（49/49 PASS）；已规划并初始化 Phase 2 路线图（`P2-S1` ~ `P2-S8`）
-- **Last Baseline Test**: `scripts/qa_gate.py` PASS：`compileall` PASS；49/49 离线单测 PASS（`10.622s`，0 KlearData 积分消耗，含新增 `tests/test_db_session.py` 6/6）
+- **Next Recommended Slice**: `P2-S2`（Phase 2 进度 `1/8`：`P2-S1` 已完成；下一步推进 `P2-S2` AI 助手流式中断/撤回/重发截断/重命名搜索后端 API）
+- **Last Run**: `2026-12-07 00:35 (Asia/Shanghai)` — 完成 `P2-S1`（MCP 连接鲁棒性：可配置超时 20/60/90s、`MCP_TRUST_ENV`、握手瞬时超时 1 次自动重试与结构化诊断）并通过全量离线 QA 与代码审查
+- **Last Baseline Test**: `scripts/qa_gate.py` PASS：`compileall` PASS；58/58 离线单测 PASS（`17.766s`，0 KlearData 积分消耗，含新增 `tests/test_mcp_client.py` 9/9）
 - **Blocking Issues**: 无

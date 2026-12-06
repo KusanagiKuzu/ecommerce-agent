@@ -83,3 +83,14 @@
   - `tests/test_finance_tools.py`: 新增 6 个离线单元测试覆盖全字段精度、部分/全字段缺失反幻觉、Schema 校验、平台过滤、`ChatGraph._execute_local` 与空数据边界
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；28/28 离线单测在 `7.310s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
 - **Next**: `E3-S1`（满足自动续推门禁，本轮继续推进）
+
+## [RUN-007 / Slice 2] 2026-12-06 20:44 (Asia/Shanghai) — Slice E3-S1
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/db/models.py` & `app/db/session.py`: 新增 `McpQueryCache` 表（唯一约束 `uq_mcp_query_cache_key(dataset, normalized_params_hash, data_through)`）并在 `_apply_sqlite_migrations` 中无损幂等建表补列
+  - `app/integrations/kleardata.py`: 新增 `normalize_cache_params`、`extract_data_through`、`latest_closed_calendar_month`、`is_closed_calendar_month` 确定性缓存键与已结束自然月判定辅助函数
+  - `app/agents/mcp_tools.py`: 为 `SALES_DATASETS` 的 `query_metrics`/`search_values` 接入只读月度快照缓存（`CategoryAlias` 保持最高优先级；命中缓存时 0 积分直出 `cache_hit=True`、`credits_used=0`；`quote_only`/未结束当月/空结果自动跳过；兼容简化 session 替身）
+  - `tests/test_mcp_query_cache.py`: 新增 7 个离线单元测试覆盖无损建表、等价参数命中、别名优先级、未结束当月跳过、`data_through` 变更失效、`quote_only` 与空结果边界
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；35/35 离线单测在 `6.883s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` APPROVED。
+- **Next**: `E4-S1`（满足自动续推门禁，本轮继续推进第 3 个切片）

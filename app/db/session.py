@@ -224,6 +224,32 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
         "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
     )
 
+    # mcp_query_cache
+    from app.db.models import McpQueryCache
+
+    McpQueryCache.__table__.create(connection, checkfirst=True)
+    _add_column_if_missing(
+        connection, "mcp_query_cache", "operation", "VARCHAR(64) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "mcp_query_cache", "data_through", "VARCHAR(32) NOT NULL DEFAULT ''"
+    )
+    _add_column_if_missing(
+        connection, "mcp_query_cache", "payload", "JSON NOT NULL DEFAULT '{}'"
+    )
+    _add_column_if_missing(
+        connection,
+        "mcp_query_cache",
+        "created_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+    _add_column_if_missing(
+        connection,
+        "mcp_query_cache",
+        "updated_at",
+        "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
+    )
+
 
 def _table_columns(connection: Connection, table_name: str) -> set[str]:
     return {

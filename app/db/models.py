@@ -354,3 +354,28 @@ class CategoryAlias(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now, onupdate=utc_now, index=True
     )
+
+
+class McpQueryCache(Base):
+    """KlearData 月度大盘只读查询本地快照缓存（仅缓存已结束自然月数据）。"""
+
+    __tablename__ = "mcp_query_cache"
+    __table_args__ = (
+        UniqueConstraint(
+            "dataset",
+            "normalized_params_hash",
+            "data_through",
+            name="uq_mcp_query_cache_key",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dataset: Mapped[str] = mapped_column(String(64), index=True)
+    operation: Mapped[str] = mapped_column(String(64), index=True)
+    normalized_params_hash: Mapped[str] = mapped_column(String(64), index=True)
+    data_through: Mapped[str] = mapped_column(String(32), index=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now
+    )

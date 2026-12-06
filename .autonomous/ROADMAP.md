@@ -19,7 +19,7 @@
   - 新增 `query_profit` / `query_finance` 本地工具接入 `ChatTools` 与 `ChatGraph`，严格反幻觉（缺少成本字段时明确提示缺失而非按 0 估算），补充单元测试。
 
 ## Epic 3：KlearData 月度大盘本地快照缓存层（省积分）
-- [ ] **E3-S1**：新增 `McpQueryCache` 数据库表并在 `app/integrations/kleardata.py` / `app/agents/mcp_tools.py` 接入只读月度大盘缓存：
+- [x] **E3-S1**：新增 `McpQueryCache` 数据库表并在 `app/integrations/kleardata.py` / `app/agents/mcp_tools.py` 接入只读月度大盘缓存：
   - 对已结束自然月的 `query_metrics` 与 `search_values` 结果按 `(dataset, normalized_params_hash, data_through)` 落库复用；
   - 命中缓存时返回 `cache_hit=True` 且 0 积分直出，补充离线单测验证缓存命中与失效边界。
 

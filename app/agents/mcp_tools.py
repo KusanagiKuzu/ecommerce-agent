@@ -7,6 +7,7 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
 
 import httpx
@@ -15,17 +16,22 @@ from jsonschema.validators import validator_for
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
-from app.db.models import CategoryAlias, McpConnection
+from app.db.models import CategoryAlias, McpConnection, McpQueryCache
 from app.integrations.kleardata import (
     DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
+    QUERY_OPERATIONS,
     REVIEW_OPERATIONS,
     SALES_DATASETS,
     KlearData,
     approval_requested,
+    extract_data_through,
+    is_closed_calendar_month,
+    latest_closed_calendar_month,
     native_records,
+    normalize_cache_params,
     records,
     supports_market_tools,
 )
@@ -372,6 +378,106 @@ def _lookup_category_alias(
             return db.execute(stmt).scalar_one_or_none()
     except OperationalError:
         return None
+
+
+def _current_cache_date() -> date:
+    """返回当前日期，用于月度大盘缓存的自然月闭合判断（便于单测隔离）。"""
+    return date.today()
+
+
+def _lookup_mcp_query_cache(
+    sessions,
+    *,
+    dataset: str,
+    normalized_params_hash: str,
+    data_through: str,
+) -> dict[str, Any] | None:
+    """查询本地月度大盘快照缓存；兼容仅实现部分接口的测试 session 替身。"""
+    if not dataset or not normalized_params_hash or not data_through or sessions is None:
+        return None
+    try:
+        with sessions() as db:
+            has_scalar = callable(getattr(db, "scalar", None))
+            has_execute = callable(getattr(db, "execute", None))
+            if not has_scalar and not has_execute:
+                return None
+            stmt = select(McpQueryCache).where(
+                McpQueryCache.dataset == dataset,
+                McpQueryCache.normalized_params_hash == normalized_params_hash,
+                McpQueryCache.data_through == data_through,
+            )
+            row = (
+                db.scalar(stmt)
+                if has_scalar
+                else db.execute(stmt).scalar_one_or_none()
+            )
+            if row is not None and isinstance(row.payload, dict):
+                return dict(row.payload)
+            return None
+    except OperationalError:
+        return None
+
+
+def _save_mcp_query_cache(
+    sessions,
+    *,
+    dataset: str,
+    operation: str,
+    normalized_params_hash: str,
+    data_through: str,
+    payload: dict[str, Any],
+) -> None:
+    """写入或更新本地月度大盘快照缓存；兼容简化测试 session 替身且不阻断主流程。"""
+    if (
+        not dataset
+        or not operation
+        or not normalized_params_hash
+        or not data_through
+        or not isinstance(payload, dict)
+        or sessions is None
+    ):
+        return
+    stored_payload = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"cache_hit"}
+    }
+    try:
+        with sessions() as db:
+            has_scalar = callable(getattr(db, "scalar", None))
+            has_execute = callable(getattr(db, "execute", None))
+            if (
+                not (has_scalar or has_execute)
+                or not callable(getattr(db, "add", None))
+                or not callable(getattr(db, "commit", None))
+            ):
+                return
+            stmt = select(McpQueryCache).where(
+                McpQueryCache.dataset == dataset,
+                McpQueryCache.normalized_params_hash == normalized_params_hash,
+                McpQueryCache.data_through == data_through,
+            )
+            existing = (
+                db.scalar(stmt)
+                if has_scalar
+                else db.execute(stmt).scalar_one_or_none()
+            )
+            if existing is not None:
+                existing.operation = operation
+                existing.payload = stored_payload
+            else:
+                db.add(
+                    McpQueryCache(
+                        dataset=dataset,
+                        operation=operation,
+                        normalized_params_hash=normalized_params_hash,
+                        data_through=data_through,
+                        payload=stored_payload,
+                    )
+                )
+            db.commit()
+    except (OperationalError, IntegrityError):
+        return
 
 
 def _resolve_product_search_dataset(
@@ -928,165 +1034,243 @@ async def execute_chat_tool(
         if alias_hit_data is not None:
             data = alias_hit_data
         else:
-            identity = json.dumps(
-                [request_key, tool.connection_id, tool.revision, operation, inputs],
-                sort_keys=True,
+            cache_dataset, cache_params_hash = (
+                normalize_cache_params(operation, inputs)
+                if tool.operation in QUERY_OPERATIONS
+                else ("", "")
             )
-            key = hashlib.sha256(identity.encode()).hexdigest()
-            data = await KlearData(connection).run(
-                operation,
-                inputs,
-                key,
-                credits=0
-                if zero_budget
-                else MCP_QUERY_CREDIT_LIMIT
-                if tool.can_limit_credits
-                else None,
-                pages=pages,
-                wait_seconds=0 if zero_budget else 12,
-                extra_run_args=extra_run_args,
-            )
-            if (
-                tool.operation == "search_values"
+            cache_eligible = (
+                tool.operation in QUERY_OPERATIONS
+                and cache_dataset in SALES_DATASETS
                 and not zero_budget
-                and inputs.get("field") in {"category_l3", "category_l2"}
-                and isinstance(data, dict)
-                and not approval_requested(data)
-                and not data.get("error")
-                and not records(data)
-            ):
-                orig_field = str(inputs["field"])
-                orig_kw = str(inputs.get("kw") or "").strip()
-                combos = _build_category_fallback_combos(orig_field, orig_kw)
-                if combos:
-                    primary_field, primary_kw = combos[0]
-                    limit = inputs["limit"]
-                    fallback_inputs: dict[str, Any] = {
-                        "dataset": inputs["dataset"],
-                        "field": primary_field,
-                        "kw": primary_kw,
-                        "limit": limit,
-                    }
-                    additional_map: dict[str, tuple[str, str]] = {}
-                    if len(combos) > 1:
-                        additional_searches = []
-                        for idx, (alt_field, alt_kw) in enumerate(combos[1:4], start=1):
-                            alt_name = f"alt_{idx}"
-                            additional_map[alt_name] = (alt_field, alt_kw)
-                            additional_searches.append(
-                                {
-                                    "name": alt_name,
-                                    "field": alt_field,
-                                    "kw": alt_kw,
-                                    "limit": limit,
-                                }
-                            )
-                        fallback_inputs["additional_searches"] = additional_searches
-                    fallback_identity = json.dumps(
-                        [
-                            request_key,
-                            tool.connection_id,
-                            tool.revision,
-                            operation,
-                            "fallback",
-                            fallback_inputs,
-                        ],
-                        sort_keys=True,
-                    )
-                    fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
-                    fallback_data = await KlearData(connection).run(
-                        operation,
-                        fallback_inputs,
-                        fallback_key,
-                        credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
-                        pages=pages,
-                        wait_seconds=12,
-                        extra_run_args=extra_run_args,
-                    )
-                    if (
-                        isinstance(fallback_data, dict)
-                        and not approval_requested(fallback_data)
-                        and not fallback_data.get("error")
+                and not inputs.get("dry_run")
+            )
+            cache_today = _current_cache_date()
+            expected_data_through: str | None = None
+            if cache_eligible:
+                if tool.operation == "query_metrics":
+                    param_through = extract_data_through(None, inputs)
+                    if param_through is not None:
+                        if is_closed_calendar_month(param_through, today=cache_today):
+                            expected_data_through = param_through
+                    elif (
+                        isinstance(inputs.get("time"), Mapping)
+                        and inputs["time"].get("last_complete_months")
                     ):
-                        merged_values = _merge_search_values_fallback(
-                            fallback_data,
-                            (primary_field, primary_kw),
-                            additional_map,
+                        expected_data_through = latest_closed_calendar_month(
+                            today=cache_today
                         )
-                        if merged_values:
-                            data = dict(fallback_data)
-                            data["values"] = merged_values
-                            data["expanded_from"] = orig_kw
+                elif tool.operation == "search_values":
+                    param_through = extract_data_through(None, inputs)
+                    if param_through is not None:
+                        if is_closed_calendar_month(param_through, today=cache_today):
+                            expected_data_through = param_through
+                    else:
+                        expected_data_through = latest_closed_calendar_month(
+                            today=cache_today
+                        )
 
-            if (
-                tool.operation == "search_values"
-                and not zero_budget
-                and inputs.get("field") in _CATEGORY_FIELDS
-                and isinstance(data, dict)
-                and not approval_requested(data)
-                and not data.get("error")
-                and not records(data)
-            ):
-                orig_kw = str(inputs.get("kw") or inputs.get("keyword") or "").strip()
-                product_dataset = _resolve_product_search_dataset(
-                    str(inputs.get("dataset") or ""), taobao_only=taobao_only
+            cached_payload = (
+                _lookup_mcp_query_cache(
+                    sessions,
+                    dataset=cache_dataset,
+                    normalized_params_hash=cache_params_hash,
+                    data_through=expected_data_through,
                 )
-                if orig_kw and product_dataset:
-                    product_inputs = {
-                        "dataset": product_dataset,
-                        "query": orig_kw,
-                        "limit": 10,
-                    }
-                    prod_identity = json.dumps(
-                        [
-                            request_key,
-                            tool.connection_id,
-                            tool.revision,
-                            "search_products",
-                            "product_to_category",
-                            product_inputs,
-                        ],
-                        sort_keys=True,
-                    )
-                    prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
-                    klear = KlearData(connection)
-                    product_data = await klear.run(
-                        "search_products",
-                        product_inputs,
-                        prod_key,
-                        credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
-                        wait_seconds=12,
-                    )
-                    if (
-                        isinstance(product_data, dict)
-                        and not approval_requested(product_data)
-                        and not product_data.get("error")
-                    ):
-                        inferred_values = _extract_product_categories(product_data)
+                if cache_eligible and expected_data_through
+                else None
+            )
+            if cached_payload is not None:
+                data = dict(cached_payload)
+                data["cache_hit"] = True
+                data["credits_used"] = 0
+            else:
+                identity = json.dumps(
+                    [request_key, tool.connection_id, tool.revision, operation, inputs],
+                    sort_keys=True,
+                )
+                key = hashlib.sha256(identity.encode()).hexdigest()
+                data = await KlearData(connection).run(
+                    operation,
+                    inputs,
+                    key,
+                    credits=0
+                    if zero_budget
+                    else MCP_QUERY_CREDIT_LIMIT
+                    if tool.can_limit_credits
+                    else None,
+                    pages=pages,
+                    wait_seconds=0 if zero_budget else 12,
+                    extra_run_args=extra_run_args,
+                )
+                if (
+                    tool.operation == "search_values"
+                    and not zero_budget
+                    and inputs.get("field") in {"category_l3", "category_l2"}
+                    and isinstance(data, dict)
+                    and not approval_requested(data)
+                    and not data.get("error")
+                    and not records(data)
+                ):
+                    orig_field = str(inputs["field"])
+                    orig_kw = str(inputs.get("kw") or "").strip()
+                    combos = _build_category_fallback_combos(orig_field, orig_kw)
+                    if combos:
+                        primary_field, primary_kw = combos[0]
+                        limit = inputs["limit"]
+                        fallback_inputs: dict[str, Any] = {
+                            "dataset": inputs["dataset"],
+                            "field": primary_field,
+                            "kw": primary_kw,
+                            "limit": limit,
+                        }
+                        additional_map: dict[str, tuple[str, str]] = {}
+                        if len(combos) > 1:
+                            additional_searches = []
+                            for idx, (alt_field, alt_kw) in enumerate(combos[1:4], start=1):
+                                alt_name = f"alt_{idx}"
+                                additional_map[alt_name] = (alt_field, alt_kw)
+                                additional_searches.append(
+                                    {
+                                        "name": alt_name,
+                                        "field": alt_field,
+                                        "kw": alt_kw,
+                                        "limit": limit,
+                                    }
+                                )
+                            fallback_inputs["additional_searches"] = additional_searches
+                        fallback_identity = json.dumps(
+                            [
+                                request_key,
+                                tool.connection_id,
+                                tool.revision,
+                                operation,
+                                "fallback",
+                                fallback_inputs,
+                            ],
+                            sort_keys=True,
+                        )
+                        fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
+                        fallback_data = await KlearData(connection).run(
+                            operation,
+                            fallback_inputs,
+                            fallback_key,
+                            credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                            pages=pages,
+                            wait_seconds=12,
+                            extra_run_args=extra_run_args,
+                        )
                         if (
-                            not inferred_values
-                            and product_data.get("task_ref")
-                            and product_data.get("state") == "finished"
+                            isinstance(fallback_data, dict)
+                            and not approval_requested(fallback_data)
+                            and not fallback_data.get("error")
                         ):
-                            refreshed = await klear.refresh(product_data)
-                            if isinstance(refreshed, dict) and not refreshed.get("read_error"):
-                                product_data = refreshed
-                                inferred_values = _extract_product_categories(product_data)
-                        if inferred_values:
-                            data = {
-                                "dataset": inputs.get("dataset"),
-                                "search_products_dataset": product_dataset,
-                                "field": inputs.get("field"),
-                                "kw": orig_kw,
-                                "expanded_from": orig_kw,
-                                "product_inferred": True,
-                                "confirmation_required": True,
-                                "confirmation_prompt": (
-                                    f"未直接查到「{orig_kw}」的标准类目，已通过检索在售商品反推出高频归属类目。"
-                                    "请向用户简短确认是否采用候选类目；用户确认后调用 confirm_category_alias 固化映射。"
-                                ),
-                                "values": inferred_values,
-                            }
+                            merged_values = _merge_search_values_fallback(
+                                fallback_data,
+                                (primary_field, primary_kw),
+                                additional_map,
+                            )
+                            if merged_values:
+                                data = dict(fallback_data)
+                                data["values"] = merged_values
+                                data["expanded_from"] = orig_kw
+
+                if (
+                    tool.operation == "search_values"
+                    and not zero_budget
+                    and inputs.get("field") in _CATEGORY_FIELDS
+                    and isinstance(data, dict)
+                    and not approval_requested(data)
+                    and not data.get("error")
+                    and not records(data)
+                ):
+                    orig_kw = str(inputs.get("kw") or inputs.get("keyword") or "").strip()
+                    product_dataset = _resolve_product_search_dataset(
+                        str(inputs.get("dataset") or ""), taobao_only=taobao_only
+                    )
+                    if orig_kw and product_dataset:
+                        product_inputs = {
+                            "dataset": product_dataset,
+                            "query": orig_kw,
+                            "limit": 10,
+                        }
+                        prod_identity = json.dumps(
+                            [
+                                request_key,
+                                tool.connection_id,
+                                tool.revision,
+                                "search_products",
+                                "product_to_category",
+                                product_inputs,
+                            ],
+                            sort_keys=True,
+                        )
+                        prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
+                        klear = KlearData(connection)
+                        product_data = await klear.run(
+                            "search_products",
+                            product_inputs,
+                            prod_key,
+                            credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                            wait_seconds=12,
+                        )
+                        if (
+                            isinstance(product_data, dict)
+                            and not approval_requested(product_data)
+                            and not product_data.get("error")
+                        ):
+                            inferred_values = _extract_product_categories(product_data)
+                            if (
+                                not inferred_values
+                                and product_data.get("task_ref")
+                                and product_data.get("state") == "finished"
+                            ):
+                                refreshed = await klear.refresh(product_data)
+                                if isinstance(refreshed, dict) and not refreshed.get("read_error"):
+                                    product_data = refreshed
+                                    inferred_values = _extract_product_categories(product_data)
+                            if inferred_values:
+                                data = {
+                                    "dataset": inputs.get("dataset"),
+                                    "search_products_dataset": product_dataset,
+                                    "field": inputs.get("field"),
+                                    "kw": orig_kw,
+                                    "expanded_from": orig_kw,
+                                    "product_inferred": True,
+                                    "confirmation_required": True,
+                                    "confirmation_prompt": (
+                                        f"未直接查到「{orig_kw}」的标准类目，已通过检索在售商品反推出高频归属类目。"
+                                        "请向用户简短确认是否采用候选类目；用户确认后调用 confirm_category_alias 固化映射。"
+                                    ),
+                                    "values": inferred_values,
+                                }
+
+                if (
+                    cache_eligible
+                    and isinstance(data, dict)
+                    and not approval_requested(data)
+                    and not data.get("error")
+                    and records(data)
+                ):
+                    if tool.operation == "query_metrics":
+                        resolved_data_through = (
+                            extract_data_through(data, inputs) or expected_data_through
+                        )
+                    else:
+                        resolved_data_through = (
+                            extract_data_through(data, None) or expected_data_through
+                        )
+                    if is_closed_calendar_month(
+                        resolved_data_through, today=cache_today
+                    ):
+                        _save_mcp_query_cache(
+                            sessions,
+                            dataset=cache_dataset,
+                            operation=operation,
+                            normalized_params_hash=cache_params_hash,
+                            data_through=str(resolved_data_through),
+                            payload=data,
+                        )
     else:
         if quote_only and not tool.directory:
             raise McpError("请先确认查询范围后再继续")

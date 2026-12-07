@@ -2,10 +2,14 @@ import * as React from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { getStoredUser } from "@/api/client";
+import { AssistantPage } from "@/pages/AssistantPage";
 import { ComingSoonBridge } from "@/pages/ComingSoonBridge";
 import { CompetitorsPage } from "@/pages/CompetitorsPage";
+import { CopyPage } from "@/pages/CopyPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { OverviewPage } from "@/pages/OverviewPage";
+import { RagPage } from "@/pages/RagPage";
+import { ResearchWorkbenchPage } from "@/pages/ResearchWorkbenchPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -52,12 +56,7 @@ export function App() {
             path="/market"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="市场趋势与推广"
-                  phase="Phase 4"
-                  description="该模块将在 Phase 4 迁移至新版左右分栏选品工作台，当前可一键进入旧版工作台正常使用。"
-                  legacyHref="/legacy#market"
-                />
+                <ResearchWorkbenchPage kind="market" />
               </RequireAuth>
             }
           />
@@ -65,12 +64,7 @@ export function App() {
             path="/consumer"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="商品开发洞察"
-                  phase="Phase 4"
-                  description="该模块将在 Phase 4 迁移至新版洞察工作台，当前可一键进入旧版工作台正常使用。"
-                  legacyHref="/legacy#consumer"
-                />
+                <ResearchWorkbenchPage kind="consumer" />
               </RequireAuth>
             }
           />
@@ -78,12 +72,7 @@ export function App() {
             path="/copy"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="商品文案"
-                  phase="Phase 4"
-                  description="该模块将在 Phase 4 迁移至新版文案生成与质量诊断工作台，当前可一键进入旧版工作台正常使用。"
-                  legacyHref="/legacy#copy"
-                />
+                <CopyPage />
               </RequireAuth>
             }
           />
@@ -91,12 +80,15 @@ export function App() {
             path="/assistant"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="AI 助手"
-                  phase="Phase 4"
-                  description="该模块将在 Phase 4 按 Braintrust + Intercom 沉浸式对话流重构，当前可一键进入旧版工作台正常使用。"
-                  legacyHref="/legacy#assistant"
-                />
+                <AssistantPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/rag"
+            element={
+              <RequireAuth>
+                <RagPage />
               </RequireAuth>
             }
           />
@@ -104,12 +96,7 @@ export function App() {
             path="/rag-bridge"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="业务知识库"
-                  phase="Phase 4"
-                  description="知识库模块将在 Phase 4 并入统一 SPA，当前可一键打开原知识库页面正常上传与检索。"
-                  legacyHref="/rag"
-                />
+                <RagPage />
               </RequireAuth>
             }
           />

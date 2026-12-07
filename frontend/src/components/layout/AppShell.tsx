@@ -51,7 +51,7 @@ const NAV_GROUPS: { title?: string; items: NavItem[] }[] = [
       { label: "商品开发洞察", to: "/consumer", icon: Sparkles },
       { label: "商品文案", to: "/copy", icon: FileText },
       { label: "AI 助手", to: "/assistant", icon: Bot },
-      { label: "业务知识库", to: "/rag-bridge", icon: BookOpen },
+      { label: "业务知识库", to: "/rag", icon: BookOpen },
     ],
   },
   {

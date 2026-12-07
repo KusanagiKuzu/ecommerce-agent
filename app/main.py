@@ -233,7 +233,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
 
     @application.get("/rag", include_in_schema=False)
     def knowledge_page():
-        return FileResponse(STATIC_DIR / "rag.html", headers={"Cache-Control": "no-cache"})
+        return _spa_or_legacy("rag.html")
 
     @application.get("/api/status")
     def status(

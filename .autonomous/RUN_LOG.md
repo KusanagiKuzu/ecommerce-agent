@@ -294,3 +294,14 @@
   - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py` & `tests/test_chat_ui_contracts.py`: 同步版本号断言并新增 `test_p3_s5_mcp_settings_and_rag_design_system_contracts`
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；102/102 离线单测在 `31.756s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P3-S6`（满足自动续推门禁，继续推进本轮第 3 个切片）
+
+
+## [RUN-016 / Slice 3] 2026-12-07 13:44 (Asia/Shanghai) — Slice P3-S6
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/selection-workbench.css` & `app/static/index.html`: 将选品工作台残余硬编码浅色全量替换为 `--app-*` Design Tokens 修复深色对比度；更新 `selection-workbench.css?v=5`
+  - `tests/test_phase3_regression.py` & `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 新增 Phase 3 全站视觉一致性回归测试（WCAG AA 对比度定量校验、3×2 KPI 与 4 色图例 DOM/深色覆写、表头防折行与数字对齐、会话悬停图标按钮、商业化文案无 `返回 None` 残留、全页面 XSS 与响应式断点），并同步 `selection-workbench.css?v=5` 断言
+  - `docs/phase3_acceptance_report.md`: 输出 Phase 3（`P3-S1`~`P3-S6`）视觉升级交付清单与全量验收报告（标注 `P3-S7` 为后续 Epic 17 异步任务解耦切片）
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；105/105 离线单测在 `31.901s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P3-S7`（满足自动续推门禁，继续推进本轮第 4 个切片：AI 助手后台异步任务解耦与断线续流）

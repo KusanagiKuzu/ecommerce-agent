@@ -6,11 +6,11 @@
     <title>电商 Agent 运营台</title>
     <script src="/static/auth-check.js"></script>
     <link rel="stylesheet" href="/static/styles.css" />
-    <link rel="stylesheet" href="/static/selection-workbench.css" />
+    <link rel="stylesheet" href="/static/selection-workbench.css?v=4" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=16" />
+    <link rel="stylesheet" href="/static/workbench.css?v=17" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=19" type="module"></script>
+    <script src="/static/app.js?v=20" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -333,8 +333,21 @@
         </div>
 
         <div class="page" data-panel="competitors" aria-label="市场商品动态" hidden>
-          <article class="panel business-panel">
-            <div class="section-heading"><h2>添加关注商品</h2></div>
+          <div class="panel business-panel competitors-toolbar">
+            <div class="competitors-toolbar-copy">
+              <h2>商品动态概览</h2>
+              <p class="hint">按商品类型跟踪价格、促销、主图、卖点与标题变动，优先聚焦异常与波动。</p>
+            </div>
+            <button type="button" class="primary-button watch-add-toggle" id="watch-add-toggle" aria-expanded="false" aria-controls="watch-add-drawer">
+              <svg class="ui-icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg#plus"></use></svg>
+              <span>添加关注商品</span>
+            </button>
+          </div>
+          <article class="panel business-panel watch-add-drawer" id="watch-add-drawer" hidden>
+            <div class="section-heading">
+              <h2>添加关注商品</h2>
+              <button type="button" class="ghost-button watch-add-close" id="watch-add-close">收起</button>
+            </div>
             <div class="watch-product-finder">
               <form id="watch-product-search" class="panel-form">
                 <div class="watch-product-search-line">
@@ -356,7 +369,7 @@
               <div class="form-actions"><button class="primary-button">添加关注</button><span class="status"></span></div>
             </form>
           </article>
-          <article class="panel business-panel">
+          <article class="panel business-panel watch-analysis-panel">
             <div class="section-heading"><h2>商品变动分析</h2></div>
             <form id="watch-analysis-form" class="panel-form">
               <div class="field-grid">
@@ -368,7 +381,7 @@
             </form>
             <div id="watch-analysis-report"></div>
           </article>
-          <article class="panel business-panel">
+          <article class="panel business-panel watch-list-panel">
             <div class="section-heading"><h2>关注商品</h2></div>
             <p class="hint" id="watch-mode"></p>
             <details class="watch-collection-settings">

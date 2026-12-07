@@ -380,8 +380,10 @@ class Phase2RegressionTests(unittest.TestCase):
             self.assertIn(js_symbol, defined_symbols, f"Undefined icon symbol {js_symbol} in app.js")
 
         # 3. 静态资源版本参数一致性与文件存在性
-        self.assertIn("/static/workbench.css?v=16", index_html)
-        self.assertIn("/static/app.js?v=19", index_html)
+        self.assertIn("/static/selection-workbench.css?v=4", index_html)
+        self.assertIn("/static/workbench.css?v=17", index_html)
+        self.assertIn("/static/app.js?v=20", index_html)
+        self.assertIn("./selection-workbench.js?v=4", app_js)
         self.assertIn("/static/rag.css?v=4", rag_html)
         self.assertIn("/static/rag.js?v=4", rag_html)
         for js_name in ("app.js", "rag.js", "mcp-settings.js", "selection-workbench.js"):

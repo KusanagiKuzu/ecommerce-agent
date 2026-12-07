@@ -99,7 +99,7 @@
   - 去除沉重的双重外框嵌套，采用大留白居中阅读流（最佳阅读宽）+ 底部悬浮圆角输入坞 + 轻盈可折叠工具轨迹胶囊。
 
 ## Epic 15：市场商品动态、选品工作台与 MCP 设置页排版统一
-- [ ] **P3-S4**：修复 `市场商品动态`（`#product-dynamics`）与 `市场趋势/开发洞察/文案` 视觉细节（`app/static/index.html`、`app/static/app.js`、`app/static/selection-workbench.css`、`app/static/workbench.css`）：
+- [x] **P3-S4**：修复 `市场商品动态`（`#product-dynamics`）与 `市场趋势/开发洞察/文案` 视觉细节（`app/static/index.html`、`app/static/app.js`、`app/static/selection-workbench.css`、`app/static/workbench.css`）：
   - 修复 `商品变动分析` 表格全部表头双行折行问题：为表头与分类列加 `white-space: nowrap`、合理列宽、数字列右对齐 `tabular-nums` 及横向滚动容器；
   - 将首屏过重的「添加关注商品」大表单收拢为顶部 `+ 添加关注商品` 按钮展开的抽屉/折叠面板，优先展示关注 KPI 与商品变动明细表；
   - 统一市场趋势、商品开发洞察与文案评分页面的卡片间距、表头与空状态质感。

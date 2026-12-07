@@ -270,3 +270,16 @@
   - `tests/test_chat_ui_contracts.py` & `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步版本参数校验并新增 `test_p3_s3_icons_and_welcome_grid_contracts`、`test_p3_s3_session_compact_icon_actions_and_immersive_css_contracts`
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；100/100 离线单测在 `23.659s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
 - **Next**: `P3-S4`（本轮已完成 `3/3` 切片上限，下一周期从 `P3-S4` 市场商品动态、选品工作台视觉细节与表头防折行重构起步）
+
+
+
+## [RUN-016 / Slice 1] 2026-12-07 13:28 (Asia/Shanghai) — Slice P3-S4
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/index.html` & `app/static/app.js`: `[data-panel="competitors"]` 新增顶部概览栏 `.competitors-toolbar` 与 `#watch-add-toggle`，将「添加关注商品」收拢为默认折叠抽屉 `#watch-add-drawer`（含 `#watch-add-close` 且保留全部表单/搜索钩子），`useWatchProduct` 自动展开抽屉并聚焦；首屏优先展示「商品变动分析」与「关注商品」；`loadWatchAnalysis` 为变动分析表注入 `.watch-analysis-table-wrap` 与 `numericCols`；递增 `selection-workbench.css?v=4`、`workbench.css?v=17`、`app.js?v=20`、`selection-workbench.js?v=4`
+  - `app/static/ui.js` & `app/static/selection-workbench.js`: `table()` 扩展可选 `numericCols` 为数值列附加 `.num-cell`；选品工作台与跨平台对比表同步标注数值列并保持零 `innerHTML`
+  - `app/static/selection-workbench.css` & `app/static/workbench.css`: 统一 `.selection-workbench` 与 `#page-listing-optimization` 8px 栅格间距、1px 边框与空状态质感；表格表头与分类列强制 `white-space: nowrap`、数值列右对齐 `tabular-nums` 及横向滚动；提升 `button.primary-button`/`button.ghost-button`/`.listing-generate-button` 优先级使用 `--app-primary`
+  - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py` & `tests/test_chat_ui_contracts.py`: 同步静态资源版本号断言并新增 `test_p3_s4_competitors_selection_and_listing_contracts`
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；101/101 离线单测在 `38.581s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P3-S5`（满足自动续推门禁，继续推进本轮第 2 个切片）

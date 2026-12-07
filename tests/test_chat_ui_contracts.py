@@ -242,8 +242,8 @@ class ChatUiContractsTests(unittest.TestCase):
         self.assertIn("trash", defined_symbols)
         self.assertIn('<symbol id="edit" viewBox="0 0 24 24">', icons_svg)
 
-        self.assertIn("/static/workbench.css?v=16", self.index_html)
-        self.assertIn("/static/app.js?v=19", self.index_html)
+        self.assertIn("/static/workbench.css?v=17", self.index_html)
+        self.assertIn("/static/app.js?v=20", self.index_html)
 
         welcome_nodes = [
             node

@@ -1,5 +1,5 @@
 import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
-import { mountResearch } from "./selection-workbench.js?v=3";
+import { mountResearch } from "./selection-workbench.js?v=4";
 import { mountMcp } from "./mcp-settings.js?v=2";
 
 const loadMarket = mountResearch($(".research[data-kind='market']"));
@@ -2015,6 +2015,9 @@ const watches = $("#watches");
 const watchHistory = $("#watch-history");
 const watchAutomation = $("#watch-automation-form");
 const watchForm = $("#watch-form");
+const watchAddToggle = $("#watch-add-toggle");
+const watchAddDrawer = $("#watch-add-drawer");
+const watchAddClose = $("#watch-add-close");
 const watchProductSearch = $("#watch-product-search");
 const watchProductResults = $("#watch-product-results");
 const watchAnalysis = $("#watch-analysis-form");
@@ -2028,6 +2031,27 @@ let analysisRevision = 0;
 let analysisReady = false;
 let productSearchRevision = 0;
 let pendingProductSearch;
+
+function setWatchAddDrawer(open, { focusInput = false } = {}) {
+  if (!watchAddDrawer) return;
+  watchAddDrawer.hidden = !open;
+  if (watchAddToggle) {
+    watchAddToggle.setAttribute("aria-expanded", String(open));
+  }
+  if (open && focusInput) {
+    const target = watchProductSearch?.elements?.keyword || watchForm?.elements?.product_type;
+    target?.focus();
+  }
+}
+
+watchAddToggle?.addEventListener("click", () => {
+  const isOpen = watchAddDrawer ? !watchAddDrawer.hidden : false;
+  setWatchAddDrawer(!isOpen, { focusInput: !isOpen });
+});
+watchAddClose?.addEventListener("click", () => {
+  setWatchAddDrawer(false);
+  watchAddToggle?.focus();
+});
 
 async function loadWatchSearchPlatforms() {
   const submitButton = $("button[type='submit']", watchProductSearch);
@@ -2047,6 +2071,7 @@ async function loadWatchSearchPlatforms() {
 }
 
 function useWatchProduct(item) {
+  setWatchAddDrawer(true);
   const controls = watchForm.elements;
   controls.name.value = item.name;
   controls.product_type.value = item.product_type;
@@ -2198,11 +2223,14 @@ async function loadWatchAnalysis() {
     return;
   }
   const changedFields = ["price", "promotion", "main_image", "selling_points", "title"];
-  watchAnalysisSummary.append(table(
+  const analysisTable = table(
     ["商品类型", "关注数", "可比较", "有变动", ...changedFields.map(field => `${watchLabels[field]}变动`)],
-    groups.map(row => [row.product_type, row.tracked, row.compared, row.changed,
-      ...changedFields.map(field => row.fields[field])]),
-  ));
+    groups.map(row => [row.product_type, fmt(row.tracked), fmt(row.compared), fmt(row.changed),
+      ...changedFields.map(field => fmt(row.fields[field]))]),
+    { numericCols: [1, 2, 3, 4, 5, 6, 7, 8] },
+  );
+  analysisTable.classList.add("watch-analysis-table-wrap");
+  watchAnalysisSummary.append(analysisTable);
   watchAnalysisSummary.append(empty("各列按发生该类变动的商品数统计。同一个商品可计入多个字段。"));
 }
 

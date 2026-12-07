@@ -320,22 +320,28 @@ export function button(label, action, type = "ghost-button") {
   return node;
 }
 
-export function table(columns, rows) {
+export function table(columns, rows, { numericCols = [] } = {}) {
+  const numericSet = new Set(numericCols);
   const wrap = el("div", null, { class: "table-wrap" });
   const grid = el("table");
   const head = el("tr");
-  columns.forEach(column => head.append(el("th", column, { scope: "col" })));
+  columns.forEach((column, idx) => {
+    const th = el("th", column, { scope: "col" });
+    if (numericSet.has(idx)) th.classList.add("num-cell");
+    head.append(th);
+  });
   const thead = el("thead");
   thead.append(head);
   const tbody = el("tbody");
   for (const row of rows) {
     const tr = el("tr");
-    for (const value of row) {
+    row.forEach((value, idx) => {
       const cell = el("td");
+      if (numericSet.has(idx)) cell.classList.add("num-cell");
       if (value instanceof Node) cell.append(value);
       else cell.textContent = value ?? "—";
       tr.append(cell);
-    }
+    });
     tbody.append(tr);
   }
   grid.append(thead, tbody);

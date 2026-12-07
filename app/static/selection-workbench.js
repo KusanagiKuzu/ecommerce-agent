@@ -159,7 +159,8 @@ function showData(container, source, task, form) {
   }
   if (source.kind === "monthly" && data.points.length) {
     container.append(table(["月份", "销量", "销售额", "销量环比", "销售额环比"],
-      data.points.map(row => [row.month, fmt(row.units), fmt(row.gmv), pct(row.units_mom), pct(row.gmv_mom)])));
+      data.points.map(row => [row.month, fmt(row.units), fmt(row.gmv), pct(row.units_mom), pct(row.gmv_mom)]),
+      { numericCols: [1, 2, 3, 4] }));
     if (data.peak && data.low) container.append(empty(`样本销量最高月 ${data.peak.month}，最低月 ${data.low.month}`));
     return true;
   }
@@ -168,11 +169,13 @@ function showData(container, source, task, form) {
     if (data.months.length) {
       container.append(table(["发布月份", "样本帖子", "样本量环比", "评论量", "有评论数据的帖子"],
         data.months.map(row => [row.month, fmt(row.posts), pct(row.posts_mom), fmt(row.comment_total),
-          fmt(row.posts_with_comments_metric)])));
+          fmt(row.posts_with_comments_metric)]),
+        { numericCols: [1, 2, 3, 4] }));
     }
     if (data.terms.length) {
       container.append(table(["月份", "话题词", "提及帖子", "环比"],
-        data.terms.map(row => [row.month, row.term, fmt(row.count), pct(row.mom)])));
+        data.terms.map(row => [row.month, row.term, fmt(row.count), pct(row.mom)]),
+        { numericCols: [2, 3] }));
     }
     const postDetails = el("details");
     const hasAnyCommentText = data.posts.some(post => post.comment_items?.length);
@@ -207,6 +210,7 @@ function showData(container, source, task, form) {
           }
           return [cell, post.month || "—", fmt(post.likes), fmt(post.comments)];
         }),
+        { numericCols: [2, 3] },
       ),
     );
     container.append(postDetails);
@@ -249,11 +253,12 @@ function showData(container, source, task, form) {
           form.elements.product_id.focus();
         }),
       ];
-    })));
+    }), { numericCols: [1, 2, 3] }));
     if (data.price_bands.length) {
       container.append(empty("价格带按榜单商品的销售额除以销量划分。"),
         table(["平均成交价区间", "商品数", "榜单样本占比"],
-          data.price_bands.map(row => [row.band, fmt(row.products), pct(row.share)])));
+          data.price_bands.map(row => [row.band, fmt(row.products), pct(row.share)]),
+          { numericCols: [1, 2] }));
     }
     return true;
   }
@@ -262,7 +267,7 @@ function showData(container, source, task, form) {
     return true;
   }
   if (source.kind === "reviews" && data.length) {
-    container.append(table(["评价内容", "评分"], data.map(row => [row.text, row.rating])));
+    container.append(table(["评价内容", "评分"], data.map(row => [row.text, row.rating]), { numericCols: [1] }));
     return true;
   }
   return false;
@@ -573,7 +578,7 @@ export function mountResearch(panel) {
       nodes.push(el("p", `已保存报告 · 生成时间 ${timestamp(result.updated_at)}`, { class: "meta" }));
     }
     nodes.push(output(result.report), button("导出报告", () => download(`${topic}.md`, exportText)));
-    if (rows.length) nodes.push(table(["维度", "主题", "覆盖样本", "占样本比", "依据"], rows));
+    if (rows.length) nodes.push(table(["维度", "主题", "覆盖样本", "占样本比", "依据"], rows, { numericCols: [2, 3] }));
     reportOut.replaceChildren(...nodes);
   }
 
@@ -610,6 +615,7 @@ export function mountResearch(panel) {
         const card = el("article", null, { class: "selection-table-card" });
         card.append(el("h3", "跨平台月度对比", { class: "selection-table-toolbar" }), table(
           ["月份", "平台", "范围", "销量", "销量环比", "样本帖子", "样本环比", "来源"], compare,
+          { numericCols: [3, 4, 5, 6] },
         ));
         sourceList.append(card);
       }

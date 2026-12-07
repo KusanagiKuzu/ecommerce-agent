@@ -56,6 +56,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         self.theme_css = (STATIC_DIR / "theme.css").read_text(encoding="utf-8")
         self.styles_css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
         self.workbench_css = (STATIC_DIR / "workbench.css").read_text(encoding="utf-8")
+        self.selection_workbench_css = (STATIC_DIR / "selection-workbench.css").read_text(encoding="utf-8")
+        self.selection_workbench_js = (STATIC_DIR / "selection-workbench.js").read_text(encoding="utf-8")
         self.auth_check_js = (STATIC_DIR / "auth-check.js").read_text(encoding="utf-8")
         self.app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
         self.mcp_settings_js = (STATIC_DIR / "mcp-settings.js").read_text(encoding="utf-8")
@@ -134,8 +136,9 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=16', self.index_html)
-        self.assertIn('/static/app.js?v=19', self.index_html)
+        self.assertIn('/static/selection-workbench.css?v=4', self.index_html)
+        self.assertIn('/static/workbench.css?v=17', self.index_html)
+        self.assertIn('/static/app.js?v=20', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -575,6 +578,116 @@ class StaticDesignSystemTests(unittest.TestCase):
         calculator_src = (ROOT / "app" / "metrics" / "calculator.py").read_text(encoding="utf-8")
         for field_token in ("(sales)", "(product_cost)", "(ad_spend)", "(platform_fee)", "(logistics_fee)", "(refund_amount)"):
             self.assertIn(field_token, calculator_src)
+
+    def test_p3_s4_competitors_selection_and_listing_contracts(self) -> None:
+        inspector = _parse_html("index.html")
+
+        # 1. 「市场商品动态」首屏聚焦：添加关注商品收拢为折叠抽屉，保留全部 DOM 钩子
+        toggle_btn = _find_by_id(inspector, "watch-add-toggle")
+        drawer_node = _find_by_id(inspector, "watch-add-drawer")
+        close_btn = _find_by_id(inspector, "watch-add-close")
+        self.assertIsNotNone(toggle_btn, "Missing #watch-add-toggle")
+        self.assertIsNotNone(drawer_node, "Missing #watch-add-drawer")
+        self.assertIsNotNone(close_btn, "Missing #watch-add-close")
+        self.assertEqual(toggle_btn["attrs"].get("aria-expanded"), "false")
+        self.assertEqual(toggle_btn["attrs"].get("aria-controls"), "watch-add-drawer")
+        self.assertIn("hidden", drawer_node["attrs"], "#watch-add-drawer must be collapsed by default")
+        self.assertTrue(
+            any(anc.get("data-panel") == "competitors" for anc in drawer_node["ancestors"]),
+            "#watch-add-drawer must live inside [data-panel='competitors']",
+        )
+
+        for watch_hook in (
+            "watch-product-search",
+            "watch-product-results",
+            "watch-form",
+            "watch-analysis-form",
+            "watch-analysis-summary",
+            "watch-analysis-report",
+            "watch-mode",
+            "watch-automation-form",
+            "watches",
+            "watch-history",
+        ):
+            self.assertIsNotNone(_find_by_id(inspector, watch_hook), f"Missing #{watch_hook}")
+
+        for drawer_child in ("watch-product-search", "watch-product-results", "watch-form", "watch-add-close"):
+            node = _find_by_id(inspector, drawer_child)
+            self.assertTrue(
+                any(anc.get("id") == "watch-add-drawer" for anc in node["ancestors"]),
+                f"#{drawer_child} must live inside #watch-add-drawer",
+            )
+
+        for field_name in ("product_type", "name", "url"):
+            has_field = any(
+                node["attrs"].get("name") == field_name
+                and any(anc.get("id") == "watch-form" for anc in node["ancestors"])
+                for node in inspector.elements
+            )
+            self.assertTrue(has_field, f"Missing [name={field_name}] inside #watch-form")
+
+        # 确认商品变动分析与关注商品列表在 HTML 中处于非隐藏可见面板，且位于抽屉之后
+        drawer_pos = self.index_html.index('id="watch-add-drawer"')
+        analysis_pos = self.index_html.index('id="watch-analysis-form"')
+        watches_pos = self.index_html.index('id="watches"')
+        self.assertLess(drawer_pos, analysis_pos)
+        self.assertLess(analysis_pos, watches_pos)
+
+        # 2. JS 交互契约：useWatchProduct 必须先展开抽屉再填充与聚焦
+        self.assertIn("setWatchAddDrawer", self.app_js)
+        use_watch_match = re.search(
+            r"function\s+useWatchProduct\s*\([^)]*\)\s*\{(.*?)\n\}",
+            self.app_js,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(use_watch_match, "Missing useWatchProduct() in app.js")
+        use_watch_body = use_watch_match.group(1)
+        self.assertIn("setWatchAddDrawer(true)", use_watch_body)
+        self.assertLess(use_watch_body.index("setWatchAddDrawer(true)"), use_watch_body.index(".focus()"))
+
+        # 3. 「商品变动分析」与选品表格防折行 + 数字右对齐等宽契约
+        self.assertIn("numericCols", self.ui_js)
+        self.assertIn("num-cell", self.ui_js)
+        self.assertIn("watch-analysis-table-wrap", self.app_js)
+        self.assertIn("numericCols:", self.app_js)
+        self.assertIn("numericCols:", self.selection_workbench_js)
+
+        for css_rule in (
+            "th.num-cell",
+            "td.num-cell",
+            "#watch-analysis-summary th",
+            "#watch-analysis-summary th:not(:first-child)",
+            "white-space: nowrap",
+            "text-align: right",
+            "font-variant-numeric: tabular-nums",
+            ".competitors-toolbar",
+            ".watch-add-drawer",
+        ):
+            self.assertIn(css_rule, self.workbench_css, f"Missing {css_rule} in workbench.css")
+
+        self.assertIn("white-space: nowrap", self.selection_workbench_css)
+        self.assertIn("font-variant-numeric: tabular-nums", self.selection_workbench_css)
+        self.assertNotIn("linear-gradient(180deg, #fff, #fafbfe)", self.selection_workbench_css)
+
+        # 4. 统一市场趋势/商品开发洞察/文案评分视觉与主按钮 Design Tokens 优先级
+        self.assertIn(".listing-generate-button", self.workbench_css)
+        listing_btn_match = re.search(
+            r"\.primary-button\.listing-generate-button,\s*\.listing-generate-button\s*\{([^}]+)\}",
+            self.workbench_css,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(listing_btn_match, "workbench.css must override .listing-generate-button")
+        self.assertIn("var(--app-primary)", listing_btn_match.group(1))
+        self.assertNotIn("#f97316", self.workbench_css.lower())
+        self.assertNotIn("#ea580c", self.workbench_css.lower())
+
+        for selector in (".selection-empty", ".report-output:empty", ".empty-state"):
+            self.assertIn(selector, self.workbench_css)
+
+        # 5. XSS 安全守卫：selection-workbench.js 保持零 innerHTML / eval / insertAdjacentHTML
+        self.assertIn("./selection-workbench.js?v=4", self.app_js)
+        for forbidden in ("innerHTML", "insertAdjacentHTML(", "eval(", "new Function(", "document.write("):
+            self.assertNotIn(forbidden, self.selection_workbench_js, f"{forbidden} forbidden in selection-workbench.js")
 
 
 if __name__ == "__main__":

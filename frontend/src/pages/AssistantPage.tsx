@@ -381,18 +381,20 @@ export function AssistantPage() {
             <Printer className="h-3.5 w-3.5" />
             打印
           </Button>
-          <Button
-            size="sm"
-            onClick={() => {
-              if (streaming) handleStop();
-              setActiveId(null);
-              setMessages([]);
-              setErrorMsg(null);
-            }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新建会话
-          </Button>
+          {!railOpen && (
+            <Button
+              size="sm"
+              onClick={() => {
+                if (streaming) handleStop();
+                setActiveId(null);
+                setMessages([]);
+                setErrorMsg(null);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              新建会话
+            </Button>
+          )}
         </>
       }
     >
@@ -405,6 +407,20 @@ export function AssistantPage() {
               style={{ width: `${railWidth}px` }}
               className="no-print hidden shrink-0 flex-col bg-sidebar/55 px-3 py-3 lg:flex"
             >
+              <Button
+                size="default"
+                className="mb-2.5 w-full justify-start gap-2"
+                onClick={() => {
+                  if (streaming) handleStop();
+                  setActiveId(null);
+                  setMessages([]);
+                  setErrorMsg(null);
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                新建会话
+              </Button>
+
               <div className="relative mb-3">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
                 <input

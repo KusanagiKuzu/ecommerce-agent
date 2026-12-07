@@ -12,6 +12,8 @@ import {
   LogOut,
   Menu,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plug,
   Sparkles,
   Sun,
@@ -64,6 +66,7 @@ interface AppShellProps {
   title: string;
   headerRight?: React.ReactNode;
   status?: SystemStatus;
+  fullBleed?: boolean;
   children: React.ReactNode;
 }
 
@@ -71,11 +74,30 @@ export function AppShell({
   title,
   headerRight,
   status,
+  fullBleed = false,
   children,
 }: AppShellProps) {
   const navigate = useNavigate();
   const user = status?.user || getStoredUser();
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = React.useState(() => {
+    try {
+      return localStorage.getItem("app_sidebar_collapsed") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebarCollapsed = () => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem("app_sidebar_collapsed", next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const [dark, setDark] = React.useState(() =>
     document.documentElement.classList.contains("dark"),
   );
@@ -145,23 +167,35 @@ export function AppShell({
         />
       )}
 
-      {/* Mercury-style whisper-light monochrome sidebar */}
+      {/* Mercury/Claude-style whisper-light collapsible monochrome sidebar */}
       <aside
         className={cn(
-          "no-print fixed inset-y-0 left-0 z-40 flex w-[220px] shrink-0 flex-col border-r border-border-subtle bg-sidebar transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0",
-          mobileOpen ? "translate-x-0" : "-translate-x-full",
+          "no-print fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col border-r border-border-subtle bg-sidebar transition-all duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0",
+          sidebarCollapsed ? "lg:w-[58px]" : "w-[220px]",
+          mobileOpen ? "translate-x-0 w-[220px]" : "-translate-x-full",
         )}
       >
-        <div className="flex h-14 items-center justify-between px-4">
+        <div className={cn("flex h-14 items-center px-3", sidebarCollapsed ? "justify-center" : "justify-between px-4")}>
           <NavLink
             to="/"
             className="flex items-center gap-2.5 text-[14px] font-semibold tracking-tight text-foreground"
+            title="电商运营台"
           >
-            <span className="flex h-6 w-6 items-center justify-center rounded-md bg-primary text-[11px] font-bold text-primary-foreground">
+            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-[11px] font-bold text-primary-foreground">
               E
             </span>
-            <span>电商运营台</span>
+            {!sidebarCollapsed && <span>电商运营台</span>}
           </NavLink>
+          {!sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={toggleSidebarCollapsed}
+              className="hidden rounded-md p-1 text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground lg:inline-flex cursor-pointer"
+              title="收起主导航栏"
+            >
+              <PanelLeftClose className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             className="rounded-md p-1 text-muted-foreground hover:bg-surface-hover lg:hidden"
@@ -171,10 +205,10 @@ export function AppShell({
           </button>
         </div>
 
-        <nav className="flex-1 space-y-5 overflow-y-auto px-2.5 py-2">
+        <nav className="flex-1 space-y-5 overflow-y-auto px-2 py-2">
           {NAV_GROUPS.map((group, gi) => (
             <div key={gi}>
-              {group.title && (
+              {group.title && !sidebarCollapsed && (
                 <div className="mb-1 px-2.5 text-[11px] font-medium text-muted-foreground/80">
                   {group.title}
                 </div>
@@ -187,10 +221,12 @@ export function AppShell({
                       key={item.to}
                       to={item.to}
                       end={item.to === "/"}
+                      title={item.label}
                       onClick={() => setMobileOpen(false)}
                       className={({ isActive }) =>
                         cn(
-                          "group flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] transition-colors",
+                          "group flex items-center rounded-lg py-1.5 text-[13px] transition-colors",
+                          sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
                           isActive
                             ? "bg-border/60 font-medium text-foreground"
                             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -207,7 +243,7 @@ export function AppShell({
                                 : "text-muted-foreground/80 group-hover:text-foreground",
                             )}
                           />
-                          <span className="truncate">{item.label}</span>
+                          {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
                         </>
                       )}
                     </NavLink>
@@ -216,10 +252,14 @@ export function AppShell({
                 {group.title === "系统" && user?.role === "admin" && (
                   <a
                     href="/legacy#settings"
-                    className="group flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground"
+                    title="用户管理"
+                    className={cn(
+                      "group flex items-center rounded-lg py-1.5 text-[13px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
+                      sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
+                    )}
                   >
                     <Users className="h-[15px] w-[15px] shrink-0 stroke-[1.75] text-muted-foreground/80 group-hover:text-foreground" />
-                    <span className="truncate">用户管理</span>
+                    {!sidebarCollapsed && <span className="truncate">用户管理</span>}
                   </a>
                 )}
               </div>
@@ -227,41 +267,69 @@ export function AppShell({
           ))}
         </nav>
 
-        <div className="border-t border-border-subtle px-3 py-3 space-y-2">
-          <div className="flex items-center justify-between px-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
-              <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  status ? "bg-success" : "bg-muted-foreground",
-                )}
-              />
-              {dbLabel}
-            </span>
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
-              title={dark ? "切换到浅色模式" : "切换到深色模式"}
-              aria-label="切换主题"
-            >
-              {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-            </button>
-          </div>
+        <div className="border-t border-border-subtle px-2.5 py-3 space-y-2">
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleSidebarCollapsed}
+                className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                title="展开主导航栏"
+              >
+                <PanelLeftOpen className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                title={dark ? "切换到浅色模式" : "切换到深色模式"}
+              >
+                {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between px-1.5">
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                <span
+                  className={cn(
+                    "h-1.5 w-1.5 rounded-full",
+                    status ? "bg-success" : "bg-muted-foreground",
+                  )}
+                />
+                {dbLabel}
+              </span>
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                title={dark ? "切换到浅色模式" : "切换到深色模式"}
+                aria-label="切换主题"
+              >
+                {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          )}
 
           <DropdownMenu.Root>
             <DropdownMenu.Trigger asChild>
               <button
                 type="button"
-                className="flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-surface-hover cursor-pointer"
+                className={cn(
+                  "flex w-full items-center rounded-lg py-1.5 text-left transition-colors hover:bg-surface-hover cursor-pointer",
+                  sidebarCollapsed ? "justify-center px-0" : "gap-2 px-1.5",
+                )}
               >
                 <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-border text-[11px] font-semibold text-foreground">
                   {avatarChar}
                 </span>
-                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-foreground-secondary">
-                  {user?.display_name || "系统管理员"}
-                </span>
-                <ChevronDown className="h-3 w-3 text-muted-foreground" />
+                {!sidebarCollapsed && (
+                  <>
+                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-foreground-secondary">
+                      {user?.display_name || "系统管理员"}
+                    </span>
+                    <ChevronDown className="h-3 w-3 text-muted-foreground" />
+                  </>
+                )}
               </button>
             </DropdownMenu.Trigger>
             <DropdownMenu.Portal>
@@ -316,7 +384,12 @@ export function AppShell({
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-[1360px] flex-1 px-7 py-6">
+        <main
+          className={cn(
+            "w-full flex-1",
+            fullBleed ? "min-h-0 p-0" : "mx-auto max-w-[1360px] px-7 py-6",
+          )}
+        >
           {children}
         </main>
       </div>

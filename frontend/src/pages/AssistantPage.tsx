@@ -74,6 +74,7 @@ export function AssistantPage() {
     return 256;
   });
   const draggingRef = React.useRef(false);
+  const railRef = React.useRef<HTMLElement | null>(null);
 
   // Inline editing & rename state
   const [editingMsgIdx, setEditingMsgIdx] = React.useState<number | null>(null);
@@ -90,9 +91,9 @@ export function AssistantPage() {
 
   React.useEffect(() => {
     const onMove = (e: MouseEvent) => {
-      if (!draggingRef.current) return;
-      // Offset by the 220px global sidebar + 28px padding on desktop
-      const next = Math.min(420, Math.max(200, e.clientX - 240));
+      if (!draggingRef.current || !railRef.current) return;
+      const left = railRef.current.getBoundingClientRect().left;
+      const next = Math.min(440, Math.max(200, Math.round(e.clientX - left)));
       setRailWidth(next);
     };
     const onUp = () => {
@@ -341,6 +342,7 @@ export function AssistantPage() {
   return (
     <AppShell
       title="AI 助手"
+      fullBleed
       status={statusQuery.data}
       headerRight={
         <>
@@ -394,13 +396,14 @@ export function AssistantPage() {
         </>
       }
     >
-      <div className="flex h-[calc(100vh-116px)] min-h-0">
-        {/* Collapsible + Draggable Resizable Session History Rail (Claude style) */}
+      <div className="flex h-[calc(100vh-56px)] min-h-0 w-full">
+        {/* Flush edge-to-edge Claude-style Collapsible + Draggable Resizable Session Panel */}
         {railOpen && (
           <>
             <aside
+              ref={railRef}
               style={{ width: `${railWidth}px` }}
-              className="no-print hidden shrink-0 flex-col pr-3 lg:flex"
+              className="no-print hidden shrink-0 flex-col bg-sidebar/55 px-3 py-3 lg:flex"
             >
               <div className="relative mb-3">
                 <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
@@ -514,7 +517,7 @@ export function AssistantPage() {
               </div>
             </aside>
 
-            {/* Draggable Resize Handle */}
+            {/* Full-height Draggable Resize Handle */}
             <div
               role="separator"
               aria-orientation="vertical"
@@ -524,7 +527,7 @@ export function AssistantPage() {
                 document.body.style.cursor = "col-resize";
                 document.body.style.userSelect = "none";
               }}
-              className="no-print hidden w-2 shrink-0 cursor-col-resize items-center justify-center group lg:flex"
+              className="no-print hidden w-1.5 shrink-0 cursor-col-resize items-center justify-center group lg:flex"
               title="左右拖动调整宽度"
             >
               <div className="h-full w-px bg-border-subtle transition-colors group-hover:w-[2px] group-hover:bg-foreground/30" />
@@ -532,9 +535,9 @@ export function AssistantPage() {
           </>
         )}
 
-        {/* Main Centered Conversation Canvas (Claude style) */}
-        <section className="flex min-w-0 flex-1 flex-col lg:pl-4">
-          <div className="flex-1 overflow-y-auto px-2">
+        {/* Main Centered Conversation Canvas (Claude full-bleed style) */}
+        <section className="flex min-w-0 flex-1 flex-col bg-canvas">
+          <div className="flex-1 overflow-y-auto px-6 py-4">
             {messages.length === 0 ? (
               <div className="mx-auto flex h-full max-w-[680px] flex-col justify-center py-8">
                 <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-surface-subtle text-foreground">
@@ -686,7 +689,7 @@ export function AssistantPage() {
           </div>
 
           {/* Claude-style Rich Bottom Composer with Streaming Stop Button */}
-          <div className="no-print mx-auto w-full max-w-[760px] pt-3">
+          <div className="no-print mx-auto w-full max-w-[780px] px-6 pb-5 pt-2">
             {errorMsg && (
               <div className="mb-2 flex items-center justify-between rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
                 <span>{errorMsg}</span>

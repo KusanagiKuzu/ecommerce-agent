@@ -583,9 +583,6 @@ export function AssistantPage() {
                 <h2 className="text-[22px] font-semibold tracking-tight text-foreground">
                   需要我协助分析哪项经营数据？
                 </h2>
-                <p className="mt-1.5 text-xs text-muted-foreground">
-                  支持实时流式输出与随时暂停、消息编辑重发与撤回、挂载日报/竞品上下文；输入「记住：…」可保存长期偏好。
-                </p>
 
                 <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
                   {STARTER_PROMPTS.map((prompt) => (

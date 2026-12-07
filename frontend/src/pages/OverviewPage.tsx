@@ -29,6 +29,7 @@ import {
   type FinanceSummary,
   operationsApi,
 } from "@/api/operations";
+import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import {
   type ChartFocusSeries,
   FinanceTrendChart,
@@ -97,6 +98,8 @@ export function OverviewPage() {
   const [activePointIdx, setActivePointIdx] = React.useState<number | null>(null);
   const [importOpen, setImportOpen] = React.useState(false);
   const [importFile, setImportFile] = React.useState<File | null>(null);
+  const [alertsDialogOpen, setAlertsDialogOpen] = React.useState(false);
+  const [diagnosisDialogOpen, setDiagnosisDialogOpen] = React.useState(false);
   const [statusMsg, setStatusMsg] = React.useState<{
     type: "ok" | "err";
     text: string;
@@ -173,7 +176,8 @@ export function OverviewPage() {
   const diagnoseMutation = useMutation({
     mutationFn: () => operationsApi.diagnoseDaily(selectedDay),
     onSuccess: () => {
-      setStatusMsg({ type: "ok", text: "AI 异常排查已完成" });
+      setStatusMsg({ type: "ok", text: "AI 异常排查已完成，已打开诊断报告窗口" });
+      setDiagnosisDialogOpen(true);
       qc.invalidateQueries({ queryKey: ["daily-report", selectedDay] });
       qc.invalidateQueries({ queryKey: ["daily-alerts", selectedDay] });
     },
@@ -824,7 +828,7 @@ export function OverviewPage() {
               商品经营明细
             </h2>
             <span className="text-xs text-muted-foreground tabular-nums">
-              {selectedDay || "—"} · {report?.metrics?.length ?? 0} 条 SKU
+              {selectedDay || "—"} · {report?.metrics?.length ?? 0} 条商品
             </span>
           </div>
           <div className="no-print flex items-center gap-1.5">
@@ -849,57 +853,53 @@ export function OverviewPage() {
           </div>
         </div>
 
-        {alerts.length > 0 && (
-          <div className="mb-5 divide-y divide-border-subtle border-y border-border-subtle">
-            {alerts.map((item) => (
-              <div
-                key={item.id}
-                className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
+        {(alerts.length > 0 || Boolean(report?.agent_analysis?.report)) && (
+          <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {alerts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setAlertsDialogOpen(true)}
+                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
               >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 shrink-0 rounded-full",
-                      item.severity === "high" ? "bg-danger" : "bg-warning",
-                    )}
-                  />
-                  <span className="font-medium text-foreground">
-                    {item.store} · {item.sku}
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-danger/10 text-danger">
+                    <AlertCircle className="h-4 w-4" />
                   </span>
-                  <span className="text-muted-foreground">
-                    {item.label || item.code}
-                    {item.reason ? ` — ${item.reason}` : ""}
-                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-foreground">
+                      异常提醒与闭环跟进（{alerts.length} 项）
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                      点击打开独立窗口查看全部异常明细并更新处理状态
+                    </div>
+                  </div>
                 </div>
-                <Select
-                  value={item.status}
-                  onValueChange={(val) =>
-                    patchAlertMutation.mutate({
-                      id: item.id,
-                      status: val as AlertItem["status"],
-                    })
-                  }
-                >
-                  <SelectTrigger className="h-7 w-[92px] text-xs">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {ALERT_STATUS_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            ))}
-          </div>
-        )}
+                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+              </button>
+            )}
 
-        {report?.agent_analysis?.report && (
-          <div className="mb-5 rounded-lg border border-border bg-surface-subtle/50 p-4 text-xs leading-relaxed text-foreground whitespace-pre-wrap">
-            <div className="mb-1.5 font-semibold text-foreground">AI 异常诊断结论</div>
-            {report.agent_analysis.report}
+            {report?.agent_analysis?.report && (
+              <button
+                type="button"
+                onClick={() => setDiagnosisDialogOpen(true)}
+                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+                    <Sparkles className="h-4 w-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-foreground">
+                      AI 异常深度诊断报告
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                      {selectedDay || "当日"} · 点击打开独立窗口阅读完整诊断与建议动作
+                    </div>
+                  </div>
+                </div>
+                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
+              </button>
+            )}
           </div>
         )}
 
@@ -977,6 +977,94 @@ export function OverviewPage() {
           </table>
         </div>
       </section>
+
+      {/* Alerts Follow-up Dialog */}
+      <Dialog open={alertsDialogOpen} onOpenChange={setAlertsDialogOpen}>
+        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>
+              异常提醒与闭环跟进（{selectedDay || "当日"} · 共 {alerts.length} 项）
+            </DialogTitle>
+            <DialogDescription>
+              查看当日检测到的经营与库存异常，并在右侧直接更新处理状态。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 divide-y divide-border-subtle overflow-y-auto border-t border-border-subtle">
+            {alerts.length === 0 ? (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                当日暂无异常提醒。
+              </div>
+            ) : (
+              alerts.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <span
+                      className={cn(
+                        "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
+                        item.severity === "high" ? "bg-danger" : "bg-warning",
+                      )}
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-foreground">
+                        {item.store} · {item.sku} · {item.label || item.code}
+                      </div>
+                      {item.reason && (
+                        <div className="mt-0.5 text-muted-foreground leading-relaxed">
+                          {item.reason}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <Select
+                    value={item.status}
+                    onValueChange={(val) =>
+                      patchAlertMutation.mutate({
+                        id: item.id,
+                        status: val as AlertItem["status"],
+                      })
+                    }
+                  >
+                    <SelectTrigger className="h-8 w-[100px] text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {ALERT_STATUS_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              ))
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* AI Diagnosis Report Dialog */}
+      <Dialog open={diagnosisDialogOpen} onOpenChange={setDiagnosisDialogOpen}>
+        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>AI 异常深度诊断报告</DialogTitle>
+            <DialogDescription>
+              经营日 {selectedDay || "—"} · 基于当日经营数据与异常项自动生成
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+            {report?.agent_analysis?.report ? (
+              <MarkdownContent content={report.agent_analysis.report} />
+            ) : (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                暂无诊断报告，请先点击「AI 排查异常」。
+              </div>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Upload Dialog */}
       <Dialog open={importOpen} onOpenChange={setImportOpen}>

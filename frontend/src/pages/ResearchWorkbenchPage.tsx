@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   ExternalLink,
+  Eye,
   FileText,
   Loader2,
   Play,
@@ -42,6 +43,13 @@ import {
   type QueryKind,
 } from "@/components/research/ResearchSourceViews";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
 interface ResearchWorkbenchPageProps {
@@ -110,10 +118,11 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const [qEnd, setQEnd] = React.useState("");
   const [qProductId, setQProductId] = React.useState("");
   const [qPage, setQPage] = React.useState("1");
-  const [qIncludeDetails, setQIncludeDetails] = React.useState(false);
   const [queryBusy, setQueryBusy] = React.useState(false);
   const [queryProgress, setQueryProgress] = React.useState<string | null>(null);
   const [busySourceId, setBusySourceId] = React.useState<number | null>(null);
+  const [viewingSourceId, setViewingSourceId] = React.useState<number | null>(null);
+  const [reportDialogOpen, setReportDialogOpen] = React.useState(false);
 
   // Custom MCP tool query form state
   const [mcpConnId, setMcpConnId] = React.useState<string>("");
@@ -334,8 +343,9 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const reportMutation = useMutation({
     mutationFn: (id: number) => aiWorkspaceApi.generateResearchReport(id),
     onSuccess: () => {
-      setNotice({ type: "ok", text: "研究分析报告已生成并保存" });
+      setNotice({ type: "ok", text: "研究分析报告已生成并保存，已打开阅读窗口" });
       setStage("report");
+      setReportDialogOpen(true);
       qc.invalidateQueries({ queryKey: ["research-detail", selectedId] });
       qc.invalidateQueries({ queryKey: ["research-list", kind] });
     },
@@ -372,9 +382,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
       }
       if (["social", "ranking", "reviews"].includes(qKind) && qPage.trim()) {
         payload.page = Math.max(1, Number(qPage) || 1);
-      }
-      if (qKind === "social" && qIncludeDetails) {
-        payload.include_details = true;
       }
       const ack = await aiWorkspaceApi.queryResearchSource(detail.id, payload);
       const msg = await waitForTask(detail.id, ack);
@@ -948,18 +955,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           )}
                         </div>
 
-                        {qKind === "social" && (
-                          <label className="inline-flex items-center gap-2 text-xs text-foreground-secondary cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={qIncludeDetails}
-                              onChange={(e) => setQIncludeDetails(e.target.checked)}
-                              className="h-3.5 w-3.5 rounded border-border"
-                            />
-                            同时采集帖子详情与首层评论（内容更丰富，耗时稍长）
-                          </label>
-                        )}
-
                         <div className="flex flex-wrap items-center gap-3">
                           <Button type="submit" size="sm" disabled={queryBusy}>
                             {queryBusy ? (
@@ -1262,8 +1257,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     <CrossPlatformCompareTable sources={detail.sources} />
                   )}
 
-                  {/* Collected Evidence List */}
-                  <div className="space-y-6">
+                  {/* Collected Evidence List (compact rows; click to view data in popup dialog) */}
+                  <div className="space-y-3">
                     {detail.tasks.length === 0 ? (
                       <div className="rounded-lg border border-dashed border-border py-10 text-center text-xs text-muted-foreground">
                         尚未添加数据来源。可在上方使用「标准平台取数」或「自定义 MCP 工具取数」采集证据。
@@ -1293,9 +1288,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           srcMeta.data_through
                             ? `数据截至 ${String(srcMeta.data_through)}`
                             : null,
-                          task.task_ref ? `任务 ${task.task_ref}` : null,
                           srcCompletion?.kind ? `结果 ${srcCompletion.kind}` : null,
-                          source.result_truncated ? "结果分页未全部读取" : null,
                         ].filter(Boolean);
 
                         const isPendingTask =
@@ -1305,10 +1298,10 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                         return (
                           <article
                             key={task.id}
-                            className="border-b border-border-subtle pb-6 last:border-b-0 space-y-3"
+                            className="rounded-xl border border-border-subtle bg-surface-subtle/30 px-4 py-3.5 transition-colors hover:border-border space-y-2.5"
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <div>
+                              <div className="min-w-0">
                                 <h3 className="text-[13.5px] font-semibold text-foreground">
                                   {cardTitle}
                                   <span className="font-mono font-normal text-muted-foreground">
@@ -1321,17 +1314,42 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                                   </p>
                                 )}
                               </div>
-                              <div className="flex items-center gap-1.5">
-                                {task.has_result && (
-                                  <a
-                                    href={`/api/research/${detail.id}/sources/${task.id}/raw`}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {task.has_result && !isPendingTask && !task.can_approve && (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => setViewingSourceId(task.id)}
                                   >
-                                    原始数据
-                                    <ExternalLink className="h-3 w-3" />
-                                  </a>
+                                    <Eye className="h-3.5 w-3.5" />
+                                    查看采集结果
+                                  </Button>
+                                )}
+                                {task.can_approve && (
+                                  <Button
+                                    size="sm"
+                                    disabled={busySourceId === task.id}
+                                    onClick={() => handleApproveSource(task.id)}
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    {busySourceId === task.id ? "执行中…" : "继续查询"}
+                                  </Button>
+                                )}
+                                {!task.can_approve && isPendingTask && (
+                                  <Button
+                                    variant="outline"
+                                    size="sm"
+                                    disabled={busySourceId === task.id}
+                                    onClick={() => handleRefreshSource(task.id)}
+                                  >
+                                    <RefreshCw
+                                      className={cn(
+                                        "h-3.5 w-3.5",
+                                        busySourceId === task.id && "animate-spin",
+                                      )}
+                                    />
+                                    查看进度和结果
+                                  </Button>
                                 )}
                                 <Button
                                   variant="ghost"
@@ -1360,44 +1378,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                                   : srcErr.message || srcErr.code || "取数失败"}
                               </p>
                             )}
-
-                            <ResearchSourceDataView
-                              source={source}
-                              taskRequest={task.request}
-                              onSelectCategory={handleSelectCategoryFromTable}
-                              onInspectProduct={handleInspectProductFromTable}
-                            />
-
-                            {(task.can_approve || isPendingTask) && (
-                              <div className="flex flex-wrap items-center gap-2 pt-1">
-                                {task.can_approve && (
-                                  <Button
-                                    size="sm"
-                                    disabled={busySourceId === task.id}
-                                    onClick={() => handleApproveSource(task.id)}
-                                  >
-                                    <Check className="h-3.5 w-3.5" />
-                                    {busySourceId === task.id ? "执行中…" : "继续查询"}
-                                  </Button>
-                                )}
-                                {!task.can_approve && isPendingTask && (
-                                  <Button
-                                    variant="outline"
-                                    size="sm"
-                                    disabled={busySourceId === task.id}
-                                    onClick={() => handleRefreshSource(task.id)}
-                                  >
-                                    <RefreshCw
-                                      className={cn(
-                                        "h-3.5 w-3.5",
-                                        busySourceId === task.id && "animate-spin",
-                                      )}
-                                    />
-                                    查看进度和结果
-                                  </Button>
-                                )}
-                              </div>
-                            )}
                           </article>
                         );
                       })
@@ -1422,69 +1402,36 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                       </Button>
                     </div>
                   ) : (
-                    <>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-xs font-semibold text-foreground">
-                          <FileText className="h-3.5 w-3.5" />
-                          研究分析报告
-                        </div>
-                        <Button variant="outline" size="sm" onClick={handleExportReport}>
-                          <Download className="h-3.5 w-3.5" />
-                          导出报告 (.md)
-                        </Button>
-                      </div>
-
-                      <div className="max-w-[820px]">
-                        <MarkdownContent content={detail.report.report} />
-                      </div>
-
-                      {detail.report.distribution &&
-                        detail.report.distribution.length > 0 && (
-                          <div className="border-t border-border-subtle pt-5">
-                            <h3 className="mb-3 text-xs font-semibold text-foreground">
-                              样本主题统计
-                            </h3>
-                            <div className="overflow-x-auto">
-                              <table className="w-full border-collapse text-xs">
-                                <thead>
-                                  <tr className="border-b border-border text-muted-foreground">
-                                    <th className="py-2 pr-4 text-left font-medium">维度</th>
-                                    <th className="py-2 px-3 text-left font-medium">主题</th>
-                                    <th className="py-2 px-3 text-right font-medium">
-                                      覆盖样本
-                                    </th>
-                                    <th className="py-2 px-3 text-right font-medium">
-                                      占样本比
-                                    </th>
-                                    <th className="py-2 pl-3 text-left font-medium">依据</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-border-subtle">
-                                  {detail.report.distribution.map((row, idx) => (
-                                    <tr key={idx}>
-                                      <td className="py-2 pr-4 text-foreground">
-                                        {row.group}
-                                      </td>
-                                      <td className="py-2 px-3 text-foreground">
-                                        {row.label}
-                                      </td>
-                                      <td className="py-2 px-3 text-right tabular-nums text-foreground">
-                                        {row.count}/{row.sample}
-                                      </td>
-                                      <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
-                                        {(row.share * 100).toFixed(1)}%
-                                      </td>
-                                      <td className="py-2 pl-3 font-mono text-muted-foreground">
-                                        {row.refs.join("、")}
-                                      </td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
+                    <div className="rounded-xl border border-border bg-surface-subtle/35 p-5 space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+                            <FileText className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <div className="text-sm font-semibold text-foreground">
+                              {detail.topic} · 研究分析报告
+                            </div>
+                            <div className="mt-0.5 text-xs text-muted-foreground">
+                              点击「打开报告窗口」在独立宽屏窗口中阅读完整分析与主题统计
                             </div>
                           </div>
-                        )}
-                    </>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            onClick={() => setReportDialogOpen(true)}
+                          >
+                            <Eye className="h-3.5 w-3.5" />
+                            打开报告窗口
+                          </Button>
+                          <Button variant="outline" size="sm" onClick={handleExportReport}>
+                            <Download className="h-3.5 w-3.5" />
+                            导出报告 (.md)
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}
@@ -1492,6 +1439,134 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
           )}
         </section>
       </div>
+
+      {/* Evidence Source Detail Dialog */}
+      {(() => {
+        if (!detail || viewingSourceId == null) return null;
+        const idx = detail.tasks.findIndex((t) => t.id === viewingSourceId);
+        if (idx === -1) return null;
+        const task = detail.tasks[idx];
+        const source = (detail.sources[idx] ?? {}) as Record<string, unknown>;
+        const srcInfo = (source.source ?? {}) as Record<string, unknown>;
+        const dialogTitle =
+          source.kind === "mcp"
+            ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
+            : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`;
+        return (
+          <Dialog
+            open={true}
+            onOpenChange={(open) => {
+              if (!open) setViewingSourceId(null);
+            }}
+          >
+            <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
+              <DialogHeader>
+                <div className="flex items-center justify-between gap-3 pr-6">
+                  <div>
+                    <DialogTitle>
+                      {dialogTitle}
+                      {source.ref ? ` · ${String(source.ref)}` : ""}
+                    </DialogTitle>
+                    <DialogDescription>
+                      采集结果明细（点击下方操作可直接联动回填到查询条件）
+                    </DialogDescription>
+                  </div>
+                  {task.has_result && (
+                    <a
+                      href={`/api/research/${detail.id}/sources/${task.id}/raw`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                    >
+                      原始数据
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              </DialogHeader>
+              <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+                <ResearchSourceDataView
+                  source={source}
+                  taskRequest={task.request}
+                  onSelectCategory={(p, f, v) => {
+                    handleSelectCategoryFromTable(p, f, v);
+                    setViewingSourceId(null);
+                  }}
+                  onInspectProduct={(p, pid) => {
+                    handleInspectProductFromTable(p, pid);
+                    setViewingSourceId(null);
+                  }}
+                />
+              </div>
+            </DialogContent>
+          </Dialog>
+        );
+      })()}
+
+      {/* Research Analysis Report Dialog */}
+      <Dialog open={reportDialogOpen} onOpenChange={setReportDialogOpen}>
+        <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
+          <DialogHeader>
+            <div className="flex items-center justify-between gap-3 pr-6">
+              <div>
+                <DialogTitle>{detail?.topic || "研究项目"} · 分析报告</DialogTitle>
+                <DialogDescription>
+                  基于已采集证据生成的深度研究与样本主题统计
+                </DialogDescription>
+              </div>
+              {detail?.report?.report && (
+                <Button variant="outline" size="sm" onClick={handleExportReport}>
+                  <Download className="h-3.5 w-3.5" />
+                  导出 (.md)
+                </Button>
+              )}
+            </div>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+            {detail?.report?.report && (
+              <MarkdownContent content={detail.report.report} />
+            )}
+            {detail?.report?.distribution &&
+              detail.report.distribution.length > 0 && (
+                <div className="border-t border-border-subtle pt-5">
+                  <h3 className="mb-3 text-xs font-semibold text-foreground">
+                    样本主题统计
+                  </h3>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-xs">
+                      <thead>
+                        <tr className="border-b border-border text-muted-foreground">
+                          <th className="py-2 pr-4 text-left font-medium">维度</th>
+                          <th className="py-2 px-3 text-left font-medium">主题</th>
+                          <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
+                          <th className="py-2 px-3 text-right font-medium">占样本比</th>
+                          <th className="py-2 pl-3 text-left font-medium">依据</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border-subtle">
+                        {detail.report.distribution.map((row, idx) => (
+                          <tr key={idx}>
+                            <td className="py-2 pr-4 text-foreground">{row.group}</td>
+                            <td className="py-2 px-3 text-foreground">{row.label}</td>
+                            <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                              {row.count}/{row.sample}
+                            </td>
+                            <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                              {(row.share * 100).toFixed(1)}%
+                            </td>
+                            <td className="py-2 pl-3 font-mono text-muted-foreground">
+                              {row.refs.join("、")}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </AppShell>
   );
 }

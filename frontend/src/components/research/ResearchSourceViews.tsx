@@ -16,18 +16,18 @@ export const QUERY_LABELS: Record<QueryKind, string> = {
 
 export const QUERY_PLATFORMS: Record<QueryKind, PlatformKey[]> = {
   social: ["xhs", "douyin"],
-  categories: ["tmall", "jd", "douyin"],
-  monthly: ["tmall", "jd", "douyin"],
-  ranking: ["tmall", "jd", "douyin"],
+  categories: ["tmall", "douyin"],
+  monthly: ["tmall", "douyin"],
+  ranking: ["tmall", "douyin"],
   detail: ["tmall", "jd", "douyin"],
-  reviews: ["tmall", "jd"],
+  reviews: ["tmall"],
 };
 
 export const QUERY_GUIDES: Record<QueryKind, string> = {
   social: "采集小红书或抖音的真实种草笔记与用户讨论，适合看卖点与痛点。",
   categories: "先查出平台准确的类目名称，后续查「月度销量趋势」或「热销排行」更精准。",
-  monthly: "查看该类目近几个月的销量、销售额与环比趋势（月份留空默认近 3 个完整月）。",
-  ranking: "拉取类目下的热销商品榜单与成交价格带，结果中可直接点击查看单品详情。",
+  monthly: "查看该类目近几个月的销量、销售额与环比趋势（月份留空默认近 2 个完整月）。",
+  ranking: "拉取类目下近 1 个完整月的热销 Top 5 榜单与价格带，结果中可直接点击查看单品详情。",
   detail: "根据商品编号查询单个商品的价格、规格属性与主卖点。",
   reviews: "根据商品编号采集买家真实评价，用于分析产品口碑与差评痛点。",
 };
@@ -93,7 +93,7 @@ export const FIELD_LABELS: Record<string, string> = {
   brand: "品牌名称",
   product_id: "商品编号（ID）",
   item_id: "商品编号（ID）",
-  sku: "SKU 编码",
+  sku: "商品编码",
   asin: "ASIN 编号",
   url: "商品链接",
   start: "起始月份",
@@ -246,7 +246,8 @@ export function CrossPlatformCompareTable({
     return out.sort((a, b) => b.month.localeCompare(a.month));
   }, [sources]);
 
-  if (rows.length === 0) return null;
+  const distinctPlatforms = new Set(rows.map((r) => r.platform));
+  if (rows.length === 0 || distinctPlatforms.size < 2) return null;
 
   return (
     <div className="border-b border-border-subtle pb-6">
@@ -497,7 +498,7 @@ export function ResearchSourceDataView({
                                 {text.length > 180 ? `${text.slice(0, 180)}…` : text}
                               </p>
                             )}
-                            {comments.length > 0 ? (
+                            {comments.length > 0 && (
                               <div className="space-y-1 border-l-2 border-border-subtle pl-2.5">
                                 {comments.map((c, ci) => (
                                   <div key={ci} className="text-[11.5px] text-foreground-secondary">
@@ -509,11 +510,7 @@ export function ResearchSourceDataView({
                                   </div>
                                 ))}
                               </div>
-                            ) : Number(post.comments) > 0 ? (
-                              <p className="text-[11px] text-muted-foreground">
-                                未拉取评论正文（勾选「同时采集帖子详情与首层评论」重查可查看评论）
-                              </p>
-                            ) : null}
+                            )}
                           </td>
                           <td className="py-2.5 px-3 font-mono text-muted-foreground whitespace-nowrap">
                             {String(post.month || "—")}

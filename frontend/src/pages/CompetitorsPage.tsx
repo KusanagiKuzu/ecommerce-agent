@@ -3,10 +3,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   ExternalLink,
+  FileText,
   History,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Sparkles,
 } from "lucide-react";
@@ -16,6 +18,7 @@ import {
   type WatchItem,
 } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
+import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import {
@@ -67,6 +70,8 @@ export function CompetitorsPage() {
 
   // Reports & history modal
   const [groupReport, setGroupReport] = React.useState<string | null>(null);
+  const [groupReportOpen, setGroupReportOpen] = React.useState(false);
+  const [collectingId, setCollectingId] = React.useState<number | null>(null);
   const [historyWatch, setHistoryWatch] = React.useState<WatchItem | null>(null);
   const [watchReport, setWatchReport] = React.useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = React.useState<{
@@ -147,12 +152,38 @@ export function CompetitorsPage() {
     mutationFn: () => competitorsApi.generateGroupReport(Number(days), typeParam),
     onSuccess: (res) => {
       setGroupReport(res.report);
-      setBannerMsg({ type: "ok", text: "分组变动分析报告已生成" });
+      setGroupReportOpen(true);
+      setBannerMsg({ type: "ok", text: "分组变动分析报告已生成，已打开独立阅读窗口" });
     },
     onError: (err) =>
       setBannerMsg({
         type: "err",
         text: err instanceof Error ? err.message : "生成分析报告失败",
+      }),
+  });
+
+  const collectWatchMutation = useMutation({
+    mutationFn: async (watchId: number) => {
+      setCollectingId(watchId);
+      try {
+        return await competitorsApi.collectWatch(watchId);
+      } finally {
+        setCollectingId(null);
+      }
+    },
+    onSuccess: (res, watchId) => {
+      setBannerMsg({
+        type: "ok",
+        text: res.detail || "已完成本次商品快照采集",
+      });
+      qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+      qc.invalidateQueries({ queryKey: ["competitor-analysis"] });
+      qc.invalidateQueries({ queryKey: ["competitor-history", watchId] });
+    },
+    onError: (err) =>
+      setBannerMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "立即采集失败",
       }),
   });
 
@@ -351,24 +382,29 @@ export function CompetitorsPage() {
         </div>
       </section>
 
-      {/* Group AI Report output */}
+      {/* Compact entry bar for generated Group AI Report (opens in Dialog) */}
       {groupReport && (
-        <section className="mt-6 rounded-lg border border-border bg-surface-subtle/50 p-4">
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-xs font-semibold text-foreground">
-              AI 分组商品变动分析报告（最近 {days} 天）
-            </span>
-            <button
-              type="button"
-              onClick={() => setGroupReport(null)}
-              className="text-xs text-muted-foreground hover:text-foreground cursor-pointer"
-            >
-              收起
-            </button>
-          </div>
-          <div className="whitespace-pre-wrap text-xs leading-relaxed text-foreground-secondary">
-            {groupReport}
-          </div>
+        <section className="mt-6">
+          <button
+            type="button"
+            onClick={() => setGroupReportOpen(true)}
+            className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+          >
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+                <FileText className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold text-foreground">
+                  AI 分组商品变动分析报告（最近 {days} 天）
+                </div>
+                <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                  点击打开独立窗口阅读完整变动分析报告
+                </div>
+              </div>
+            </div>
+            <span className="shrink-0 text-xs font-medium text-foreground">查看报告</span>
+          </button>
         </section>
       )}
 
@@ -538,6 +574,20 @@ export function CompetitorsPage() {
                     </td>
                     <td className="py-3 pl-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={collectingId === w.id}
+                          onClick={() => collectWatchMutation.mutate(w.id)}
+                        >
+                          <RefreshCw
+                            className={cn(
+                              "h-3.5 w-3.5",
+                              collectingId === w.id && "animate-spin",
+                            )}
+                          />
+                          {collectingId === w.id ? "采集中…" : "立即采集"}
+                        </Button>
                         <Button
                           variant="ghost"
                           size="sm"
@@ -782,29 +832,47 @@ export function CompetitorsPage() {
           </DialogHeader>
 
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 采集快照历史（共 {historyQuery.data?.history?.length ?? 0} 条）
               </span>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={
-                  !historyQuery.data?.history?.length ||
-                  watchReportMutation.isPending
-                }
-                onClick={() =>
-                  historyWatch && watchReportMutation.mutate(historyWatch.id)
-                }
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                {watchReportMutation.isPending ? "分析中…" : "生成单品变动报告"}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={!historyWatch || collectingId === historyWatch.id}
+                  onClick={() =>
+                    historyWatch && collectWatchMutation.mutate(historyWatch.id)
+                  }
+                >
+                  <RefreshCw
+                    className={cn(
+                      "h-3.5 w-3.5",
+                      historyWatch && collectingId === historyWatch.id && "animate-spin",
+                    )}
+                  />
+                  {historyWatch && collectingId === historyWatch.id ? "采集中…" : "立即采集"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={
+                    !historyQuery.data?.history?.length ||
+                    watchReportMutation.isPending
+                  }
+                  onClick={() =>
+                    historyWatch && watchReportMutation.mutate(historyWatch.id)
+                  }
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {watchReportMutation.isPending ? "分析中…" : "生成单品变动报告"}
+                </Button>
+              </div>
             </div>
 
             {watchReport && (
-              <div className="max-h-44 overflow-y-auto rounded-lg border border-border bg-surface-subtle/50 p-3 text-xs leading-relaxed whitespace-pre-wrap text-foreground-secondary">
-                {watchReport}
+              <div className="max-h-60 overflow-y-auto rounded-lg border border-border bg-surface-subtle/50 p-4 text-xs leading-relaxed">
+                <MarkdownContent content={watchReport} />
               </div>
             )}
 
@@ -839,6 +907,27 @@ export function CompetitorsPage() {
                 ))
               )}
             </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* Group AI Report Dialog */}
+      <Dialog open={groupReportOpen} onOpenChange={setGroupReportOpen}>
+        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>AI 分组商品变动分析报告（最近 {days} 天）</DialogTitle>
+            <DialogDescription>
+              {typeParam ? `商品类型：${typeParam}` : "全部关注商品"} · 基于周期快照自动生成
+            </DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+            {groupReport ? (
+              <MarkdownContent content={groupReport} />
+            ) : (
+              <div className="py-10 text-center text-xs text-muted-foreground">
+                暂无分组变动报告。
+              </div>
+            )}
           </div>
         </DialogContent>
       </Dialog>

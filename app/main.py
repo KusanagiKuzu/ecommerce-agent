@@ -167,6 +167,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
     if (FRONTEND_DIST_DIR / "assets").is_dir():
         application.mount(

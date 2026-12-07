@@ -82,6 +82,11 @@ export const competitorsApi = {
     }),
   getHistory: (watchId: number) =>
     apiFetch<WatchHistoryResponse>(`/api/competitors/${watchId}/history`),
+  collectWatch: (watchId: number) =>
+    apiFetch<{ ok: boolean; status: string; snapshot?: WatchHistorySnapshot; detail?: string }>(
+      `/api/competitors/${watchId}/collect`,
+      { method: "POST" },
+    ),
   generateWatchReport: (watchId: number) =>
     apiFetch<{ report: string }>(`/api/competitors/${watchId}/report`, {
       method: "POST",

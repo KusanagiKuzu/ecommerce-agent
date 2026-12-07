@@ -466,136 +466,147 @@ export function SettingsPage() {
         </div>
       </section>
 
-      {/* Discovered MCP Tools Explorer & Live Tool Debugger */}
-      {activeToolsConn && (
-        <section className="mt-8 border-t border-border-subtle pt-6">
-          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-[14px] font-semibold text-foreground">
-                {activeToolsConn.name} · 可用工具列表（
-                {normalizeTools(testResults[activeToolsConn.id]?.tools).length}）
-              </h2>
-              <p className="mt-0.5 text-xs text-muted-foreground">
-                点击任意工具查看说明并输入 JSON 参数进行在线调用调试。
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <div className="relative w-56">
-                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
-                <input
-                  type="search"
-                  value={toolFilter}
-                  onChange={(e) => setToolFilter(e.target.value)}
-                  placeholder="筛选工具名称或说明…"
-                  className="h-8 w-full rounded-lg border border-border-subtle bg-surface-subtle/50 pl-8 pr-2.5 text-xs outline-none focus:border-border-strong focus:bg-surface"
-                />
-              </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setActiveToolsConn(null)}
-              >
-                收起
-              </Button>
-            </div>
-          </div>
+      {/* Discovered MCP Tools Explorer & Live Tool Debugger Dialog */}
+      <Dialog
+        open={Boolean(activeToolsConn)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setActiveToolsConn(null);
+            setSelectedTool(null);
+            setToolCallOutput(null);
+          }
+        }}
+      >
+        <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle>
+              {activeToolsConn?.name} · 可用工具列表（
+              {activeToolsConn
+                ? normalizeTools(testResults[activeToolsConn.id]?.tools).length
+                : 0}
+              ）
+            </DialogTitle>
+            <DialogDescription>
+              点击左侧任意工具查看说明并输入 JSON 参数进行在线调用调试。
+            </DialogDescription>
+          </DialogHeader>
 
-          {testingId === activeToolsConn.id ? (
-            <div className="py-10 text-center text-xs text-muted-foreground">
-              正在连接 {activeToolsConn.name} 并拉取工具清单…
-            </div>
-          ) : testResults[activeToolsConn.id] && !testResults[activeToolsConn.id].ok ? (
-            <div className="rounded-lg border border-danger-border bg-danger-soft px-4 py-3 text-xs text-danger">
-              {testResults[activeToolsConn.id].diagnostic?.hint ||
-                testResults[activeToolsConn.id].detail ||
-                "无法获取工具列表"}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_420px]">
-              <div className="max-h-[420px] divide-y divide-border-subtle overflow-y-auto border-y border-border-subtle">
-                {activeToolsList.length === 0 ? (
-                  <div className="py-10 text-center text-xs text-muted-foreground">
-                    暂无匹配的工具。
-                  </div>
-                ) : (
-                  activeToolsList.map((tool) => (
-                    <button
-                      key={tool.name}
-                      type="button"
-                      onClick={() => {
-                        setSelectedTool(tool);
-                        setToolArgsText("{}");
-                        setToolCallOutput(null);
-                      }}
-                      className={cn(
-                        "flex w-full flex-col items-start gap-1 px-3 py-3 text-left transition-colors cursor-pointer",
-                        selectedTool?.name === tool.name
-                          ? "bg-surface-subtle"
-                          : "hover:bg-surface-hover/50",
-                      )}
-                    >
-                      <span className="font-mono text-xs font-semibold text-foreground">
-                        {tool.name}
-                      </span>
-                      {tool.description && (
-                        <span className="line-clamp-2 text-xs text-muted-foreground">
-                          {tool.description}
-                        </span>
-                      )}
-                    </button>
-                  ))
-                )}
+          {activeToolsConn && (
+            <div className="flex min-h-0 flex-1 flex-col space-y-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="relative w-64">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                  <input
+                    type="search"
+                    value={toolFilter}
+                    onChange={(e) => setToolFilter(e.target.value)}
+                    placeholder="筛选工具名称或说明…"
+                    className="h-8 w-full rounded-lg border border-border-subtle bg-surface-subtle/50 pl-8 pr-2.5 text-xs outline-none focus:border-border-strong focus:bg-surface"
+                  />
+                </div>
+                <span className="text-xs text-muted-foreground">
+                  共匹配 {activeToolsList.length} 个工具
+                </span>
               </div>
 
-              <div className="border-t border-border-subtle pt-4 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-0">
-                {!selectedTool ? (
-                  <div className="flex h-full min-h-[180px] flex-col items-center justify-center text-center text-xs text-muted-foreground">
-                    <Terminal className="mb-2 h-5 w-5 opacity-50" />
-                    在左侧选择一个工具查看入参并在线调用调试
-                  </div>
-                ) : (
-                  <form onSubmit={handleCallTool} className="space-y-3">
-                    <div>
-                      <div className="font-mono text-xs font-semibold text-foreground">
-                        {selectedTool.name}
+              {testingId === activeToolsConn.id ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  正在连接 {activeToolsConn.name} 并拉取工具清单…
+                </div>
+              ) : testResults[activeToolsConn.id] && !testResults[activeToolsConn.id].ok ? (
+                <div className="rounded-lg border border-danger-border bg-danger-soft px-4 py-3 text-xs text-danger">
+                  {testResults[activeToolsConn.id].diagnostic?.hint ||
+                    testResults[activeToolsConn.id].detail ||
+                    "无法获取工具列表"}
+                </div>
+              ) : (
+                <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden lg:grid-cols-[minmax(0,1fr)_380px]">
+                  <div className="max-h-[55vh] divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle">
+                    {activeToolsList.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-muted-foreground">
+                        暂无匹配的工具。
                       </div>
-                      {selectedTool.description && (
-                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                          {selectedTool.description}
-                        </p>
-                      )}
-                    </div>
-                    <div className="space-y-1">
-                      <label className="text-xs font-medium text-foreground-secondary">
-                        调用参数（JSON）
-                      </label>
-                      <textarea
-                        rows={4}
-                        value={toolArgsText}
-                        onChange={(e) => setToolArgsText(e.target.value)}
-                        className="w-full rounded-lg border border-border bg-surface p-2.5 font-mono text-xs outline-none focus:border-foreground"
-                      />
-                    </div>
-                    <Button
-                      type="submit"
-                      size="sm"
-                      disabled={toolCallBusy || !activeToolsConn.enabled}
-                    >
-                      <Play className="h-3 w-3" />
-                      {toolCallBusy ? "调用中…" : "执行工具调用"}
-                    </Button>
-                    {toolCallOutput && (
-                      <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
-                        {toolCallOutput}
-                      </pre>
+                    ) : (
+                      activeToolsList.map((tool) => (
+                        <button
+                          key={tool.name}
+                          type="button"
+                          onClick={() => {
+                            setSelectedTool(tool);
+                            setToolArgsText("{}");
+                            setToolCallOutput(null);
+                          }}
+                          className={cn(
+                            "flex w-full flex-col items-start gap-1 px-3.5 py-3 text-left transition-colors cursor-pointer",
+                            selectedTool?.name === tool.name
+                              ? "bg-surface-subtle"
+                              : "hover:bg-surface-hover/50",
+                          )}
+                        >
+                          <span className="font-mono text-xs font-semibold text-foreground">
+                            {tool.name}
+                          </span>
+                          {tool.description && (
+                            <span className="line-clamp-2 text-xs text-muted-foreground">
+                              {tool.description}
+                            </span>
+                          )}
+                        </button>
+                      ))
                     )}
-                  </form>
-                )}
-              </div>
+                  </div>
+
+                  <div className="max-h-[55vh] overflow-y-auto border-t border-border-subtle pt-4 lg:border-l lg:border-t-0 lg:pl-5 lg:pt-0">
+                    {!selectedTool ? (
+                      <div className="flex h-full min-h-[200px] flex-col items-center justify-center text-center text-xs text-muted-foreground">
+                        <Terminal className="mb-2 h-5 w-5 opacity-50" />
+                        在左侧选择一个工具查看入参并在线调用调试
+                      </div>
+                    ) : (
+                      <form onSubmit={handleCallTool} className="space-y-3">
+                        <div>
+                          <div className="font-mono text-xs font-semibold text-foreground">
+                            {selectedTool.name}
+                          </div>
+                          {selectedTool.description && (
+                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                              {selectedTool.description}
+                            </p>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-xs font-medium text-foreground-secondary">
+                            调用参数（JSON）
+                          </label>
+                          <textarea
+                            rows={4}
+                            value={toolArgsText}
+                            onChange={(e) => setToolArgsText(e.target.value)}
+                            className="w-full rounded-lg border border-border bg-surface p-2.5 font-mono text-xs outline-none focus:border-foreground"
+                          />
+                        </div>
+                        <Button
+                          type="submit"
+                          size="sm"
+                          disabled={toolCallBusy || !activeToolsConn.enabled}
+                        >
+                          <Play className="h-3 w-3" />
+                          {toolCallBusy ? "调用中…" : "执行工具调用"}
+                        </Button>
+                        {toolCallOutput && (
+                          <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+                            {toolCallOutput}
+                          </pre>
+                        )}
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
-        </section>
-      )}
+        </DialogContent>
+      </Dialog>
 
       {/* Create / Edit MCP Dialog */}
       <Dialog open={modalOpen} onOpenChange={setModalOpen}>

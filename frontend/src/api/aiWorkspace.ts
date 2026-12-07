@@ -90,20 +90,38 @@ export interface RagChatResponse {
 export const aiWorkspaceApi = {
   // Chat Assistant
   listSessions: async (): Promise<ChatSession[]> => {
-    const res = await apiFetch<ChatSession[] | { sessions: ChatSession[] }>("/chat/sessions");
-    return Array.isArray(res) ? res : res?.sessions ?? [];
+    const res = await apiFetch<Array<Record<string, unknown>> | { sessions: Array<Record<string, unknown>> }>("/chat/sessions");
+    const raw = Array.isArray(res) ? res : res?.sessions ?? [];
+    return raw.map((item) => ({
+      conversation_id: String(item.id ?? item.conversation_id ?? ""),
+      title: String(item.title ?? "未命名会话"),
+      updated_at: item.updated_at ? String(item.updated_at) : undefined,
+      message_count: typeof item.message_count === "number" ? item.message_count : undefined,
+    }));
   },
   searchSessions: async (q: string): Promise<ChatSession[]> => {
-    const res = await apiFetch<ChatSession[] | { sessions: ChatSession[] }>(
+    const res = await apiFetch<Array<Record<string, unknown>> | { sessions: Array<Record<string, unknown>> }>(
       `/chat/sessions/search?q=${encodeURIComponent(q)}`,
     );
-    return Array.isArray(res) ? res : res?.sessions ?? [];
+    const raw = Array.isArray(res) ? res : res?.sessions ?? [];
+    return raw.map((item) => ({
+      conversation_id: String(item.id ?? item.conversation_id ?? ""),
+      title: String(item.title ?? "未命名会话"),
+      updated_at: item.updated_at ? String(item.updated_at) : undefined,
+      message_count: typeof item.message_count === "number" ? item.message_count : undefined,
+    }));
   },
   getHistory: async (conversationId: string): Promise<ChatMessage[]> => {
-    const res = await apiFetch<ChatMessage[] | { messages: ChatMessage[] }>(
+    const res = await apiFetch<Array<Record<string, unknown>> | { messages: Array<Record<string, unknown>> }>(
       `/chat/history?conversation_id=${encodeURIComponent(conversationId)}`,
     );
-    return Array.isArray(res) ? res : res?.messages ?? [];
+    const raw = Array.isArray(res) ? res : res?.messages ?? [];
+    return raw.map((m) => ({
+      id: typeof m.id === "number" ? m.id : undefined,
+      role: (m.role === "user" || m.role === "assistant" || m.role === "system" ? m.role : "assistant") as ChatMessage["role"],
+      content: String(m.content ?? m.answer ?? m.text ?? ""),
+      created_at: m.created_at ? String(m.created_at) : undefined,
+    }));
   },
   sendChat: (payload: {
     message: string;
@@ -114,6 +132,7 @@ export const aiWorkspaceApi = {
   }) =>
     apiFetch<{
       conversation_id: string;
+      answer?: string;
       reply?: string;
       message?: string;
       content?: string;

@@ -103,7 +103,7 @@ export function AssistantPage() {
       if (res.conversation_id && res.conversation_id !== activeId) {
         setActiveId(res.conversation_id);
       }
-      const reply = res.reply ?? res.content ?? res.message ?? "";
+      const reply = res.answer ?? res.reply ?? res.content ?? res.message ?? "";
       if (reply) {
         setMessages((prev) => [...prev, { role: "assistant", content: reply }]);
       }

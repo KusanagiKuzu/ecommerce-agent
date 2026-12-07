@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { getStoredUser } from "@/api/client";
 import { ComingSoonBridge } from "@/pages/ComingSoonBridge";
+import { CompetitorsPage } from "@/pages/CompetitorsPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { OverviewPage } from "@/pages/OverviewPage";
 
@@ -43,12 +44,7 @@ export function App() {
             path="/competitors"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="市场商品动态"
-                  phase="Phase 3"
-                  description="该模块将在 Phase 3 按 Square + Klaviyo 商用数据表结构迁移至 React + TanStack Table，当前可一键进入旧版工作台正常使用全部竞品监控功能。"
-                  legacyHref="/legacy#product-dynamics"
-                />
+                <CompetitorsPage />
               </RequireAuth>
             }
           />

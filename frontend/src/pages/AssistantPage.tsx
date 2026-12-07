@@ -2,18 +2,28 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUp,
+  Check,
+  Copy,
   Download,
   MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
   Paperclip,
+  Pencil,
   Plus,
   Printer,
+  RotateCcw,
   Search,
   Sparkles,
+  Square,
   Trash2,
+  Undo2,
+  X,
 } from "lucide-react";
 import { aiWorkspaceApi, type ChatMessage } from "@/api/aiWorkspace";
 import { competitorsApi } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
+import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import {
@@ -32,6 +42,8 @@ const STARTER_PROMPTS = [
   "记住：汇报财务数据时优先给出保本 ROI 与毛利率区间",
 ];
 
+const RAIL_WIDTH_KEY = "assistant_rail_width";
+
 export function AssistantPage() {
   const qc = useQueryClient();
   const [activeId, setActiveId] = React.useState<string | null>(null);
@@ -43,7 +55,64 @@ export function AssistantPage() {
   const [reportDate, setReportDate] = React.useState("__none__");
   const [watchId, setWatchId] = React.useState("__none__");
   const [errorMsg, setErrorMsg] = React.useState<string | null>(null);
+
+  // Streaming state
+  const [streaming, setStreaming] = React.useState(false);
+  const [streamStatus, setStreamStatus] = React.useState<string | null>(null);
+  const abortRef = React.useRef<AbortController | null>(null);
+  const activeConvRef = React.useRef<string | null>(null);
+
+  // Resizable & collapsible session rail (Claude style)
+  const [railOpen, setRailOpen] = React.useState(true);
+  const [railWidth, setRailWidth] = React.useState(() => {
+    try {
+      const saved = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+      if (saved >= 200 && saved <= 420) return saved;
+    } catch {
+      // ignore
+    }
+    return 256;
+  });
+  const draggingRef = React.useRef(false);
+
+  // Inline editing & rename state
+  const [editingMsgIdx, setEditingMsgIdx] = React.useState<number | null>(null);
+  const [editingText, setEditingText] = React.useState("");
+  const [renamingId, setRenamingId] = React.useState<string | null>(null);
+  const [renameText, setRenameText] = React.useState("");
+  const [copiedIdx, setCopiedIdx] = React.useState<number | null>(null);
+
   const scrollEndRef = React.useRef<HTMLDivElement | null>(null);
+
+  React.useEffect(() => {
+    activeConvRef.current = activeId;
+  }, [activeId]);
+
+  React.useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      if (!draggingRef.current) return;
+      // Offset by the 220px global sidebar + 28px padding on desktop
+      const next = Math.min(420, Math.max(200, e.clientX - 240));
+      setRailWidth(next);
+    };
+    const onUp = () => {
+      if (!draggingRef.current) return;
+      draggingRef.current = false;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      try {
+        localStorage.setItem(RAIL_WIDTH_KEY, String(railWidth));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [railWidth]);
 
   const statusQuery = useQuery({
     queryKey: ["system-status"],
@@ -72,50 +141,174 @@ export function AssistantPage() {
   const historyQuery = useQuery({
     queryKey: ["chat-history", activeId],
     queryFn: () => aiWorkspaceApi.getHistory(activeId!),
-    enabled: Boolean(activeId),
+    enabled: Boolean(activeId) && !streaming,
   });
 
   React.useEffect(() => {
-    if (historyQuery.data) {
+    if (historyQuery.data && !streaming) {
       setMessages(historyQuery.data);
     }
-  }, [historyQuery.data]);
+  }, [historyQuery.data, streaming]);
 
   React.useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length]);
+  }, [messages.length, streaming]);
 
-  const sendMutation = useMutation({
-    mutationFn: (text: string) =>
-      aiWorkspaceApi.sendChat({
-        message: text,
-        conversation_id: activeId,
-        materials: materials.trim() || undefined,
-        report_date: reportDate === "__none__" ? null : reportDate,
-        watch_id: watchId === "__none__" ? null : Number(watchId),
-      }),
-    onMutate: (text) => {
-      setErrorMsg(null);
-      setMessages((prev) => [...prev, { role: "user", content: text }]);
-      setInput("");
-    },
-    onSuccess: (res) => {
-      if (res.conversation_id && res.conversation_id !== activeId) {
-        setActiveId(res.conversation_id);
+  const sendMessage = async (text: string, overrideConvId?: string | null) => {
+    const trimmed = text.trim();
+    if (!trimmed || streaming) return;
+
+    const targetConvId = overrideConvId !== undefined ? overrideConvId : activeId;
+    setErrorMsg(null);
+    setStreaming(true);
+    setStreamStatus("正在思考与检索数据…");
+    setInput("");
+
+    // Append user bubble + empty assistant placeholder for live token streaming
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: trimmed },
+      { role: "assistant", content: "" },
+    ]);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    let resolvedConvId = targetConvId;
+    let receivedTokens = false;
+
+    try {
+      await aiWorkspaceApi.streamChat(
+        {
+          message: trimmed,
+          conversation_id: targetConvId,
+          materials: materials.trim() || undefined,
+          report_date: reportDate === "__none__" ? null : reportDate,
+          watch_id: watchId === "__none__" ? null : Number(watchId),
+        },
+        {
+          onMeta: (convId) => {
+            resolvedConvId = convId;
+            activeConvRef.current = convId;
+            setActiveId(convId);
+          },
+          onStatus: (statusText) => {
+            if (statusText) setStreamStatus(statusText);
+          },
+          onToken: (delta) => {
+            receivedTokens = true;
+            setStreamStatus(null);
+            setMessages((prev) => {
+              const next = [...prev];
+              const last = next[next.length - 1];
+              if (last && last.role === "assistant") {
+                next[next.length - 1] = { ...last, content: last.content + delta };
+              }
+              return next;
+            });
+          },
+          onResult: (data) => {
+            const finalAnswer = String(data.answer ?? data.reply ?? "");
+            if (finalAnswer && !receivedTokens) {
+              setMessages((prev) => {
+                const next = [...prev];
+                const last = next[next.length - 1];
+                if (last && last.role === "assistant") {
+                  next[next.length - 1] = { ...last, content: finalAnswer };
+                }
+                return next;
+              });
+            }
+          },
+          onStopped: () => {
+            setStreamStatus("已停止生成");
+          },
+          onError: (msg) => {
+            setErrorMsg(msg);
+          },
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      if ((err as { name?: string })?.name !== "AbortError") {
+        setErrorMsg(err instanceof Error ? err.message : "发送失败，请检查模型配置");
       }
-      const reply = res.answer ?? res.reply ?? res.content ?? res.message ?? "";
-      if (reply) {
-        setMessages((prev) => [...prev, { role: "assistant", content: reply }]);
-      }
+    } finally {
+      setStreaming(false);
+      setStreamStatus(null);
+      abortRef.current = null;
       qc.invalidateQueries({ queryKey: ["chat-sessions"] });
-      if (res.conversation_id) {
-        qc.invalidateQueries({ queryKey: ["chat-history", res.conversation_id] });
+      if (resolvedConvId) {
+        qc.invalidateQueries({ queryKey: ["chat-history", resolvedConvId] });
       }
-    },
-    onError: (err) => {
-      setErrorMsg(err instanceof Error ? err.message : "发送失败，请检查模型配置");
-    },
-  });
+    }
+  };
+
+  const handleStop = async () => {
+    const convId = activeConvRef.current;
+    abortRef.current?.abort();
+    if (convId) {
+      try {
+        await aiWorkspaceApi.stopSession(convId);
+      } catch {
+        // ignore
+      }
+    }
+    setStreaming(false);
+    setStreamStatus(null);
+    if (convId) {
+      qc.invalidateQueries({ queryKey: ["chat-history", convId] });
+    }
+  };
+
+  const handleEditAndResend = async (msg: ChatMessage, idx: number) => {
+    const newText = editingText.trim();
+    if (!newText || streaming) return;
+    setEditingMsgIdx(null);
+    if (activeId && msg.id) {
+      try {
+        await aiWorkspaceApi.truncateSession(activeId, msg.id, true);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "截断历史失败");
+        return;
+      }
+    }
+    setMessages((prev) => prev.slice(0, idx));
+    await sendMessage(newText, activeId);
+  };
+
+  const handleWithdraw = async (msg: ChatMessage, idx: number) => {
+    if (streaming) return;
+    if (msg.id) {
+      try {
+        await aiWorkspaceApi.withdrawMessage(msg.id);
+        if (activeId) {
+          qc.invalidateQueries({ queryKey: ["chat-history", activeId] });
+          qc.invalidateQueries({ queryKey: ["chat-sessions"] });
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "撤回失败");
+      }
+    } else {
+      setMessages((prev) => prev.slice(0, idx));
+    }
+  };
+
+  const handleRegenerate = async (assistantIdx: number) => {
+    if (streaming) return;
+    const prevUser = messages[assistantIdx - 1];
+    if (!prevUser || prevUser.role !== "user") return;
+    if (activeId && prevUser.id) {
+      try {
+        await aiWorkspaceApi.truncateSession(activeId, prevUser.id, true);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : "重新生成失败");
+        return;
+      }
+    }
+    setMessages((prev) => prev.slice(0, assistantIdx - 1));
+    await sendMessage(prevUser.content, activeId);
+  };
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => aiWorkspaceApi.deleteSession(id),
@@ -128,11 +321,19 @@ export function AssistantPage() {
     },
   });
 
-  const handleSubmit = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const trimmed = input.trim();
-    if (!trimmed || sendMutation.isPending) return;
-    sendMutation.mutate(trimmed);
+  const renameMutation = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) =>
+      aiWorkspaceApi.renameSession(id, title),
+    onSuccess: () => {
+      setRenamingId(null);
+      qc.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+  });
+
+  const copyText = async (text: string, idx: number) => {
+    await navigator.clipboard.writeText(text);
+    setCopiedIdx(idx);
+    setTimeout(() => setCopiedIdx(null), 1500);
   };
 
   const sessions = sessionsQuery.data ?? [];
@@ -143,7 +344,20 @@ export function AssistantPage() {
       status={statusQuery.data}
       headerRight={
         <>
-          <span className="hidden items-center gap-1.5 text-xs text-muted-foreground sm:inline-flex">
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setRailOpen((v) => !v)}
+            title={railOpen ? "收起会话历史栏" : "展开会话历史栏"}
+          >
+            {railOpen ? (
+              <PanelLeftClose className="h-4 w-4" />
+            ) : (
+              <PanelLeftOpen className="h-4 w-4" />
+            )}
+            <span className="hidden sm:inline">{railOpen ? "收起历史" : "会话历史"}</span>
+          </Button>
+          <span className="hidden items-center gap-1.5 text-xs text-muted-foreground md:inline-flex">
             <i
               className={cn(
                 "h-1.5 w-1.5 rounded-full",
@@ -168,6 +382,7 @@ export function AssistantPage() {
           <Button
             size="sm"
             onClick={() => {
+              if (streaming) handleStop();
               setActiveId(null);
               setMessages([]);
               setErrorMsg(null);
@@ -179,80 +394,166 @@ export function AssistantPage() {
         </>
       }
     >
-      <div className="grid h-[calc(100vh-116px)] grid-cols-1 gap-6 lg:grid-cols-[248px_minmax(0,1fr)]">
-        {/* Left Session History Rail (Braintrust / Intercom style) */}
-        <aside className="no-print hidden flex-col border-r border-border-subtle pr-4 lg:flex">
-          <div className="relative mb-3">
-            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
-            <input
-              type="search"
-              value={sessionSearch}
-              onChange={(e) => setSessionSearch(e.target.value)}
-              placeholder="搜索会话…"
-              className="h-8 w-full rounded-lg border border-border-subtle bg-surface-subtle/50 pl-8 pr-2.5 text-xs outline-none focus:border-border-strong focus:bg-surface"
-            />
-          </div>
-
-          <div className="flex-1 space-y-0.5 overflow-y-auto">
-            {sessions.length === 0 ? (
-              <div className="px-2 py-8 text-center text-xs text-muted-foreground">
-                暂无历史会话
+      <div className="flex h-[calc(100vh-116px)] min-h-0">
+        {/* Collapsible + Draggable Resizable Session History Rail (Claude style) */}
+        {railOpen && (
+          <>
+            <aside
+              style={{ width: `${railWidth}px` }}
+              className="no-print hidden shrink-0 flex-col pr-3 lg:flex"
+            >
+              <div className="relative mb-3">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={sessionSearch}
+                  onChange={(e) => setSessionSearch(e.target.value)}
+                  placeholder="搜索历史会话…"
+                  className="h-8 w-full rounded-lg border border-border-subtle bg-surface-subtle/50 pl-8 pr-2.5 text-xs outline-none focus:border-border-strong focus:bg-surface"
+                />
               </div>
-            ) : (
-              sessions.map((s) => (
-                <div
-                  key={s.conversation_id}
-                  className={cn(
-                    "group flex items-center justify-between gap-1 rounded-lg px-2.5 py-2 text-xs transition-colors cursor-pointer",
-                    activeId === s.conversation_id
-                      ? "bg-surface-subtle font-medium text-foreground"
-                      : "text-muted-foreground hover:bg-surface-hover/60 hover:text-foreground",
-                  )}
-                  onClick={() => setActiveId(s.conversation_id)}
-                >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-60" />
-                    <span className="truncate">{s.title || "未命名会话"}</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      deleteMutation.mutate(s.conversation_id);
-                    }}
-                    className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-muted-foreground hover:text-danger cursor-pointer"
-                    title="删除会话"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                  </button>
-                </div>
-              ))
-            )}
-          </div>
-        </aside>
 
-        {/* Main Centered Conversation Stream (Braintrust / Slite style) */}
-        <section className="flex min-h-0 flex-col">
-          <div className="flex-1 overflow-y-auto px-1">
+              <div className="flex-1 space-y-0.5 overflow-y-auto">
+                {sessions.length === 0 ? (
+                  <div className="px-2 py-8 text-center text-xs text-muted-foreground">
+                    暂无历史会话
+                  </div>
+                ) : (
+                  sessions.map((s) => (
+                    <div
+                      key={s.conversation_id}
+                      className={cn(
+                        "group flex items-center justify-between gap-1 rounded-lg px-2.5 py-2 text-xs transition-colors cursor-pointer",
+                        activeId === s.conversation_id
+                          ? "bg-surface-subtle font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-surface-hover/60 hover:text-foreground",
+                      )}
+                      onClick={() => {
+                        if (renamingId === s.conversation_id) return;
+                        if (streaming) handleStop();
+                        setEditingMsgIdx(null);
+                        setErrorMsg(null);
+                        setActiveId(s.conversation_id);
+                      }}
+                    >
+                      {renamingId === s.conversation_id ? (
+                        <form
+                          className="flex flex-1 items-center gap-1"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (renameText.trim()) {
+                              renameMutation.mutate({
+                                id: s.conversation_id,
+                                title: renameText.trim(),
+                              });
+                            }
+                          }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            autoFocus
+                            value={renameText}
+                            onChange={(e) => setRenameText(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setRenamingId(null);
+                            }}
+                            className="h-6 flex-1 rounded border border-border-strong bg-surface px-1.5 text-xs text-foreground outline-none"
+                          />
+                          <button
+                            type="submit"
+                            className="p-0.5 text-success cursor-pointer"
+                            title="保存"
+                          >
+                            <Check className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRenamingId(null)}
+                            className="p-0.5 text-muted-foreground cursor-pointer"
+                            title="取消"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </form>
+                      ) : (
+                        <>
+                          <span className="flex items-center gap-2 min-w-0">
+                            <MessageSquare className="h-3.5 w-3.5 shrink-0 opacity-60" />
+                            <span className="truncate">{s.title || "未命名会话"}</span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-0.5 opacity-0 group-hover:opacity-100">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenamingId(s.conversation_id);
+                                setRenameText(s.title || "");
+                              }}
+                              className="rounded p-0.5 text-muted-foreground hover:text-foreground cursor-pointer"
+                              title="重命名"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                deleteMutation.mutate(s.conversation_id);
+                              }}
+                              className="rounded p-0.5 text-muted-foreground hover:text-danger cursor-pointer"
+                              title="删除会话"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </aside>
+
+            {/* Draggable Resize Handle */}
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整会话栏宽度"
+              onMouseDown={() => {
+                draggingRef.current = true;
+                document.body.style.cursor = "col-resize";
+                document.body.style.userSelect = "none";
+              }}
+              className="no-print hidden w-2 shrink-0 cursor-col-resize items-center justify-center group lg:flex"
+              title="左右拖动调整宽度"
+            >
+              <div className="h-full w-px bg-border-subtle transition-colors group-hover:w-[2px] group-hover:bg-foreground/30" />
+            </div>
+          </>
+        )}
+
+        {/* Main Centered Conversation Canvas (Claude style) */}
+        <section className="flex min-w-0 flex-1 flex-col lg:pl-4">
+          <div className="flex-1 overflow-y-auto px-2">
             {messages.length === 0 ? (
-              <div className="mx-auto flex h-full max-w-[660px] flex-col justify-center py-8">
-                <div className="mb-2 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-surface-subtle text-foreground">
+              <div className="mx-auto flex h-full max-w-[680px] flex-col justify-center py-8">
+                <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-surface-subtle text-foreground">
                   <Sparkles className="h-4 w-4" />
                 </div>
-                <h2 className="text-xl font-semibold tracking-tight text-foreground">
+                <h2 className="text-[22px] font-semibold tracking-tight text-foreground">
                   需要我协助分析哪项经营数据？
                 </h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  支持挂载日报日期、关注商品与业务资料；输入「记住：…」可保存长期运营偏好。
+                <p className="mt-1.5 text-xs text-muted-foreground">
+                  支持实时流式输出与随时暂停、消息编辑重发与撤回、挂载日报/竞品上下文；输入「记住：…」可保存长期偏好。
                 </p>
 
-                <div className="mt-6 grid gap-2 sm:grid-cols-2">
+                <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
                   {STARTER_PROMPTS.map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
-                      onClick={() => sendMutation.mutate(prompt)}
-                      className="rounded-lg border border-border-subtle bg-surface px-3.5 py-3 text-left text-xs leading-relaxed text-foreground-secondary transition-colors hover:border-border-strong hover:bg-surface-subtle/50 hover:text-foreground cursor-pointer"
+                      onClick={() => sendMessage(prompt)}
+                      className="rounded-xl border border-border-subtle bg-surface px-4 py-3 text-left text-xs leading-relaxed text-foreground-secondary transition-colors hover:border-border-strong hover:bg-surface-subtle/50 hover:text-foreground cursor-pointer"
                     >
                       {prompt}
                     </button>
@@ -260,47 +561,151 @@ export function AssistantPage() {
                 </div>
               </div>
             ) : (
-              <div className="mx-auto max-w-[740px] space-y-6 py-4">
+              <div className="mx-auto max-w-[760px] space-y-6 py-4">
                 {messages.map((m, idx) => (
                   <div
                     key={m.id ?? idx}
                     className={cn(
-                      "flex flex-col",
+                      "group flex flex-col",
                       m.role === "user" ? "items-end" : "items-start",
                     )}
                   >
                     {m.role === "user" ? (
-                      <div className="max-w-[82%] rounded-2xl bg-surface-subtle px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground whitespace-pre-wrap">
-                        {m.content}
-                      </div>
+                      editingMsgIdx === idx ? (
+                        <div className="w-full max-w-[85%] rounded-xl border border-border-strong bg-surface p-3 space-y-2.5">
+                          <textarea
+                            rows={3}
+                            autoFocus
+                            value={editingText}
+                            onChange={(e) => setEditingText(e.target.value)}
+                            className="w-full resize-none bg-transparent text-sm text-foreground outline-none"
+                          />
+                          <div className="flex justify-end gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setEditingMsgIdx(null)}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              size="sm"
+                              onClick={() => handleEditAndResend(m, idx)}
+                            >
+                              保存并重发
+                            </Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="max-w-[82%] rounded-2xl bg-surface-subtle px-4 py-2.5 text-[14px] leading-relaxed text-foreground whitespace-pre-wrap">
+                            {m.content}
+                          </div>
+                          <div className="no-print mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                            <button
+                              type="button"
+                              disabled={streaming}
+                              onClick={() => {
+                                setEditingMsgIdx(idx);
+                                setEditingText(m.content);
+                              }}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                            >
+                              <Pencil className="h-3 w-3" />
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              disabled={streaming}
+                              onClick={() => handleWithdraw(m, idx)}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-danger-soft hover:text-danger cursor-pointer"
+                            >
+                              <Undo2 className="h-3 w-3" />
+                              撤回
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => copyText(m.content, idx)}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                            >
+                              {copiedIdx === idx ? (
+                                <Check className="h-3 w-3 text-success" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedIdx === idx ? "已复制" : "复制"}
+                            </button>
+                          </div>
+                        </>
+                      )
                     ) : (
-                      <div className="w-full text-[13.5px] leading-7 text-foreground whitespace-pre-wrap">
-                        {m.content}
+                      <div className="w-full">
+                        {m.content ? (
+                          <MarkdownContent content={m.content} />
+                        ) : (
+                          streaming &&
+                          idx === messages.length - 1 && (
+                            <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                              <span className="h-2 w-2 rounded-full bg-foreground/60 animate-ping" />
+                              {streamStatus || "正在生成回复…"}
+                            </div>
+                          )
+                        )}
+                        {m.content && (!streaming || idx < messages.length - 1) && (
+                          <div className="no-print mt-2 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                            <button
+                              type="button"
+                              onClick={() => copyText(m.content, idx)}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                            >
+                              {copiedIdx === idx ? (
+                                <Check className="h-3 w-3 text-success" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              {copiedIdx === idx ? "已复制" : "复制"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={streaming}
+                              onClick={() => handleRegenerate(idx)}
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              重新生成
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 ))}
-                {sendMutation.isPending && (
-                  <div className="text-xs text-muted-foreground animate-pulse">
-                    正在调用运营 Agent 分析数据…
-                  </div>
-                )}
                 <div ref={scrollEndRef} />
               </div>
             )}
           </div>
 
-          {/* Slite-style Rich Bottom Composer */}
-          <div className="no-print mx-auto w-full max-w-[740px] pt-3">
+          {/* Claude-style Rich Bottom Composer with Streaming Stop Button */}
+          <div className="no-print mx-auto w-full max-w-[760px] pt-3">
             {errorMsg && (
-              <div className="mb-2 rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
-                {errorMsg}
+              <div className="mb-2 flex items-center justify-between rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
+                <span>{errorMsg}</span>
+                <button
+                  type="button"
+                  onClick={() => setErrorMsg(null)}
+                  className="opacity-70 hover:opacity-100 cursor-pointer"
+                >
+                  关闭
+                </button>
               </div>
             )}
 
             <form
-              onSubmit={handleSubmit}
-              className="rounded-xl border border-border bg-surface shadow-[0_2px_10px_rgba(0,0,0,0.03)] focus-within:border-border-strong"
+              onSubmit={(e) => {
+                e.preventDefault();
+                sendMessage(input);
+              }}
+              className="rounded-2xl border border-border bg-surface shadow-[0_2px_12px_rgba(0,0,0,0.04)] focus-within:border-border-strong"
             >
               <textarea
                 rows={2}
@@ -309,11 +714,11 @@ export function AssistantPage() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
-                    handleSubmit();
+                    sendMessage(input);
                   }
                 }}
-                placeholder="输入运营问题，Enter 发送，Shift + Enter 换行…"
-                className="w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[13.5px] text-foreground outline-none placeholder:text-muted-foreground"
+                placeholder="向电商运营 Agent 提问，Enter 发送，Shift + Enter 换行…"
+                className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] text-foreground outline-none placeholder:text-muted-foreground"
               />
 
               {showContext && (
@@ -357,28 +762,49 @@ export function AssistantPage() {
               )}
 
               <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowContext((v) => !v)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs transition-colors cursor-pointer",
-                    showContext || reportDate !== "__none__" || watchId !== "__none__" || materials
-                      ? "bg-surface-subtle font-medium text-foreground"
-                      : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowContext((v) => !v)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-colors cursor-pointer",
+                      showContext || reportDate !== "__none__" || watchId !== "__none__" || materials
+                        ? "bg-surface-subtle font-medium text-foreground"
+                        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                    )}
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                    附加上下文
+                  </button>
+                  {streaming && streamStatus && (
+                    <span className="text-[11.5px] text-muted-foreground">
+                      {streamStatus}
+                    </span>
                   )}
-                >
-                  <Paperclip className="h-3.5 w-3.5" />
-                  附加上下文
-                </button>
-                <Button
-                  type="submit"
-                  size="icon"
-                  disabled={!input.trim() || sendMutation.isPending}
-                  className="h-7 w-7 rounded-lg"
-                  aria-label="发送"
-                >
-                  <ArrowUp className="h-4 w-4" />
-                </Button>
+                </div>
+
+                {streaming ? (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    size="sm"
+                    onClick={handleStop}
+                    className="h-7 rounded-lg px-2.5 text-xs"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    停止生成
+                  </Button>
+                ) : (
+                  <Button
+                    type="submit"
+                    size="icon"
+                    disabled={!input.trim()}
+                    className="h-7 w-7 rounded-lg"
+                    aria-label="发送"
+                  >
+                    <ArrowUp className="h-4 w-4" />
+                  </Button>
+                )}
               </div>
             </form>
           </div>

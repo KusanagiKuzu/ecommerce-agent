@@ -1,4 +1,4 @@
-import { apiFetch, downloadWithAuth } from "./client";
+import { apiFetch, downloadWithAuth, getToken } from "./client";
 
 export interface ChatSession {
   conversation_id: string;
@@ -144,6 +144,134 @@ export const aiWorkspaceApi = {
     apiFetch<void>(`/chat/sessions/${encodeURIComponent(conversationId)}`, {
       method: "DELETE",
     }),
+  renameSession: (conversationId: string, title: string) =>
+    apiFetch<ChatSession>(`/chat/sessions/${encodeURIComponent(conversationId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
+  stopSession: (conversationId: string) =>
+    apiFetch<{ ok: boolean; stopped: boolean }>(
+      `/chat/sessions/${encodeURIComponent(conversationId)}/stop`,
+      { method: "POST" },
+    ),
+  truncateSession: (conversationId: string, messageId: number, inclusive = true) =>
+    apiFetch<Record<string, unknown>>(
+      `/chat/sessions/${encodeURIComponent(conversationId)}/truncate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ message_id: messageId, inclusive }),
+      },
+    ),
+  withdrawMessage: (messageId: number) =>
+    apiFetch<Record<string, unknown>>(`/chat/messages/${messageId}`, {
+      method: "DELETE",
+    }),
+  streamChat: async (
+    payload: {
+      message: string;
+      conversation_id?: string | null;
+      materials?: string;
+      report_date?: string | null;
+      watch_id?: number | null;
+    },
+    handlers: {
+      onMeta?: (convId: string) => void;
+      onStatus?: (text: string) => void;
+      onToken?: (delta: string) => void;
+      onResult?: (data: Record<string, unknown>) => void;
+      onStopped?: () => void;
+      onError?: (message: string) => void;
+      onDone?: () => void;
+    },
+    signal?: AbortSignal,
+  ) => {
+    const token = getToken();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+
+    const res = await fetch("/chat", {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+      signal,
+    });
+
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      const detail =
+        typeof data?.detail === "string" ? data.detail : `请求失败 (${res.status})`;
+      throw new Error(detail);
+    }
+
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.includes("text/event-stream") || !res.body) {
+      const json = (await res.json()) as Record<string, unknown>;
+      if (typeof json.conversation_id === "string") {
+        handlers.onMeta?.(json.conversation_id);
+      }
+      const answer = String(json.answer ?? json.reply ?? json.content ?? "");
+      if (answer) handlers.onToken?.(answer);
+      handlers.onResult?.(json);
+      handlers.onDone?.();
+      return;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const dispatchBlock = (block: string) => {
+      let eventType = "message";
+      const dataLines: string[] = [];
+      for (const rawLine of block.split(/\r?\n/)) {
+        if (rawLine.startsWith("event:")) {
+          eventType = rawLine.slice(6).trim();
+        } else if (rawLine.startsWith("data:")) {
+          dataLines.push(rawLine.slice(5).trimStart());
+        }
+      }
+      if (!dataLines.length) return;
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = JSON.parse(dataLines.join("\n"));
+      } catch {
+        return;
+      }
+      const kind = String(parsed.type ?? eventType);
+      if (typeof parsed.conversation_id === "string") {
+        handlers.onMeta?.(parsed.conversation_id);
+      }
+      if (kind === "token" && typeof parsed.content === "string") {
+        handlers.onToken?.(parsed.content);
+      } else if (kind === "result") {
+        handlers.onResult?.(parsed);
+      } else if (kind === "stopped") {
+        handlers.onStopped?.();
+      } else if (kind === "error") {
+        handlers.onError?.(String(parsed.content ?? parsed.message ?? "生成出错"));
+      } else if (kind === "done") {
+        handlers.onDone?.();
+      } else if (typeof parsed.content === "string" || typeof parsed.message === "string") {
+        handlers.onStatus?.(String(parsed.content ?? parsed.message));
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? "";
+      for (const part of parts) {
+        if (part.trim()) dispatchBlock(part);
+      }
+    }
+    if (buffer.trim()) dispatchBlock(buffer);
+    handlers.onDone?.();
+  },
   exportSessionMarkdown: (conversationId: string) =>
     downloadWithAuth(
       `/chat/sessions/${encodeURIComponent(conversationId)}/export`,

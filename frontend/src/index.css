@@ -3,82 +3,77 @@
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 :root {
-  --canvas: #f8fafc;
+  --canvas: #ffffff;
+  --sidebar: #fafafa;
   --surface: #ffffff;
-  --surface-subtle: #f1f5f9;
-  --surface-hover: #f1f5f9;
-  --foreground: #0f172a;
-  --foreground-secondary: #475569;
-  --muted-foreground: #64748b;
-  --border: #e2e8f0;
-  --border-subtle: #edf2f7;
-  --border-strong: #cbd5e1;
+  --surface-subtle: #f4f4f5;
+  --surface-hover: #f4f4f5;
+  --foreground: #09090b;
+  --foreground-secondary: #3f3f46;
+  --muted-foreground: #71717a;
+  --border: #e4e4e7;
+  --border-subtle: #f1f1f4;
+  --border-strong: #d4d4d8;
 
-  --primary: #2357c5;
-  --primary-hover: #1a449f;
-  --primary-soft: #eff6ff;
-  --primary-border: #bfdbfe;
+  /* Architectural monochrome primary (Mercury / Linear / Vercel craft) */
+  --primary: #18181b;
+  --primary-hover: #27272a;
+  --primary-soft: #f4f4f5;
+  --primary-border: #e4e4e7;
   --primary-foreground: #ffffff;
 
-  --success: #15803d;
-  --success-soft: #f0fdf4;
-  --success-border: #bbf7d0;
+  /* Semantic data signals only */
+  --accent: #4f46e5;
+  --success: #059669;
+  --success-soft: #ecfdf5;
+  --success-border: #a7f3d0;
 
   --warning: #b45309;
   --warning-soft: #fffbeb;
   --warning-border: #fde68a;
 
-  --danger: #be123c;
+  --danger: #e11d48;
   --danger-soft: #fff1f2;
   --danger-border: #fecdd3;
-
-  --chart-sales: #60a5fa;
-  --chart-sales-bg: rgba(96, 165, 250, 0.28);
-  --chart-gross: #10b981;
-  --chart-net: #7c3aed;
-  --chart-ad: #f59e0b;
 }
 
 .dark,
 [data-theme="dark"] {
-  --canvas: #090d16;
-  --surface: #111827;
-  --surface-subtle: #162033;
-  --surface-hover: #1c2840;
-  --foreground: #f1f5f9;
-  --foreground-secondary: #cbd5e1;
-  --muted-foreground: #94a3b8;
-  --border: #1e293b;
-  --border-subtle: #172033;
-  --border-strong: #334155;
+  --canvas: #09090b;
+  --sidebar: #0d0e11;
+  --surface: #09090b;
+  --surface-subtle: #18181b;
+  --surface-hover: #18181b;
+  --foreground: #fafafa;
+  --foreground-secondary: #d4d4d8;
+  --muted-foreground: #8a8f98;
+  --border: #22232a;
+  --border-subtle: #191a20;
+  --border-strong: #32343e;
 
-  --primary: #4f86f7;
-  --primary-hover: #6b9bff;
-  --primary-soft: rgba(79, 134, 247, 0.14);
-  --primary-border: rgba(96, 165, 250, 0.3);
-  --primary-foreground: #ffffff;
+  --primary: #fafafa;
+  --primary-hover: #e4e4e7;
+  --primary-soft: #18181b;
+  --primary-border: #27272a;
+  --primary-foreground: #09090b;
 
+  --accent: #818cf8;
   --success: #34d399;
-  --success-soft: rgba(16, 185, 129, 0.14);
-  --success-border: rgba(52, 211, 153, 0.28);
+  --success-soft: rgba(16, 185, 129, 0.12);
+  --success-border: rgba(52, 211, 153, 0.25);
 
   --warning: #fbbf24;
-  --warning-soft: rgba(245, 158, 11, 0.14);
-  --warning-border: rgba(251, 191, 36, 0.3);
+  --warning-soft: rgba(245, 158, 11, 0.12);
+  --warning-border: rgba(251, 191, 36, 0.25);
 
   --danger: #fb7185;
-  --danger-soft: rgba(244, 63, 94, 0.14);
-  --danger-border: rgba(251, 113, 133, 0.3);
-
-  --chart-sales: #60a5fa;
-  --chart-sales-bg: rgba(96, 165, 250, 0.24);
-  --chart-gross: #34d399;
-  --chart-net: #a78bfa;
-  --chart-ad: #fbbf24;
+  --danger-soft: rgba(244, 63, 94, 0.12);
+  --danger-border: rgba(251, 113, 133, 0.25);
 }
 
 @theme inline {
   --color-canvas: var(--canvas);
+  --color-sidebar: var(--sidebar);
   --color-surface: var(--surface);
   --color-surface-subtle: var(--surface-subtle);
   --color-surface-hover: var(--surface-hover);
@@ -93,6 +88,7 @@
   --color-primary-soft: var(--primary-soft);
   --color-primary-border: var(--primary-border);
   --color-primary-foreground: var(--primary-foreground);
+  --color-accent: var(--accent);
   --color-success: var(--success);
   --color-success-soft: var(--success-soft);
   --color-success-border: var(--success-border);
@@ -102,7 +98,7 @@
   --color-danger: var(--danger);
   --color-danger-soft: var(--danger-soft);
   --color-danger-border: var(--danger-border);
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Hiragino Sans GB", sans-serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
@@ -115,6 +111,8 @@ body {
   font-family: var(--font-sans);
   background-color: var(--canvas);
   color: var(--foreground);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   font-feature-settings: "cv02", "cv03", "cv04", "cv11";
 }
 

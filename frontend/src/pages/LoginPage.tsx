@@ -173,7 +173,7 @@ export function LoginPage() {
         </footer>
       </div>
 
-      {/* Right Pane: Pure Visual Architectural Artwork (Zero text clutter) */}
+      {/* Right Pane: Pure Visual Architectural Artwork + WRITER-style Editorial Lockup */}
       <aside className="hidden h-full min-h-0 p-3 lg:block">
         <div className="relative h-full w-full overflow-hidden rounded-2xl bg-[#0B0C0E]">
           <img
@@ -181,6 +181,33 @@ export function LoginPage() {
             alt=""
             className="h-full w-full object-cover object-center select-none"
           />
+          {/* Subtle top vignette for crisp typography legibility */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-64 bg-gradient-to-b from-[#090B0E]/75 via-[#090B0E]/25 to-transparent"
+          />
+          {/* Minimalist Editorial Typographic Lockup */}
+          <div className="pointer-events-none absolute inset-x-0 top-10 flex flex-col items-center text-center select-none px-8 xl:top-12">
+            <svg
+              viewBox="0 0 24 24"
+              fill="currentColor"
+              aria-hidden="true"
+              className="mb-3 h-4 w-4 text-emerald-200/85"
+            >
+              <path d="M12 2L13.9 9.1L21 11L13.9 12.9L12 20L10.1 12.9L3 11L10.1 9.1L12 2Z" />
+            </svg>
+            <span className="text-[11px] font-medium tracking-[0.34em] uppercase text-zinc-300/80">
+              Commerce Intelligence
+            </span>
+            <h2 className="mt-2 flex items-baseline gap-2.5 pb-1 text-[42px] leading-tight tracking-[-0.03em] xl:text-[48px]">
+              <span className="bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text font-semibold text-transparent">
+                AURA
+              </span>
+              <span className="bg-gradient-to-r from-emerald-200 via-teal-200 to-emerald-400 bg-clip-text font-light text-transparent">
+                Agent
+              </span>
+            </h2>
+          </div>
         </div>
       </aside>
     </div>

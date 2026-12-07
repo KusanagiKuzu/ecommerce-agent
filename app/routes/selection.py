@@ -194,14 +194,16 @@ def _friendly_source_error(err):
         return err
     code = str(err.get("code") or "").lower()
     status = err.get("status")
+    if code == "cap_exceeded":
+        return {"code": "cap_exceeded", "message": "当前查询数据量较大，采集耗时可能较长，是否继续查询？"}
     if code == "insufficient_credits" or status == 402:
         return {"code": "insufficient_credits", "message": "外部数据源当前可用额度不足，请联系管理员检查数据源账户状态"}
     if code in {"permission_denied", "capability_not_found"} or status == 404:
         return {"code": code or "capability_not_found", "message": "当前数据源暂未开放该平台的此项查询，可改查天猫或抖音等已开放平台"}
     if code == "rate_limited" or status == 429:
         return {"code": "rate_limited", "message": "外部数据源请求较频繁，请稍后再试"}
-    if code == "cap_exceeded":
-        return {"code": "cap_exceeded", "message": "当前查询数据量较大，采集耗时可能较长，是否继续查询？"}
+    if code == "data_executor_execution_failed" or status == 503:
+        return {"code": "service_unavailable", "message": "该平台的数据查询节点当前维护中，建议先切换「天猫」或「抖音」查询"}
     return err
 
 
@@ -344,6 +346,17 @@ async def query_source(
             extra_run_args=item.request.get("extra_run") or extra_run,
         )
 
+    # 若首次 run 直接返回 finished，外部接口往往只带 1 条预览结果，自动拉全量分页（免费读取）
+    if (
+        isinstance(result, dict)
+        and result.get("task_ref")
+        and result.get("state") == "finished"
+        and "result_pages" not in result
+        and not result.get("error")
+        and not approval_digest(result)
+    ):
+        result = await provider.refresh(result)
+
     return update_result(db, item, result)
 
 
@@ -415,6 +428,17 @@ async def refresh_source(
     provider = market_provider(db, item.request.get("connection"))
     db.commit()
     result = await provider.refresh(saved)
+    # 若首次 run 直接返回 finished，外部接口往往只带 1 条预览结果，自动拉全量分页（免费读取）
+    if (
+        isinstance(result, dict)
+        and result.get("task_ref")
+        and result.get("state") == "finished"
+        and "result_pages" not in result
+        and not result.get("error")
+        and not approval_digest(result)
+    ):
+        result = await provider.refresh(result)
+
     return update_result(db, item, result)
 
 

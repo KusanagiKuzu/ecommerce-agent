@@ -198,7 +198,17 @@ class TestTabularImporterAndMigration(unittest.TestCase):
         self.assertEqual(xlsx_rows[1]["refund_amount"], Decimal("10.00"))
 
     def test_invalid_platform_enum_raises_value_error(self) -> None:
-        for bad_platform in ("amazon", "淘宝", "wechat_shop"):
+        # 中文平台名应被正常归一化识别
+        cn_csv = (
+            "日期,店铺,商品,平台,销售额\n"
+            "2026-03-01,旗舰店,便携风扇,淘宝,100\n"
+            "2026-03-02,旗舰店,便携风扇,天猫,200\n"
+            "2026-03-03,旗舰店,便携风扇,拼多多,300\n"
+        ).encode("utf-8")
+        cn_rows = read_operating_rows("cn_platform.csv", cn_csv)
+        self.assertEqual([r["platform"] for r in cn_rows], ["taobao", "tmall", "pdd"])
+
+        for bad_platform in ("amazon", "wechat_shop"):
             csv_content = (
                 "day,store,sku,platform,sales\n"
                 f"2026-03-01,旗舰店,SKU-1,{bad_platform},100\n"
@@ -207,7 +217,7 @@ class TestTabularImporterAndMigration(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     read_operating_rows("bad_platform.csv", csv_content)
                 self.assertIn("CSV 第 2 行", str(ctx.exception))
-                self.assertIn("platform", str(ctx.exception))
+                self.assertIn("平台", str(ctx.exception))
 
     def test_financial_decimal_validation_rejects_invalid_negative_and_overflow(self) -> None:
         amount_fields = [

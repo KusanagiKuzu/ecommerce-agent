@@ -183,7 +183,7 @@ class TestOperationsFinanceRoutes(unittest.TestCase):
             first_line = text.splitlines()[0]
             self.assertEqual(
                 first_line,
-                "日期,店铺,SKU,平台,销量,销售额,商品成本,推广费,平台佣金,物流费,退款金额,访客数,订单数,退款订单数,可售库存,评价摘要",
+                "日期,店铺,商品,平台,销量,销售额,商品成本,推广费,平台佣金,物流费,退款金额,访客数,订单数,退款订单数,可售库存,评价摘要",
             )
 
             # 验证下载的模板可直接被 tabular.py 解析

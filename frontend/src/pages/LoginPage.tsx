@@ -173,7 +173,7 @@ export function LoginPage() {
         </footer>
       </div>
 
-      {/* Right Pane: Pure Visual Architectural Artwork + WRITER-style Editorial Lockup */}
+      {/* Right Pane: Swiss Editorial Poster Composition (Top-left lockup + Glass artwork + Bottom hairline anchor) */}
       <aside className="hidden h-full min-h-0 p-3 lg:block">
         <div className="relative h-full w-full overflow-hidden rounded-2xl bg-[#0B0C0E]">
           <img
@@ -181,32 +181,47 @@ export function LoginPage() {
             alt=""
             className="h-full w-full object-cover object-center select-none"
           />
-          {/* Subtle top vignette for crisp typography legibility */}
+          {/* Subtle top-left & bottom vignettes for effortless legibility */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-64 bg-gradient-to-b from-[#090B0E]/75 via-[#090B0E]/25 to-transparent"
+            className="pointer-events-none absolute inset-0 bg-gradient-to-b from-[#090B0E]/70 via-transparent to-[#090B0E]/80"
           />
-          {/* Minimalist Editorial Typographic Lockup */}
-          <div className="pointer-events-none absolute inset-x-0 top-10 flex flex-col items-center text-center select-none px-8 xl:top-12">
-            <svg
-              viewBox="0 0 24 24"
-              fill="currentColor"
-              aria-hidden="true"
-              className="mb-3 h-4 w-4 text-emerald-200/85"
-            >
-              <path d="M12 2L13.9 9.1L21 11L13.9 12.9L12 20L10.1 12.9L3 11L10.1 9.1L12 2Z" />
-            </svg>
-            <span className="text-[11px] font-medium tracking-[0.34em] uppercase text-zinc-300/80">
-              Commerce Intelligence
-            </span>
-            <h2 className="mt-2 flex items-baseline gap-2.5 pb-1 text-[42px] leading-tight tracking-[-0.03em] xl:text-[48px]">
-              <span className="bg-gradient-to-b from-white via-zinc-100 to-zinc-400 bg-clip-text font-semibold text-transparent">
+
+          {/* Top-Left Editorial Lockup (sits cleanly in the unobstructed dark upper-left space) */}
+          <div className="pointer-events-none absolute left-10 top-10 max-w-[340px] select-none xl:left-12 xl:top-12">
+            <div className="flex items-center gap-2">
+              <svg
+                viewBox="0 0 24 24"
+                fill="currentColor"
+                aria-hidden="true"
+                className="h-3.5 w-3.5 text-emerald-300/90"
+              >
+                <path d="M12 2L13.9 9.1L21 11L13.9 12.9L12 20L10.1 12.9L3 11L10.1 9.1L12 2Z" />
+              </svg>
+              <span className="text-[11px] font-medium tracking-[0.28em] uppercase text-zinc-300/85">
+                Commerce Intelligence
+              </span>
+            </div>
+            <h2 className="mt-3 flex items-baseline gap-2.5 pb-1 text-[40px] leading-tight tracking-[-0.03em] xl:text-[46px]">
+              <span className="bg-gradient-to-b from-white via-zinc-100 to-zinc-300 bg-clip-text font-semibold text-transparent">
                 AURA
               </span>
               <span className="bg-gradient-to-r from-emerald-200 via-teal-200 to-emerald-400 bg-clip-text font-light text-transparent">
                 Agent
               </span>
             </h2>
+            <p className="mt-2 text-[13px] leading-relaxed text-zinc-300/75">
+              以确定性财务核算与实时市场证据，驱动每日电商经营决策。
+            </p>
+          </div>
+
+          {/* Bottom Minimal Hairline Anchor */}
+          <div className="pointer-events-none absolute inset-x-10 bottom-8 flex items-center justify-between border-t border-white/15 pt-4 text-[10.5px] font-medium tracking-[0.18em] uppercase text-zinc-300/75 select-none xl:inset-x-12 xl:bottom-9">
+            <span>Margin &amp; ROI</span>
+            <span className="h-1 w-1 rounded-full bg-white/30" />
+            <span>MCP Live Data</span>
+            <span className="h-1 w-1 rounded-full bg-white/30" />
+            <span>Multi-Agent</span>
           </div>
         </div>
       </aside>

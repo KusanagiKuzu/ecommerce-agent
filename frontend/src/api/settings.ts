@@ -14,9 +14,15 @@ export interface McpConnectionItem {
   has_headers?: boolean;
 }
 
+export interface McpToolInfo {
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
 export interface McpTestResult {
   ok: boolean;
-  tools?: Array<{ name: string; description?: string }>;
+  tools?: Array<McpToolInfo | string>;
   tool_count?: number;
   latency_ms?: number;
   detail?: string;
@@ -86,6 +92,11 @@ export const settingsApi = {
     apiFetch<void>(`/api/settings/mcp/${id}`, { method: "DELETE" }),
   testMcp: (id: number) =>
     apiFetch<McpTestResult>(`/api/settings/mcp/${id}/test`, { method: "POST" }),
+  callMcpTool: (id: number, tool: string, args: Record<string, unknown>) =>
+    apiFetch<Record<string, unknown>>(`/api/settings/mcp/${id}/tools/call`, {
+      method: "POST",
+      body: JSON.stringify({ tool, arguments: args }),
+    }),
   getMcpCache: () => apiFetch<McpCacheStats>("/api/settings/mcp/cache"),
   clearMcpCache: () =>
     apiFetch<Record<string, unknown>>("/api/settings/mcp/cache", {

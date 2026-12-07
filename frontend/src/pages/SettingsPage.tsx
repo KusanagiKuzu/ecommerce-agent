@@ -6,13 +6,17 @@ import {
   Pencil,
   Play,
   Plus,
+  Search,
+  Terminal,
   Trash2,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import { operationsApi } from "@/api/operations";
 import {
   type McpConnectionItem,
   type McpTestResult,
+  type McpToolInfo,
   settingsApi,
 } from "@/api/settings";
 import { AppShell } from "@/components/layout/AppShell";
@@ -50,6 +54,14 @@ export function SettingsPage() {
 
   const [testResults, setTestResults] = React.useState<Record<number, McpTestResult>>({});
   const [testingId, setTestingId] = React.useState<number | null>(null);
+  const [activeToolsConn, setActiveToolsConn] = React.useState<McpConnectionItem | null>(
+    null,
+  );
+  const [toolFilter, setToolFilter] = React.useState("");
+  const [selectedTool, setSelectedTool] = React.useState<McpToolInfo | null>(null);
+  const [toolArgsText, setToolArgsText] = React.useState("{}");
+  const [toolCallBusy, setToolCallBusy] = React.useState(false);
+  const [toolCallOutput, setToolCallOutput] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<{ type: "ok" | "err"; text: string } | null>(
     null,
   );
@@ -155,15 +167,35 @@ export function SettingsPage() {
       }),
   });
 
-  const handleTest = async (id: number) => {
-    setTestingId(id);
+  const normalizeTools = (raw: McpTestResult["tools"]): McpToolInfo[] =>
+    (raw ?? []).map((item) =>
+      typeof item === "string"
+        ? { name: item }
+        : {
+            name: item.name,
+            description: item.description,
+            inputSchema: item.inputSchema,
+          },
+    );
+
+  const handleTest = async (conn: McpConnectionItem, openToolsPanel = false) => {
+    setTestingId(conn.id);
+    if (openToolsPanel) {
+      setActiveToolsConn(conn);
+      setSelectedTool(null);
+      setToolCallOutput(null);
+      setToolFilter("");
+    }
     try {
-      const res = await settingsApi.testMcp(id);
-      setTestResults((prev) => ({ ...prev, [id]: res }));
+      const res = await settingsApi.testMcp(conn.id);
+      setTestResults((prev) => ({ ...prev, [conn.id]: res }));
+      if (res.ok) {
+        setActiveToolsConn(conn);
+      }
     } catch (err) {
       setTestResults((prev) => ({
         ...prev,
-        [id]: {
+        [conn.id]: {
           ok: false,
           detail: err instanceof Error ? err.message : "连接测试失败",
         },
@@ -172,6 +204,40 @@ export function SettingsPage() {
       setTestingId(null);
     }
   };
+
+  const handleCallTool = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeToolsConn || !selectedTool) return;
+    setToolCallBusy(true);
+    setToolCallOutput(null);
+    try {
+      const parsedArgs = toolArgsText.trim() ? JSON.parse(toolArgsText) : {};
+      const res = await settingsApi.callMcpTool(
+        activeToolsConn.id,
+        selectedTool.name,
+        parsedArgs,
+      );
+      setToolCallOutput(JSON.stringify(res, null, 2));
+    } catch (err) {
+      setToolCallOutput(
+        `调用失败：${err instanceof Error ? err.message : "参数或执行错误"}`,
+      );
+    } finally {
+      setToolCallBusy(false);
+    }
+  };
+
+  const activeToolsList = React.useMemo(() => {
+    if (!activeToolsConn) return [];
+    const list = normalizeTools(testResults[activeToolsConn.id]?.tools);
+    const q = toolFilter.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        (t.description || "").toLowerCase().includes(q),
+    );
+  }, [activeToolsConn, testResults, toolFilter]);
 
   const connections = mcpQuery.data ?? [];
   const enabledCount = connections.filter((c) => c.enabled).length;
@@ -335,10 +401,14 @@ export function SettingsPage() {
                             )}
                           >
                             {test.ok ? (
-                              <>
+                              <button
+                                type="button"
+                                onClick={() => setActiveToolsConn(c)}
+                                className="inline-flex items-center gap-1 underline-offset-2 hover:underline cursor-pointer"
+                              >
                                 <CheckCircle2 className="h-3 w-3" />
-                                可用（{test.tool_count ?? test.tools?.length ?? 0} 个工具）
-                              </>
+                                可用（{test.tool_count ?? test.tools?.length ?? 0} 个工具，点击查看）
+                              </button>
                             ) : (
                               <>
                                 <XCircle className="h-3 w-3" />
@@ -354,10 +424,19 @@ export function SettingsPage() {
                             variant="ghost"
                             size="sm"
                             disabled={testingId === c.id}
-                            onClick={() => handleTest(c.id)}
+                            onClick={() => handleTest(c, true)}
+                          >
+                            <Wrench className="h-3 w-3" />
+                            {testingId === c.id ? "读取中…" : "工具列表"}
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={testingId === c.id}
+                            onClick={() => handleTest(c, false)}
                           >
                             <Play className="h-3 w-3" />
-                            {testingId === c.id ? "测试中…" : "测试"}
+                            测试
                           </Button>
                           <Button
                             variant="ghost"
@@ -386,6 +465,137 @@ export function SettingsPage() {
           </table>
         </div>
       </section>
+
+      {/* Discovered MCP Tools Explorer & Live Tool Debugger */}
+      {activeToolsConn && (
+        <section className="mt-8 border-t border-border-subtle pt-6">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-[14px] font-semibold text-foreground">
+                {activeToolsConn.name} · 可用工具列表（
+                {normalizeTools(testResults[activeToolsConn.id]?.tools).length}）
+              </h2>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                点击任意工具查看说明并输入 JSON 参数进行在线调用调试。
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="relative w-56">
+                <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-muted-foreground" />
+                <input
+                  type="search"
+                  value={toolFilter}
+                  onChange={(e) => setToolFilter(e.target.value)}
+                  placeholder="筛选工具名称或说明…"
+                  className="h-8 w-full rounded-lg border border-border-subtle bg-surface-subtle/50 pl-8 pr-2.5 text-xs outline-none focus:border-border-strong focus:bg-surface"
+                />
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setActiveToolsConn(null)}
+              >
+                收起
+              </Button>
+            </div>
+          </div>
+
+          {testingId === activeToolsConn.id ? (
+            <div className="py-10 text-center text-xs text-muted-foreground">
+              正在连接 {activeToolsConn.name} 并拉取工具清单…
+            </div>
+          ) : testResults[activeToolsConn.id] && !testResults[activeToolsConn.id].ok ? (
+            <div className="rounded-lg border border-danger-border bg-danger-soft px-4 py-3 text-xs text-danger">
+              {testResults[activeToolsConn.id].diagnostic?.hint ||
+                testResults[activeToolsConn.id].detail ||
+                "无法获取工具列表"}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_420px]">
+              <div className="max-h-[420px] divide-y divide-border-subtle overflow-y-auto border-y border-border-subtle">
+                {activeToolsList.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-muted-foreground">
+                    暂无匹配的工具。
+                  </div>
+                ) : (
+                  activeToolsList.map((tool) => (
+                    <button
+                      key={tool.name}
+                      type="button"
+                      onClick={() => {
+                        setSelectedTool(tool);
+                        setToolArgsText("{}");
+                        setToolCallOutput(null);
+                      }}
+                      className={cn(
+                        "flex w-full flex-col items-start gap-1 px-3 py-3 text-left transition-colors cursor-pointer",
+                        selectedTool?.name === tool.name
+                          ? "bg-surface-subtle"
+                          : "hover:bg-surface-hover/50",
+                      )}
+                    >
+                      <span className="font-mono text-xs font-semibold text-foreground">
+                        {tool.name}
+                      </span>
+                      {tool.description && (
+                        <span className="line-clamp-2 text-xs text-muted-foreground">
+                          {tool.description}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+
+              <div className="border-t border-border-subtle pt-4 lg:border-l lg:border-t-0 lg:pl-6 lg:pt-0">
+                {!selectedTool ? (
+                  <div className="flex h-full min-h-[180px] flex-col items-center justify-center text-center text-xs text-muted-foreground">
+                    <Terminal className="mb-2 h-5 w-5 opacity-50" />
+                    在左侧选择一个工具查看入参并在线调用调试
+                  </div>
+                ) : (
+                  <form onSubmit={handleCallTool} className="space-y-3">
+                    <div>
+                      <div className="font-mono text-xs font-semibold text-foreground">
+                        {selectedTool.name}
+                      </div>
+                      {selectedTool.description && (
+                        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                          {selectedTool.description}
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium text-foreground-secondary">
+                        调用参数（JSON）
+                      </label>
+                      <textarea
+                        rows={4}
+                        value={toolArgsText}
+                        onChange={(e) => setToolArgsText(e.target.value)}
+                        className="w-full rounded-lg border border-border bg-surface p-2.5 font-mono text-xs outline-none focus:border-foreground"
+                      />
+                    </div>
+                    <Button
+                      type="submit"
+                      size="sm"
+                      disabled={toolCallBusy || !activeToolsConn.enabled}
+                    >
+                      <Play className="h-3 w-3" />
+                      {toolCallBusy ? "调用中…" : "执行工具调用"}
+                    </Button>
+                    {toolCallOutput && (
+                      <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+                        {toolCallOutput}
+                      </pre>
+                    )}
+                  </form>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Create / Edit MCP Dialog */}
       <Dialog open={modalOpen} onOpenChange={setModalOpen}>

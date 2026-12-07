@@ -140,8 +140,8 @@ class StaticDesignSystemTests(unittest.TestCase):
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
         self.assertIn('/static/selection-workbench.css?v=5', self.index_html)
-        self.assertIn('/static/workbench.css?v=18', self.index_html)
-        self.assertIn('/static/app.js?v=21', self.index_html)
+        self.assertIn('/static/workbench.css?v=19', self.index_html)
+        self.assertIn('/static/app.js?v=22', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:

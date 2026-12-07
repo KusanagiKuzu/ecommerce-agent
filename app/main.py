@@ -46,6 +46,7 @@ from app.routes import (
     selection,
     settings as mcp_settings,
 )
+from app.services.chat_tasks import ChatTaskManager
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).with_name("static")
@@ -116,6 +117,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     rag_engine = _build_hybrid_rag_engine(sessions, model)
     ops_for_scheduler = operations_agent if getattr(model, "api_key", True) else None
     scheduler = AutomationScheduler(sessions, settings, ops_for_scheduler)
+    chat_tasks = ChatTaskManager(session_factory=sessions, memory_service=memory)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -130,6 +132,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+            await chat_tasks.shutdown()
             sessions.kw["bind"].dispose()
 
     application = FastAPI(title="电商 Agent 运营工作台", version="2.0.0", lifespan=lifespan)
@@ -144,6 +147,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     application.state.chat = orchestrator
     application.state.rag_engine = rag_engine
     application.state.scheduler = scheduler
+    application.state.chat_tasks = chat_tasks
 
     application.add_middleware(
         TrustedHostMiddleware,

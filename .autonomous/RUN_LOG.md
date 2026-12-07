@@ -318,3 +318,16 @@
   - 无模型额度/限流告警（`last_quota_warning: null`）。
   - 路线图剩余唯一未完成切片：`P3-S7`。提示下一轮：可告知 `feature-developer` 先由其专注编写代码+局部针对性单测（把全量 `qa_gate.py` 留给 `qa-verifier`），以大幅缩短开发阶段耗时避免再次触及 480s 看门狗。
 - **Next**: `P3-S7`（由下一 2 小时周期从干净基线 `85c3d50` 继续推进）
+
+
+## [RUN-017] 2026-12-07 14:38 (Asia/Shanghai) — Slice P3-S7
+- **Status**: SUCCESS（Phase 3 `7/7` 及 `ROADMAP.md` 全量 `22/22` 原子切片全部完成）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/services/chat_tasks.py`（新增）& `app/main.py`: 实现基于 `asyncio.Task` 的 `ChatTaskManager` / `ChatTaskState` 与 `get_chat_task_manager`，按 `conversation_id` 缓冲 `events`、管理 `cancel_event` 与 `subscribers` 队列；后台任务从 `session_factory` 独立创建短事务 DB Session 落库，客户端断连只移除订阅绝不取消后台任务；`lifespan` `finally` 调用 `await chat_tasks.shutdown()`
+  - `app/memory/service.py`: 保留 `record_turn` 兼容非流式 `/chat`，抽取 `_persist_tool_and_assistant`，新增 `create_user_turn`（前置写入 `user` 消息）与 `finalize_assistant_turn`（后置写入 `tool` + `assistant` 与上下文；`stopped=True` 时追加/写入 `（已手动停止生成）`）
+  - `app/routes/chat.py`: 流式 `POST /chat` 立即落库用户消息并交由 `ChatTaskManager` 后台运行；`GET /chat/sessions` 与 `/sessions/search` 附加 `running` 状态；新增 `GET /chat/sessions/{id}/status`、`GET /chat/sessions/{id}/stream`（断线重放已缓冲事件+实时续流，已完成返回 `already_completed: True`）与 `POST /chat/sessions/{id}/stop`（显式停止并等待半截内容落库），均经 `_require_visible_session` 校验 `_visible_user_ids` 404 隔离
+  - `app/static/ui.js` & `app/static/app.js` & `app/static/workbench.css` & `app/static/index.html`: 抽取共用 `consumeSseResponse` 并新增 `streamChatSession`；`switchConversation` 仅 `activeChatAbort.abort()` 静默断流而不调用 `/stop`，切回或加载 `running` 会话通过 `resumeStreamingSession` 自动续流；仅显式点击「停止生成」触发 `/stop`；会话列表渲染 `.chat-session-running`（「生成中」）脉冲徽章（安全 DOM API，零非白名单 `innerHTML`）；递增 `workbench.css?v=19`、`app.js?v=22`
+  - `tests/test_chat_management.py` & `tests/test_chat_ui_contracts.py` & `tests/test_phase2_regression.py` & `tests/test_phase3_regression.py` & `tests/test_static_design_system.py`: 适配断连继续落库语义并新增续流重放、显式 `/stop` 保留半截内容、跨用户 404 隔离、`MemoryTurnSplitTests` 及前端续流/停止契约测试，同步版本号断言
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；111/111 离线单测在 `42.222s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: 无（`ROADMAP.md` 全部 22/22 个切片均已完成并验收；如需进入下一阶段开发，请向 `.autonomous/ROADMAP.md` 追加新切片，否则可将 `.autonomous/budget.json` 的 `mode` 设为 `paused` 或 `light`）

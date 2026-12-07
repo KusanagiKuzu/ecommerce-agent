@@ -58,6 +58,48 @@ function createAbortError(message = "已停止生成") {
   return error;
 }
 
+async function consumeSseResponse(response, onEvent, signal) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let result;
+  let stoppedEvent;
+  let doneEvent;
+  try {
+    while (true) {
+      if (signal?.aborted) throw createAbortError();
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split("\n\n");
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const dataLine = frame.split("\n").find(line => line.startsWith("data:"));
+        if (!dataLine) continue;
+        const event = JSON.parse(dataLine.slice(5).trim());
+        if (event.type === "error") throw new Error(event.content);
+        if (event.type === "result") result = event;
+        if (event.type === "stopped") stoppedEvent = event;
+        if (event.type === "done") doneEvent = event;
+        if (onEvent) onEvent(event);
+      }
+    }
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    if (signal?.aborted) throw createAbortError();
+    throw error;
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  if (signal?.aborted) throw createAbortError();
+  if (result) return result;
+  if (stoppedEvent || doneEvent?.stopped) {
+    return { ...(stoppedEvent || doneEvent), stopped: true };
+  }
+  if (doneEvent?.already_completed) return doneEvent;
+  throw new Error("连接已结束，Agent 未返回完整的答复。");
+}
+
 export async function chatRequest(data, onEvent, options = {}) {
   const { signal } = options || {};
   const fetchOptions = {
@@ -78,37 +120,28 @@ export async function chatRequest(data, onEvent, options = {}) {
     if (response.ok && body?.conversation_id) return body;
     throw new Error(typeof body?.detail === "string" ? body.detail : `聊天请求失败（${response.status}）`);
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let result;
-  try {
-    while (true) {
-      if (signal?.aborted) throw createAbortError();
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop();
-      for (const frame of frames) {
-        const dataLine = frame.split("\n").find(line => line.startsWith("data:"));
-        if (!dataLine) continue;
-        const event = JSON.parse(dataLine.slice(5).trim());
-        if (event.type === "error") throw new Error(event.content);
-        if (event.type === "result") result = event;
-        if (onEvent) onEvent(event);
-      }
-    }
-  } catch (error) {
-    if (error?.name === "AbortError") throw error;
-    if (signal?.aborted) throw createAbortError();
-    throw error;
-  } finally {
-    await reader.cancel().catch(() => {});
+  return consumeSseResponse(response, onEvent, signal);
+}
+
+export async function streamChatSession(conversationId, onEvent, options = {}) {
+  const { signal } = options || {};
+  const path = `/chat/sessions/${encodeURIComponent(conversationId)}/stream`;
+  const fetchOptions = {
+    method: "GET",
+    headers: {
+      Accept: "text/event-stream",
+      ...authHeader(),
+    },
+  };
+  if (signal) fetchOptions.signal = signal;
+
+  const response = await fetch(path, fetchOptions);
+  if (!response.ok || !response.headers.get("Content-Type")?.includes("text/event-stream")) {
+    handleUnauthorized(path, response.status);
+    const body = await response.json().catch(() => null);
+    throw new Error(typeof body?.detail === "string" ? body.detail : `续流连接失败（${response.status}）`);
   }
-  if (signal?.aborted) throw createAbortError();
-  if (!result) throw new Error("连接已结束，Agent 未返回完整的答复。");
-  return result;
+  return consumeSseResponse(response, onEvent, signal);
 }
 
 export const fields = form => Object.fromEntries(new FormData(form));

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from typing import Any
+from uuid import uuid4
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -623,6 +624,225 @@ class MemoryService:
             return [{"ref": "MCP1", "title": "最近一次 MCP 原始数据", "raw": cached}]
         return []
 
+    def create_user_turn(
+        self,
+        *,
+        user_id: int | str,
+        conversation_id: str | None,
+        prompt: str,
+        title: str | None = None,
+        materials: str = "",
+        raw_user_message: str | None = None,
+        prior_id: int | None = None,
+        check_prior: bool = False,
+        db: Session | None = None,
+    ) -> tuple[str, int]:
+        """在独立短事务中校验/创建会话并立即写入用户消息，返回 (conversation_id, user_message_id)。"""
+        if db is None:
+            if self.session_factory is None:
+                raise RuntimeError("session_factory is not configured")
+            with self.session_factory() as session:
+                return self.create_user_turn(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                    title=title,
+                    materials=materials,
+                    raw_user_message=raw_user_message,
+                    prior_id=prior_id,
+                    check_prior=check_prior,
+                    db=session,
+                )
+
+        uid = str(user_id or self.user_id)
+        conv_id = str(conversation_id or uuid4())
+        now = utc_now()
+        content = f"{prompt}\n\n附加资料\n{materials}" if materials else prompt
+
+        begin_immediate(db)
+        try:
+            session_row = db.get(ConversationSession, conv_id)
+            if session_row is not None:
+                if session_row.user_id not in self._visible_user_ids(uid):
+                    raise HTTPException(status_code=404, detail="会话不存在")
+                if check_prior:
+                    latest = db.scalar(
+                        _history(conv_id)
+                        .with_only_columns(ConversationMessage.id)
+                        .where(ConversationMessage.role != "tool")
+                        .limit(1)
+                    )
+                    if latest != prior_id:
+                        raise HTTPException(409, "会话已有新回复，请刷新后再发")
+                session_row.updated_at = now
+                if session_row.user_id == "default" and uid != "default":
+                    session_row.user_id = uid
+                if isinstance(title, str) and title.strip() and not session_row.title:
+                    session_row.title = title.strip()[:120]
+            else:
+                resolved_title = (
+                    title.strip()[:120]
+                    if isinstance(title, str) and title.strip()
+                    else _build_title(raw_user_message or prompt)
+                )
+                db.add(
+                    ConversationSession(
+                        id=conv_id,
+                        user_id=uid,
+                        title=resolved_title,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+                db.flush()
+
+            user_msg = ConversationMessage(
+                conversation_id=conv_id,
+                role="user",
+                content=content,
+                sources=[],
+                created_at=now,
+            )
+            db.add(user_msg)
+            db.flush()
+            self._save_explicit_memory_in_tx(db, raw_user_message or prompt, user_id=uid, now=now)
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        self.short_term.append_recent_message(conv_id, "user", content)
+        return conv_id, int(user_msg.id)
+
+    def finalize_assistant_turn(
+        self,
+        *,
+        user_id: int | str,
+        conversation_id: str,
+        assistant_content: str,
+        tool_records: list[dict] | None = None,
+        context_updates: dict | None = None,
+        stopped: bool = False,
+        sources: list[dict] | None = None,
+        db: Session | None = None,
+    ) -> int:
+        """在独立短事务中落库工具记录、助手回复（含停止标注）与工作流上下文。"""
+        if db is None:
+            if self.session_factory is None:
+                raise RuntimeError("session_factory is not configured")
+            with self.session_factory() as session:
+                return self.finalize_assistant_turn(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    assistant_content=assistant_content,
+                    tool_records=tool_records,
+                    context_updates=context_updates,
+                    stopped=stopped,
+                    sources=sources,
+                    db=session,
+                )
+
+        uid = str(user_id or self.user_id)
+        text = assistant_content or ""
+        if stopped:
+            if text.strip():
+                if not text.endswith("（已手动停止生成）"):
+                    text = f"{text}\n\n（已手动停止生成）"
+            else:
+                text = "（已手动停止生成）"
+
+        now = utc_now()
+        begin_immediate(db)
+        try:
+            session_row = db.get(ConversationSession, conversation_id)
+            if session_row is None or session_row.user_id not in self._visible_user_ids(uid):
+                raise HTTPException(status_code=404, detail="会话不存在")
+            session_row.updated_at = now
+            answer = self._persist_tool_and_assistant(
+                db,
+                conversation_id,
+                assistant_content=text,
+                tool_records=tool_records,
+                sources=sources,
+                context_updates=context_updates,
+                now=now,
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+
+        self.short_term.append_recent_message(conversation_id, "assistant", text)
+        return int(answer.id)
+
+    def _persist_tool_and_assistant(
+        self,
+        db: Session,
+        conversation_id: str,
+        *,
+        assistant_content: str,
+        tool_records: list[dict] | None,
+        sources: list[dict] | None,
+        context_updates: dict | None,
+        now,
+    ) -> ConversationMessage:
+        for tool in tool_records or []:
+            tool_name = str(tool.get("name") or "tool")
+            tool_text = str(tool.get("content") or "")[:3000]
+            db.add(
+                ConversationMessage(
+                    conversation_id=conversation_id,
+                    role="tool",
+                    content=tool_text,
+                    tool_name=tool_name,
+                    tool_result={"preview": tool_text},
+                    sources=[{"ref": "工具", "title": tool_name}],
+                    created_at=now,
+                )
+            )
+
+        clean_sources = sources or []
+        answer = ConversationMessage(
+            conversation_id=conversation_id,
+            role="assistant",
+            content=assistant_content,
+            sources=clean_sources,
+            created_at=now,
+        )
+        db.add(answer)
+
+        for source in clean_sources:
+            if isinstance(source, dict) and str(source.get("ref", "")).startswith("MCP") and source.get("raw"):
+                self.set_sellersprite_raw(conversation_id, str(source["raw"]))
+
+        updated = context_updates
+        if updated:
+            context = db.get(ConversationContext, conversation_id)
+            if context is None:
+                context = ConversationContext(conversation_id=conversation_id, data={})
+                db.add(context)
+            if "amazon_quotes" in updated or "data_clarification" in updated or "amazon_followup" in updated:
+                db.flush()
+                updated = dict(updated)
+            if "amazon_quotes" in updated:
+                updated = {
+                    **updated,
+                    "amazon_quote_message_id": answer.id if updated["amazon_quotes"] else None,
+                }
+            if "data_clarification" in updated:
+                updated["data_choice_message_id"] = (
+                    answer.id if updated["data_clarification"] else None
+                )
+            followup = updated.pop("amazon_followup", None)
+            if followup:
+                updated["amazon_followups"] = {
+                    **context.data.get("amazon_followups", {}),
+                    str(answer.id): followup,
+                }
+            context.data = jsonable_encoder({**context.data, **updated})
+
+        return answer
+
     def record_turn(
         self,
         db: Session,
@@ -677,61 +897,16 @@ class MemoryService:
         )
         self.short_term.append_recent_message(conversation_id, "user", content)
 
-        for tool in result.get("tool_results", []):
-            tool_name = str(tool.get("name") or "tool")
-            tool_text = str(tool.get("content") or "")[:3000]
-            db.add(
-                ConversationMessage(
-                    conversation_id=conversation_id,
-                    role="tool",
-                    content=tool_text,
-                    tool_name=tool_name,
-                    tool_result={"preview": tool_text},
-                    sources=[{"ref": "工具", "title": tool_name}],
-                    created_at=now,
-                )
-            )
-
-        sources = result.get("sources") or []
-        answer = ConversationMessage(
-            conversation_id=conversation_id,
-            role="assistant",
-            content=result["answer"],
-            sources=sources,
-            created_at=now,
+        self._persist_tool_and_assistant(
+            db,
+            conversation_id,
+            assistant_content=result["answer"],
+            tool_records=result.get("tool_results"),
+            sources=result.get("sources"),
+            context_updates=result.get("context_update"),
+            now=now,
         )
-        db.add(answer)
         self.short_term.append_recent_message(conversation_id, "assistant", result["answer"])
-
-        for source in sources:
-            if isinstance(source, dict) and str(source.get("ref", "")).startswith("MCP") and source.get("raw"):
-                self.set_sellersprite_raw(conversation_id, str(source["raw"]))
-
-        updated = result.get("context_update")
-        if updated:
-            context = db.get(ConversationContext, conversation_id)
-            if context is None:
-                context = ConversationContext(conversation_id=conversation_id, data={})
-                db.add(context)
-            if "amazon_quotes" in updated or "data_clarification" in updated or "amazon_followup" in updated:
-                db.flush()
-                updated = dict(updated)
-            if "amazon_quotes" in updated:
-                updated = {
-                    **updated,
-                    "amazon_quote_message_id": answer.id if updated["amazon_quotes"] else None,
-                }
-            if "data_clarification" in updated:
-                updated["data_choice_message_id"] = (
-                    answer.id if updated["data_clarification"] else None
-                )
-            followup = updated.pop("amazon_followup", None)
-            if followup:
-                updated["amazon_followups"] = {
-                    **context.data.get("amazon_followups", {}),
-                    str(answer.id): followup,
-                }
-            context.data = jsonable_encoder({**context.data, **updated})
 
         self._save_explicit_memory_in_tx(db, user_message, user_id=uid, now=now)
         db.commit()

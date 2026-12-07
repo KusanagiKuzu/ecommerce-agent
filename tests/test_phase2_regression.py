@@ -381,8 +381,8 @@ class Phase2RegressionTests(unittest.TestCase):
 
         # 3. 静态资源版本参数一致性与文件存在性
         self.assertIn("/static/selection-workbench.css?v=5", index_html)
-        self.assertIn("/static/workbench.css?v=18", index_html)
-        self.assertIn("/static/app.js?v=21", index_html)
+        self.assertIn("/static/workbench.css?v=19", index_html)
+        self.assertIn("/static/app.js?v=22", index_html)
         self.assertIn("./selection-workbench.js?v=4", app_js)
         self.assertIn("/static/rag.css?v=5", rag_html)
         self.assertIn("/static/rag.js?v=5", rag_html)

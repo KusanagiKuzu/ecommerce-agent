@@ -764,6 +764,32 @@ td.num-cell {
 .chat-session-meta small:last-child {
   flex-shrink: 0;
 }
+.chat-session-meta .chat-session-running,
+.chat-session-running {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  flex-shrink: 0;
+}
+.chat-session-running::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: chat-running-pulse 1.4s ease-in-out infinite;
+}
+@keyframes chat-running-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
 .chat-session-row-actions {
   position: absolute;
   inset-inline-end: 6px;

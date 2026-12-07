@@ -1,4 +1,4 @@
-import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
+import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, streamChatSession, submit, table, timestamp } from "./ui.js";
 import { mountResearch } from "./selection-workbench.js?v=4";
 import { mountMcp } from "./mcp-settings.js?v=3";
 
@@ -9,6 +9,7 @@ let historyRequest = 0;
 let sessionListRequest = 0;
 let pendingTimer;
 let activeChatAbort = null;
+let activeStreamConversation = "";
 let sessionSearchTimer;
 let currentChatHistory = [];
 let chatSessionsCache = [];
@@ -764,14 +765,17 @@ function renderMessages(history, { preserveScroll = false } = {}) {
   target.scrollTop = !preserveScroll || nearBottom ? target.scrollHeight : scrollTop;
 }
 
-function appendStreamingTurn(userText) {
+function appendStreamingTurn(userText, { includeUser = true } = {}) {
   const target = $("#chat-messages");
   $(".chat-welcome", target)?.remove();
-  const userBubble = el("article", null, { class: "chat-message user" });
-  userBubble.append(
-    el("span", "你", { class: "message-avatar", "aria-hidden": "true" }),
-    el("div", userText, { class: "message-content" }),
-  );
+  let userBubble = null;
+  if (includeUser) {
+    userBubble = el("article", null, { class: "chat-message user" });
+    userBubble.append(
+      el("span", "你", { class: "message-avatar", "aria-hidden": "true" }),
+      el("div", userText, { class: "message-content" }),
+    );
+  }
   const aiBubble = el("article", null, { class: "chat-message assistant is-streaming" });
   const aiContent = el("div", null, { class: "message-content" });
   const toolBadge = el("div", null, { class: "chat-tool-badge", hidden: "" });
@@ -782,7 +786,8 @@ function appendStreamingTurn(userText) {
     el("span", "AI", { class: "message-avatar", "aria-hidden": "true" }),
     aiContent,
   );
-  target.append(userBubble, aiBubble);
+  if (userBubble) target.append(userBubble, aiBubble);
+  else target.append(aiBubble);
   target.scrollTop = target.scrollHeight;
 
   let rawText = "";
@@ -901,9 +906,12 @@ async function loadChat() {
     }, "chat-session-item");
     entry.dataset.conversation = item.id;
     const meta = el("div", null, { class: "chat-session-meta" });
+    const countOrRunning = item.running
+      ? el("small", "生成中", { class: "chat-session-running" })
+      : (item.message_count ? el("small", `${item.message_count} 条`) : el("small", ""));
     meta.append(
       el("small", timestamp(item.updated_at)),
-      item.message_count ? el("small", `${item.message_count} 条`) : el("small", ""),
+      countOrRunning,
     );
     entry.append(el("span", item.title), meta);
     const rename = button("", () => {
@@ -925,7 +933,7 @@ async function loadChat() {
     rename.setAttribute("title", "重命名会话");
 
     const remove = button("", () => {
-      if (conversation === item.id && isChatStreaming()) {
+      if ((conversation === item.id && isChatStreaming()) || item.running) {
         status(chatHistoryPanel, "当前会话正在生成回复，请稍后删除。");
         return;
       }
@@ -954,6 +962,12 @@ async function loadChat() {
   sessionList.scrollTop = scrollTop;
   options($("#chat-research"), [...market, ...consumer].map(item => [item.id, item.topic]), "不指定");
   options($("#chat-watch"), watches.map(item => [item.id, `${platform(item.platform)} · ${item.name}`]), "不指定");
+  if (conversation && !isChatStreaming()) {
+    const activeMeta = chatSessionsCache.find(item => item.id === conversation);
+    if (activeMeta?.running) {
+      void switchConversation(conversation).catch(() => {});
+    }
+  }
 }
 
 async function switchConversation(id) {
@@ -961,6 +975,7 @@ async function switchConversation(id) {
     activeChatAbort.abort();
     status($("#chat-form"), "");
   }
+  activeStreamConversation = "";
   conversation = id;
   setChatHistory(false);
   updateActiveSession();
@@ -968,10 +983,17 @@ async function switchConversation(id) {
   clearTimeout(pendingTimer);
   renderMessages([]);
   if (id) {
-    const history = await api(`/chat/history?conversation_id=${id}`);
+    const [history, taskStatus] = await Promise.all([
+      api(`/chat/history?conversation_id=${id}`),
+      api(`/chat/sessions/${encodeURIComponent(id)}/status`).catch(() => ({ running: false })),
+    ]);
     if (revision === historyRequest) {
       renderMessages(history);
-      pollPending(history, id, revision);
+      if (taskStatus?.running) {
+        void resumeStreamingSession(id, revision, history);
+      } else {
+        pollPending(history, id, revision);
+      }
     }
   }
 }
@@ -1063,40 +1085,145 @@ $("#chat-session-search")?.addEventListener("input", () => {
 });
 renderMessages([]);
 
+function handleLiveTurnEvent(event, liveTurn, form, revision) {
+  if (event.type === "meta" && event.conversation_id) {
+    activeStreamConversation = event.conversation_id;
+    if (revision === historyRequest) {
+      conversation = event.conversation_id;
+      updateActiveSession();
+      void loadChat().catch(() => {});
+    }
+    return;
+  }
+  if (revision !== historyRequest) return;
+  if (event.type === "tool_start") {
+    const label = `正在查询 · ${CHAT_TOOL_LABELS[event.tool] || friendlyChatToolName(event.tool)}`;
+    liveTurn.setTool(label);
+    liveTurn.startTool(event);
+    status(form, `${label}…`);
+  }
+  if (event.type === "tool_end") {
+    liveTurn.setTool("已取得数据，正在汇总结论…");
+    liveTurn.endTool(event);
+    status(form, "正在整理结果…");
+  }
+  if (event.type === "token" && event.content) {
+    liveTurn.setTool("");
+    liveTurn.appendToken(event.content);
+  }
+}
+
+async function resumeStreamingSession(targetId, revision, history = []) {
+  if (activeChatAbort || revision !== historyRequest) return;
+  const form = $("#chat-form");
+  const abortController = new AbortController();
+  activeChatAbort = abortController;
+  activeStreamConversation = targetId;
+  setChatSendMode(true);
+  status(form, "正在同步生成进度…");
+
+  const lastUser = [...history].reverse().find(entry => entry.role === "user");
+  const liveTurn = appendStreamingTurn(lastUser?.content || "", { includeUser: false });
+  try {
+    const result = await streamChatSession(
+      targetId,
+      event => handleLiveTurnEvent(event, liveTurn, form, revision),
+      { signal: abortController.signal },
+    );
+
+    if (activeChatAbort === abortController) {
+      activeChatAbort = null;
+      activeStreamConversation = "";
+      setChatSendMode(false);
+    }
+    if (result?.already_completed) {
+      await loadChat();
+      const latest = await api(`/chat/history?conversation_id=${targetId}`);
+      if (revision === historyRequest) {
+        renderMessages(latest);
+        pollPending(latest, targetId, revision);
+        status(form, "");
+      }
+      return;
+    }
+    if (result?.stopped) {
+      if (revision === historyRequest) {
+        liveTurn.finalizeStopped();
+        status(form, "已停止生成");
+      }
+      await loadChat();
+      if (revision === historyRequest && conversation === targetId) {
+        const latest = await api(`/chat/history?conversation_id=${targetId}`);
+        if (revision === historyRequest) renderMessages(latest);
+      }
+      return;
+    }
+    const collectedTraces = liveTurn.getTraces();
+    if (result?.conversation_id && collectedTraces.length) {
+      recentTurnTraces.set(result.conversation_id, {
+        answer: result.answer || "",
+        traces: collectedTraces,
+      });
+    }
+    await loadChat();
+    if (revision === historyRequest && conversation === targetId) {
+      await switchConversation(targetId);
+      status(form, "");
+    }
+  } catch (error) {
+    if (error?.name === "AbortError") {
+      if (abortController.userStopped && revision === historyRequest) {
+        liveTurn.finalizeStopped();
+        status(form, "已停止生成");
+      }
+      return;
+    }
+    if (revision === historyRequest) liveTurn.finalizeError(error.message);
+    status(form, error.message, true);
+  } finally {
+    if (activeChatAbort === abortController) {
+      activeChatAbort = null;
+      activeStreamConversation = "";
+      setChatSendMode(false);
+    }
+  }
+}
+
 async function runChatTurn(data, { resetInput = false } = {}) {
   if (activeChatAbort) return;
   const form = $("#chat-form");
   const revision = historyRequest;
   const abortController = new AbortController();
   activeChatAbort = abortController;
+  activeStreamConversation = data.conversation_id || conversation || "";
   setChatSendMode(true);
   status(form, "处理中…");
 
   const liveTurn = appendStreamingTurn(data.message);
   if (resetInput) form.elements.message.value = "";
   try {
-    const result = await chatRequest(data, event => {
-      if (revision !== historyRequest) return;
-      if (event.type === "tool_start") {
-        const label = `正在查询 · ${CHAT_TOOL_LABELS[event.tool] || friendlyChatToolName(event.tool)}`;
-        liveTurn.setTool(label);
-        liveTurn.startTool(event);
-        status(form, `${label}…`);
-      }
-      if (event.type === "tool_end") {
-        liveTurn.setTool("已取得数据，正在汇总结论…");
-        liveTurn.endTool(event);
-        status(form, "正在整理结果…");
-      }
-      if (event.type === "token" && event.content) {
-        liveTurn.setTool("");
-        liveTurn.appendToken(event.content);
-      }
-    }, { signal: abortController.signal });
+    const result = await chatRequest(
+      data,
+      event => handleLiveTurnEvent(event, liveTurn, form, revision),
+      { signal: abortController.signal },
+    );
 
     if (activeChatAbort === abortController) {
       activeChatAbort = null;
+      activeStreamConversation = "";
       setChatSendMode(false);
+    }
+    if (result?.stopped) {
+      if (revision === historyRequest) {
+        liveTurn.finalizeStopped();
+        status(form, "已停止生成");
+      }
+      if (result.conversation_id) conversation = result.conversation_id;
+      await loadChat();
+      if (revision === historyRequest && conversation) {
+        await switchConversation(conversation);
+      }
+      return;
     }
     const collectedTraces = liveTurn.getTraces();
     if (result?.conversation_id && collectedTraces.length) {
@@ -1115,7 +1242,7 @@ async function runChatTurn(data, { resetInput = false } = {}) {
     status(form, "");
   } catch (error) {
     if (error?.name === "AbortError") {
-      if (revision === historyRequest) {
+      if (abortController.userStopped && revision === historyRequest) {
         liveTurn.finalizeStopped();
         status(form, "已停止生成");
       }
@@ -1126,6 +1253,7 @@ async function runChatTurn(data, { resetInput = false } = {}) {
   } finally {
     if (activeChatAbort === abortController) {
       activeChatAbort = null;
+      activeStreamConversation = "";
       setChatSendMode(false);
     }
   }
@@ -1134,8 +1262,18 @@ async function runChatTurn(data, { resetInput = false } = {}) {
 $("#chat-send").addEventListener("click", event => {
   if (!activeChatAbort) return;
   event.preventDefault();
+  const targetAbort = activeChatAbort;
+  const targetConversation = activeStreamConversation || conversation;
+  targetAbort.userStopped = true;
   status($("#chat-form"), "正在停止生成…");
-  activeChatAbort.abort();
+  if (targetConversation) {
+    void api(`/chat/sessions/${encodeURIComponent(targetConversation)}/stop`, "POST")
+      .catch(() => {})
+      .finally(() => {
+        void loadChat().catch(() => {});
+      });
+  }
+  targetAbort.abort();
 });
 
 $("#chat-form").addEventListener("submit", event => {

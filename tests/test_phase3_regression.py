@@ -329,8 +329,8 @@ class Phase3RegressionTests(unittest.TestCase):
 
         # 2. 静态资源 ?v= 版本一致性与引用存在性
         self.assertIn("/static/selection-workbench.css?v=5", self.index_html)
-        self.assertIn("/static/workbench.css?v=18", self.index_html)
-        self.assertIn("/static/app.js?v=21", self.index_html)
+        self.assertIn("/static/workbench.css?v=19", self.index_html)
+        self.assertIn("/static/app.js?v=22", self.index_html)
         self.assertIn("./selection-workbench.js?v=4", self.app_js)
         self.assertIn("./mcp-settings.js?v=3", self.app_js)
         self.assertIn("/static/rag.css?v=5", self.rag_html)

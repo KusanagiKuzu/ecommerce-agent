@@ -1,27 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
-from contextlib import suppress
 from datetime import date
 from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from langgraph.errors import NodeCancelledError
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
-from app.agents.llm import ModelError
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
 from app.db.models import ConversationMessage, ConversationSession, DailyReport, Research, Watch
 from app.deps import get_db
-from app.integrations.mcp_client import McpError
 from app.memory.service import MARKDOWN, _has_tool_markup, reference
+from app.services.chat_tasks import ChatTaskManager, get_chat_task_manager
 
 router = APIRouter(tags=["AI 助手与文案"])
 logger = logging.getLogger(__name__)
@@ -60,6 +56,15 @@ class TruncateSessionRequest(BaseModel):
     inclusive: bool = True
 
 
+def _require_visible_session(
+    db, memory, conversation_id: str, user_id: str
+) -> ConversationSession:
+    session_row = db.get(ConversationSession, conversation_id)
+    if session_row is None or session_row.user_id not in memory._visible_user_ids(user_id):
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return session_row
+
+
 @router.get("/chat/sessions")
 def get_chat_sessions(
     request: Request,
@@ -71,12 +76,17 @@ def get_chat_sessions(
     safe_limit = min(max(limit, 1), 100)
     memory = request.app.state.memory
     if q is not None and q.strip():
-        return memory.search_conversation_sessions(
+        items = memory.search_conversation_sessions(
             current_user.username, q, limit=safe_limit, db=db
         )
-    return memory.list_conversation_sessions(
-        db, user_id=current_user.username, limit=safe_limit
-    )
+    else:
+        items = memory.list_conversation_sessions(
+            db, user_id=current_user.username, limit=safe_limit
+        )
+    chat_tasks = get_chat_task_manager(request.app)
+    for item in items:
+        item["running"] = chat_tasks.is_running(item["id"])
+    return items
 
 
 @router.get("/chat/sessions/search")
@@ -88,9 +98,66 @@ def search_chat_sessions(
     db=Depends(get_db),
 ):
     safe_limit = min(max(limit, 1), 100)
-    return request.app.state.memory.search_conversation_sessions(
+    items = request.app.state.memory.search_conversation_sessions(
         current_user.username, q, limit=safe_limit, db=db
     )
+    chat_tasks = get_chat_task_manager(request.app)
+    for item in items:
+        item["running"] = chat_tasks.is_running(item["id"])
+    return items
+
+
+@router.get("/chat/sessions/{conversation_id}/status")
+def get_chat_session_status(
+    conversation_id: UUID,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """查询指定会话是否仍有后台生成任务在运行及已缓冲事件数。"""
+    conv_id = str(conversation_id)
+    _require_visible_session(db, request.app.state.memory, conv_id, current_user.username)
+    return get_chat_task_manager(request.app).get_status(conv_id)
+
+
+@router.get("/chat/sessions/{conversation_id}/stream")
+async def stream_chat_session(
+    conversation_id: UUID,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """断线续流：重放已缓冲的后台生成事件并继续实时推送后续 SSE 事件。"""
+    conv_id = str(conversation_id)
+    _require_visible_session(db, request.app.state.memory, conv_id, current_user.username)
+    db.commit()
+    chat_tasks = get_chat_task_manager(request.app)
+    return StreamingResponse(
+        _stream_task_events(
+            chat_tasks,
+            conv_id,
+            request=request,
+            replay_if_done=False,
+        ),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/chat/sessions/{conversation_id}/stop")
+async def stop_chat_session(
+    conversation_id: UUID,
+    request: Request,
+    current_user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    """显式停止当前会话后台生成任务并持久化半截回复。"""
+    conv_id = str(conversation_id)
+    _require_visible_session(db, request.app.state.memory, conv_id, current_user.username)
+    db.commit()
+    chat_tasks = get_chat_task_manager(request.app)
+    stopped = await chat_tasks.stop_task(conv_id)
+    return {"ok": True, "stopped": stopped, "conversation_id": conv_id}
 
 
 @router.patch("/chat/sessions/{conversation_id}")
@@ -328,143 +395,144 @@ async def chat(
     prior_id = turn_ctx.pop("prior_id")
     db.commit()
 
-    async def execute(
+    def build_invoke_context(
+        target_conversation_id: str,
         emit=None,
         *,
         stream_tokens: bool = False,
         cancel_event: asyncio.Event | None = None,
-    ):
-        result = await app.chat.ainvoke(
-            {
-                **turn_ctx,
-                "user_id": user_id,
-                "memory_context": memory_context,
-                "conversation_id": conversation_id,
-                "message": body.message,
-                "materials": body.materials,
-                "request_key": f"{conversation_id}:{prior_id}:{body.message}",
-                "prior_message_id": prior_id,
-                "emit": emit,
-                "stream_tokens": stream_tokens,
-                "cancel_event": cancel_event,
-                "date": body.report_date,
-                "research_id": body.research_id,
-                "watch_id": body.watch_id,
-            }
-        )
-        if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("流式会话已取消")
-        with app.sessions() as session:
-            app.memory.record_turn(
-                session,
-                conversation_id,
-                existing=existing,
-                prior_id=prior_id,
-                user_message=body.message,
-                materials=body.materials,
-                result=result,
-                user_id=user_id,
-            )
-        payload = {
-            "conversation_id": conversation_id,
-            "answer": result["answer"],
-            "rendered": MARKDOWN.render(result["answer"]),
-            "sources": [reference(source) for source in result["sources"]],
+    ) -> dict:
+        return {
+            **turn_ctx,
+            "user_id": user_id,
+            "memory_context": memory_context,
+            "conversation_id": target_conversation_id,
+            "message": body.message,
+            "materials": body.materials,
+            "request_key": f"{target_conversation_id}:{prior_id}:{body.message}",
+            "prior_message_id": prior_id,
+            "emit": emit,
+            "stream_tokens": stream_tokens,
+            "cancel_event": cancel_event,
+            "date": body.report_date,
+            "research_id": body.research_id,
+            "watch_id": body.watch_id,
         }
-        tool_results = [source for source in result["sources"] if source.get("raw")]
-        if tool_results:
-            payload["tool_results"] = tool_results
-        return payload
 
     if "text/event-stream" in request.headers.get("accept", ""):
-        cancel_event = asyncio.Event()
+        chat_tasks = get_chat_task_manager(request.app)
+        if chat_tasks.is_running(conversation_id):
+            raise HTTPException(409, "当前会话正在生成回复，请等待或停止后再试")
+        conversation_id, user_message_id = app.memory.create_user_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            prompt=body.message,
+            materials=body.materials,
+            raw_user_message=body.message,
+            prior_id=prior_id,
+            check_prior=existing,
+            db=db,
+        )
+
+        async def runner(emit, cancel_event: asyncio.Event):
+            return await app.chat.ainvoke(
+                build_invoke_context(
+                    conversation_id,
+                    emit=emit,
+                    stream_tokens=True,
+                    cancel_event=cancel_event,
+                )
+            )
+
+        chat_tasks.start_task(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            user_message_id=user_message_id,
+            runner=runner,
+            session_factory=app.sessions,
+            memory_service=app.memory,
+        )
         return StreamingResponse(
-            _stream_turn(
-                execute,
+            _stream_task_events(
+                chat_tasks,
                 conversation_id,
                 request=request,
-                cancel_event=cancel_event,
+                replay_if_done=True,
             ),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-    return await execute()
+
+    result = await app.chat.ainvoke(build_invoke_context(conversation_id))
+    with app.sessions() as session:
+        app.memory.record_turn(
+            session,
+            conversation_id,
+            existing=existing,
+            prior_id=prior_id,
+            user_message=body.message,
+            materials=body.materials,
+            result=result,
+            user_id=user_id,
+        )
+    payload = {
+        "conversation_id": conversation_id,
+        "answer": result["answer"],
+        "rendered": MARKDOWN.render(result["answer"]),
+        "sources": [reference(source) for source in result["sources"]],
+    }
+    tool_results = [source for source in result["sources"] if source.get("raw")]
+    if tool_results:
+        payload["tool_results"] = tool_results
+    return payload
 
 
-async def _stream_turn(
-    execute,
+async def _stream_task_events(
+    chat_tasks: ChatTaskManager,
     conversation_id: str,
     *,
     request: Request | None = None,
-    cancel_event: asyncio.Event | None = None,
+    replay_if_done: bool = True,
 ):
-    events: asyncio.Queue[dict] = asyncio.Queue()
-    emitted_tokens = False
-    effective_cancel = cancel_event or asyncio.Event()
+    state, snapshot, queue = chat_tasks.subscribe(conversation_id)
+    if state is None or (state.done and not replay_if_done):
+        done_payload = {
+            "type": "done",
+            "conversation_id": conversation_id,
+            "running": False,
+            "already_completed": True,
+        }
+        yield f"event: done\ndata: {json.dumps(done_payload, ensure_ascii=False)}\n\n"
+        return
 
-    def emit(event: dict):
-        nonlocal emitted_tokens
-        if effective_cancel.is_set():
-            return
-        if event.get("type") == "token" and event.get("content"):
-            emitted_tokens = True
-        events.put_nowait(event)
-
-    execute_kwargs: dict[str, object] = {"stream_tokens": True}
-    if "cancel_event" in inspect.signature(execute).parameters:
-        execute_kwargs["cancel_event"] = effective_cancel
-
-    async def run():
-        try:
-            payload = await execute(emit, **execute_kwargs)
-            if effective_cancel.is_set():
-                return
-            if not emitted_tokens and payload.get("answer"):
-                events.put_nowait({"type": "token", "content": payload["answer"]})
-            events.put_nowait({"type": "result", **payload})
-        except (asyncio.CancelledError, NodeCancelledError):
-            effective_cancel.set()
-            raise
-        except (ModelError, McpError) as exc:
-            events.put_nowait({"type": "error", "content": str(exc)})
-        except HTTPException as exc:
-            events.put_nowait({"type": "error", "content": str(exc.detail)})
-        except Exception:
-            logger.exception("Agent 会话执行失败")
-            events.put_nowait({"type": "error", "content": "Agent 会话执行失败，请稍后重试。"})
-        finally:
-            if not effective_cancel.is_set():
-                events.put_nowait({"type": "done", "conversation_id": conversation_id})
-
-    task = asyncio.create_task(run())
     try:
+        for event in snapshot:
+            if request is not None and await request.is_disconnected():
+                return
+            yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            if event.get("type") == "done":
+                return
+
+        if queue is None:
+            return
+
         while True:
-            if effective_cancel.is_set() or (
-                request is not None and await request.is_disconnected()
-            ):
-                effective_cancel.set()
-                task.cancel()
+            if request is not None and await request.is_disconnected():
                 break
             try:
-                event = await asyncio.wait_for(events.get(), timeout=0.1)
+                event = await asyncio.wait_for(queue.get(), timeout=0.1)
             except TimeoutError:
+                if state.done and queue.empty():
+                    break
                 continue
-            if effective_cancel.is_set():
-                task.cancel()
+            if event is None:
                 break
             yield f"event: {event['type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
-            if event["type"] == "done":
+            if event.get("type") == "done":
                 break
-    except (asyncio.CancelledError, GeneratorExit):
-        effective_cancel.set()
-        task.cancel()
-        raise
     finally:
-        effective_cancel.set()
-        if not task.done():
-            task.cancel()
-        with suppress(asyncio.CancelledError, Exception):
-            await task
+        if queue is not None:
+            state.subscribers.discard(queue)
 
 
 @router.post("/api/copy")

@@ -242,8 +242,8 @@ class ChatUiContractsTests(unittest.TestCase):
         self.assertIn("trash", defined_symbols)
         self.assertIn('<symbol id="edit" viewBox="0 0 24 24">', icons_svg)
 
-        self.assertIn("/static/workbench.css?v=18", self.index_html)
-        self.assertIn("/static/app.js?v=21", self.index_html)
+        self.assertIn("/static/workbench.css?v=19", self.index_html)
+        self.assertIn("/static/app.js?v=22", self.index_html)
 
         welcome_nodes = [
             node
@@ -331,6 +331,34 @@ class ChatUiContractsTests(unittest.TestCase):
         ):
             self.assertIn(specificity_selector, self.workbench_css)
         self.assertNotRegex(self.workbench_css, r"\.quick-question-card\s+span\s*\{")
+
+    def test_p3_s7_background_streaming_resume_and_explicit_stop_contracts(self) -> None:
+        self.assertRegex(
+            self.ui_js,
+            r"export\s+async\s+function\s+streamChatSession\s*\(\s*conversationId\s*,\s*onEvent\s*,\s*options\s*=\s*\{\}\s*\)",
+        )
+        self.assertIn("/chat/sessions/${encodeURIComponent(conversationId)}/stream", self.ui_js)
+        self.assertIn("already_completed", self.ui_js)
+        self.assertIn("stopped", self.ui_js)
+
+        self.assertIn("streamChatSession", self.app_js)
+        self.assertIn("resumeStreamingSession", self.app_js)
+        self.assertIn("/chat/sessions/${encodeURIComponent(id)}/status", self.app_js)
+        self.assertIn("/chat/sessions/${encodeURIComponent(targetConversation)}/stop", self.app_js)
+        self.assertIn("chat-session-running", self.app_js)
+        self.assertIn("生成中", self.app_js)
+        self.assertIn("includeUser: false", self.app_js)
+
+        # switchConversation must only abort frontend stream, never call /stop
+        switch_match = re.search(
+            r"async\s+function\s+switchConversation\s*\([^)]*\)\s*\{([\s\S]*?)\n\}",
+            self.app_js,
+        )
+        self.assertIsNotNone(switch_match, "Missing switchConversation in app.js")
+        self.assertNotIn("/stop", switch_match.group(1))
+
+        self.assertIn(".chat-session-running", self.workbench_css)
+        self.assertIn("@keyframes chat-running-pulse", self.workbench_css)
 
 
 if __name__ == "__main__":

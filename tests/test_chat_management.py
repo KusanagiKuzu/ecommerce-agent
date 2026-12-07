@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from langgraph.errors import NodeCancelledError
 from sqlalchemy import URL, select
@@ -20,6 +23,7 @@ from app.db.session import build_session_factory
 from app.env import Settings
 from app.main import create_app
 from app.memory.service import MemoryService
+from app.services.chat_tasks import get_chat_task_manager
 from tests.test_full_system import FakeSmartLLM
 
 
@@ -112,9 +116,40 @@ class FakeSlowDisconnectLLM(FakeSmartLLM):
         yield "第一段内容，"
         await asyncio.sleep(0.05)
         self.first_chunk_emitted = True
-        for _ in range(20):
-            await asyncio.sleep(0.05)
+        for _ in range(3):
+            await asyncio.sleep(0.03)
             yield "后续内容"
+
+
+class FakeControllableStreamLLM(FakeSmartLLM):
+    """Mock LLM：产出首段后等待外部释放，用于稳定验证续流、运行中状态与显式停止。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_chunk_emitted = threading.Event()
+        self.release_finish = threading.Event()
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        structured: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str = "auto",
+        concise: bool = False,
+        temperature: float = 0.2,
+    ) -> dict[str, Any]:
+        return {"role": "assistant", "content": ""}
+
+    async def stream_messages(self, messages: list[dict[str, Any]], *, temperature: float = 0.2):
+        yield "第一段内容，"
+        await asyncio.sleep(0.02)
+        self.first_chunk_emitted.set()
+        for _ in range(300):
+            if self.release_finish.is_set():
+                break
+            await asyncio.sleep(0.01)
+        yield "后续完整内容"
 
 
 class ChatStreamingCancelTests(unittest.IsolatedAsyncioTestCase):
@@ -261,7 +296,15 @@ class ChatManagementAPITests(unittest.TestCase):
                     events.append(json.loads(line[5:].strip()))
         return events
 
-    def test_sse_disconnect_cancels_stream_and_skips_record_turn(self) -> None:
+    def _parse_sse_text(self, body_text: str) -> list[dict[str, Any]]:
+        events = []
+        for frame in body_text.split("\n\n"):
+            for line in frame.splitlines():
+                if line.startswith("data:"):
+                    events.append(json.loads(line[5:].strip()))
+        return events
+
+    def test_sse_disconnect_keeps_background_task_running_and_persists_full_turn(self) -> None:
         llm = FakeSlowDisconnectLLM()
         app = create_app(settings=_make_settings(self.tmp_path / "sse_disconnect.db"), llm=llm)
         with TestClient(app) as client:
@@ -282,17 +325,148 @@ class ChatManagementAPITests(unittest.TestCase):
                     self.assertIn("第一段内容", body_text)
                     self.assertNotIn("event: result", body_text)
 
-            sessions = client.get("/chat/sessions", headers=admin_headers).json()
-            self.assertEqual(sessions, [])
+            meta_events = [e for e in self._parse_sse_text(body_text) if e.get("type") == "meta"]
+            self.assertEqual(len(meta_events), 1)
+            conv_id = meta_events[0]["conversation_id"]
+            self.assertGreater(meta_events[0]["user_message_id"], 0)
 
-            # 验证无 SQLite 写锁残留，后续正常会话可立即落库
-            normal_res = client.post(
-                "/chat",
-                headers=admin_headers,
-                json={"message": "现在有哪些 Agent 在工作？"},
+            # 用户消息已先行落库，后台任务继续运行直到完成
+            for _ in range(60):
+                st = client.get(f"/chat/sessions/{conv_id}/status", headers=admin_headers)
+                self.assertEqual(st.status_code, 200)
+                if not st.json()["running"]:
+                    break
+                time.sleep(0.03)
+
+            self.assertFalse(client.get(f"/chat/sessions/{conv_id}/status", headers=admin_headers).json()["running"])
+            history = client.get(f"/chat/history?conversation_id={conv_id}", headers=admin_headers).json()
+            self.assertEqual([m["role"] for m in history], ["user", "assistant"])
+            self.assertIn("第一段内容，后续内容", history[1]["content"])
+
+            sessions = client.get("/chat/sessions", headers=admin_headers).json()
+            self.assertEqual(len(sessions), 1)
+            self.assertFalse(sessions[0]["running"])
+
+    def test_stream_replay_running_status_and_already_completed_done(self) -> None:
+        llm = FakeControllableStreamLLM()
+        app = create_app(settings=_make_settings(self.tmp_path / "sse_resume.db"), llm=llm)
+        with TestClient(app) as client:
+            admin_headers = _auth_headers(client, "admin", "admin123")
+
+            async def fake_is_disconnected(self_req: Request) -> bool:
+                return llm.first_chunk_emitted.is_set()
+
+            with patch.object(Request, "is_disconnected", new=fake_is_disconnected):
+                with client.stream(
+                    "POST",
+                    "/chat",
+                    headers={**admin_headers, "Accept": "text/event-stream"},
+                    json={"message": "请帮我分析一下店里的普通运营问题"},
+                ) as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    first_body = "".join(resp.iter_text())
+
+            conv_id = next(e["conversation_id"] for e in self._parse_sse_text(first_body) if e.get("type") == "meta")
+
+            # 断线后会话列表中 running 为 True，且 /status 反映实时状态
+            sessions = client.get("/chat/sessions", headers=admin_headers).json()
+            self.assertEqual(len(sessions), 1)
+            self.assertTrue(sessions[0]["running"])
+            status_data = client.get(f"/chat/sessions/{conv_id}/status", headers=admin_headers).json()
+            self.assertTrue(status_data["running"])
+            self.assertGreaterEqual(status_data["event_count"], 2)
+
+            # 断线续流：先重放已缓冲的 meta + 第一段内容，释放门控后实时收到后续内容与 result/done
+            timer = threading.Timer(0.05, llm.release_finish.set)
+            timer.start()
+            try:
+                resumed_res = client.get(
+                    f"/chat/sessions/{conv_id}/stream",
+                    headers={**admin_headers, "Accept": "text/event-stream"},
+                )
+            finally:
+                timer.cancel()
+                llm.release_finish.set()
+
+            self.assertEqual(resumed_res.status_code, 200, resumed_res.text)
+            resumed_events = self._parse_sse_text(resumed_res.text)
+            tokens = "".join(e.get("content", "") for e in resumed_events if e.get("type") == "token")
+            self.assertIn("第一段内容，", tokens)
+            self.assertIn("后续完整内容", tokens)
+            self.assertTrue(any(e.get("type") == "result" for e in resumed_events))
+            self.assertTrue(any(e.get("type") == "done" for e in resumed_events))
+
+            # 已结束会话再次请求 /stream 应返回 already_completed: True
+            done_res = client.get(
+                f"/chat/sessions/{conv_id}/stream",
+                headers={**admin_headers, "Accept": "text/event-stream"},
             )
-            self.assertEqual(normal_res.status_code, 200, normal_res.text)
-            self.assertEqual(len(client.get("/chat/sessions", headers=admin_headers).json()), 1)
+            self.assertEqual(done_res.status_code, 200)
+            done_events = self._parse_sse_text(done_res.text)
+            self.assertEqual(len(done_events), 1)
+            self.assertEqual(done_events[0]["type"], "done")
+            self.assertFalse(done_events[0]["running"])
+            self.assertTrue(done_events[0]["already_completed"])
+
+    def test_explicit_stop_persists_partial_content_with_stopped_notice(self) -> None:
+        llm = FakeControllableStreamLLM()
+        app = create_app(settings=_make_settings(self.tmp_path / "sse_stop.db"), llm=llm)
+        with TestClient(app) as client:
+            admin_headers = _auth_headers(client, "admin", "admin123")
+
+            async def fake_is_disconnected(self_req: Request) -> bool:
+                return llm.first_chunk_emitted.is_set()
+
+            with patch.object(Request, "is_disconnected", new=fake_is_disconnected):
+                with client.stream(
+                    "POST",
+                    "/chat",
+                    headers={**admin_headers, "Accept": "text/event-stream"},
+                    json={"message": "请帮我分析一下店里的普通运营问题"},
+                ) as resp:
+                    self.assertEqual(resp.status_code, 200)
+                    body_text = "".join(resp.iter_text())
+
+            conv_id = next(e["conversation_id"] for e in self._parse_sse_text(body_text) if e.get("type") == "meta")
+            stop_res = client.post(f"/chat/sessions/{conv_id}/stop", headers=admin_headers)
+            self.assertEqual(stop_res.status_code, 200, stop_res.text)
+            self.assertEqual(
+                stop_res.json(),
+                {"ok": True, "stopped": True, "conversation_id": conv_id},
+            )
+
+            status_data = client.get(f"/chat/sessions/{conv_id}/status", headers=admin_headers).json()
+            self.assertFalse(status_data["running"])
+
+            history = client.get(f"/chat/history?conversation_id={conv_id}", headers=admin_headers).json()
+            self.assertEqual([m["role"] for m in history], ["user", "assistant"])
+            self.assertEqual(history[1]["content"], "第一段内容，\n\n（已手动停止生成）")
+
+    def test_cross_user_isolation_for_stream_status_and_stop(self) -> None:
+        app = create_app(settings=_make_settings(self.tmp_path / "stream_iso.db"), llm=FakeSmartLLM())
+        with TestClient(app) as client:
+            admin_headers = _auth_headers(client, "admin", "admin123")
+            alice_headers = self._create_user(client, admin_headers, "alice", "alice123")
+            bob_headers = self._create_user(client, admin_headers, "bob", "bob123")
+
+            conv_id = client.post(
+                "/chat",
+                headers=alice_headers,
+                json={"message": "现在有哪些 Agent 在工作？"},
+            ).json()["conversation_id"]
+
+            self.assertEqual(
+                client.get(f"/chat/sessions/{conv_id}/status", headers=bob_headers).status_code,
+                404,
+            )
+            self.assertEqual(
+                client.get(f"/chat/sessions/{conv_id}/stream", headers=bob_headers).status_code,
+                404,
+            )
+            self.assertEqual(
+                client.post(f"/chat/sessions/{conv_id}/stop", headers=bob_headers).status_code,
+                404,
+            )
 
     def test_rename_and_search_sessions_with_wildcard_escaping(self) -> None:
         app = create_app(settings=_make_settings(self.tmp_path / "search.db"), llm=FakeSmartLLM())
@@ -638,6 +812,85 @@ class ChatManagementAPITests(unittest.TestCase):
             self.assertIn("第 1 轮 · AI 结论", md)
             self.assertIn("工具执行摘要", md)
             self.assertIn("查看我们本地经营数据的整体经营概览", md)
+
+
+class MemoryTurnSplitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.tmp_path = Path(self._tmp.name)
+        db_url = URL.create("sqlite+pysqlite", database=str(self.tmp_path / "split.db"))
+        self.sessions = build_session_factory(db_url)
+        Base.metadata.create_all(self.sessions.kw["bind"])
+        self.memory = MemoryService(session_factory=self.sessions)
+
+    def tearDown(self) -> None:
+        self.sessions.kw["bind"].dispose()
+        self._tmp.cleanup()
+
+    def test_create_user_turn_and_finalize_assistant_turn_stopped_variants(self) -> None:
+        conv_id, user_msg_id = self.memory.create_user_turn(
+            user_id="alice",
+            conversation_id=None,
+            prompt="第一条问题",
+            title="自定义会话标题",
+        )
+        self.assertTrue(conv_id)
+        self.assertGreater(user_msg_id, 0)
+
+        # 跨用户不可写
+        with self.assertRaises(HTTPException) as ctx:
+            self.memory.create_user_turn(
+                user_id="bob",
+                conversation_id=conv_id,
+                prompt="越权追加",
+            )
+        self.assertEqual(ctx.exception.status_code, 404)
+
+        # 停止且有半截内容 -> 追加 \n\n（已手动停止生成）
+        self.memory.finalize_assistant_turn(
+            user_id="alice",
+            conversation_id=conv_id,
+            assistant_content="半截结论",
+            tool_records=[{"name": "query_sales", "content": "销量 100"}],
+            stopped=True,
+        )
+        msgs = self.memory.list_conversation_messages(conv_id, user_id="alice")
+        self.assertEqual([m["role"] for m in msgs], ["user", "assistant"])
+        self.assertEqual(msgs[1]["content"], "半截结论\n\n（已手动停止生成）")
+
+        # 停止且尚未产出任何 token -> 写入 （已手动停止生成）
+        conv_empty, _ = self.memory.create_user_turn(
+            user_id="alice",
+            conversation_id=None,
+            prompt="空输出停止",
+        )
+        self.memory.finalize_assistant_turn(
+            user_id="alice",
+            conversation_id=conv_empty,
+            assistant_content="",
+            stopped=True,
+        )
+        empty_msgs = self.memory.list_conversation_messages(conv_empty, user_id="alice")
+        self.assertEqual(empty_msgs[1]["content"], "（已手动停止生成）")
+
+    def test_get_chat_task_manager_lazy_init_without_lifespan(self) -> None:
+        class DummyState:
+            def __init__(self, sessions, memory) -> None:
+                self.sessions = sessions
+                self.memory = memory
+
+        class DummyApp:
+            def __init__(self, sessions, memory) -> None:
+                self.state = DummyState(sessions, memory)
+
+        dummy_app = DummyApp(self.sessions, self.memory)
+        m1 = get_chat_task_manager(dummy_app)
+        m2 = get_chat_task_manager(dummy_app)
+        self.assertIs(m1, m2)
+        self.assertEqual(
+            m1.get_status("nonexistent"),
+            {"conversation_id": "nonexistent", "running": False, "event_count": 0},
+        )
 
 
 if __name__ == "__main__":

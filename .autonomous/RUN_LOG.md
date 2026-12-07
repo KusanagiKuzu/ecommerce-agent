@@ -305,3 +305,16 @@
   - `docs/phase3_acceptance_report.md`: 输出 Phase 3（`P3-S1`~`P3-S6`）视觉升级交付清单与全量验收报告（标注 `P3-S7` 为后续 Epic 17 异步任务解耦切片）
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；105/105 离线单测在 `31.901s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P3-S7`（满足自动续推门禁，继续推进本轮第 4 个切片：AI 助手后台异步任务解耦与断线续流）
+
+
+## [RUN-016 / Slice 4] 2026-12-07 13:55 (Asia/Shanghai) — Slice P3-S7 (WATCHDOG_TIMEOUT)
+- **Status**: TIMEOUT_ROLLED_BACK（连续失败 `1/2`，未标 `[!] BLOCKED`）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 触发 480s 看门狗超时后强杀)
+- **Timeout Detail**:
+  - `feature-developer`（`7deb5a5f-2374-4a06-981b-92ac05771b49`）在实施 `P3-S7`（横跨 `app/services/chat_tasks.py`、`app/main.py`、`app/memory/service.py`、`app/routes/chat.py`、`app/static/ui.js`、`app/static/app.js`、`app/static/workbench.css` 及 6 份测试文件）时因改动面广且自跑全量 `qa_gate.py`（约 45s），总耗时超出 480s 看门狗阈值（定时器于 `05:54:35Z` 触发）。
+  - 已严格执行看门狗硬规则：调用 `manage_subagents(Action='kill')` 终止子智能体，使用 `git checkout -- app/ tests/` 与删除未追踪临时文件清理全部未提交脏改动，保证基线 `85c3d50` 干净无污染。
+- **Run Summary (`RUN-016`)**:
+  - 成功交付并推送 3 个原子切片：`P3-S4` (`f1d56b1`)、`P3-S5` (`92b29eb`)、`P3-S6` (`85c3d50`)，全量回归基线提升至 105/105 PASS。
+  - 无模型额度/限流告警（`last_quota_warning: null`）。
+  - 路线图剩余唯一未完成切片：`P3-S7`。提示下一轮：可告知 `feature-developer` 先由其专注编写代码+局部针对性单测（把全量 `qa_gate.py` 留给 `qa-verifier`），以大幅缩短开发阶段耗时避免再次触及 480s 看门狗。
+- **Next**: `P3-S7`（由下一 2 小时周期从干净基线 `85c3d50` 继续推进）

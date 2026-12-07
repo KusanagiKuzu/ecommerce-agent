@@ -877,6 +877,7 @@ function updateActiveSession() {
     const active = item.dataset.conversation === conversation;
     item.classList.toggle("is-active", active);
     item.setAttribute("aria-pressed", String(active));
+    item.closest(".chat-session-row")?.classList.toggle("is-active", active);
   });
 }
 
@@ -905,7 +906,7 @@ async function loadChat() {
       item.message_count ? el("small", `${item.message_count} 条`) : el("small", ""),
     );
     entry.append(el("span", item.title), meta);
-    const rename = button("重命名", () => {
+    const rename = button("", () => {
       const nextTitle = window.prompt("请输入新的会话标题（1-120 字）：", item.title || "");
       if (nextTitle == null) return;
       const cleaned = nextTitle.trim();
@@ -919,9 +920,11 @@ async function loadChat() {
         return "会话已重命名。";
       });
     }, "ghost-button chat-session-rename");
+    rename.replaceChildren(createSvgUseIcon("edit", 14));
     rename.setAttribute("aria-label", `重命名会话 ${item.title}`);
+    rename.setAttribute("title", "重命名会话");
 
-    const remove = button("删除", () => {
+    const remove = button("", () => {
       if (conversation === item.id && isChatStreaming()) {
         status(chatHistoryPanel, "当前会话正在生成回复，请稍后删除。");
         return;
@@ -934,7 +937,9 @@ async function loadChat() {
         return "会话已删除。";
       });
     }, "ghost-button chat-session-delete");
+    remove.replaceChildren(createSvgUseIcon("trash", 14));
     remove.setAttribute("aria-label", `删除会话 ${item.title}`);
+    remove.setAttribute("title", "删除会话");
 
     const rowActions = el("div", null, { class: "chat-session-row-actions" });
     rowActions.append(rename, remove);

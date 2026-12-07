@@ -258,3 +258,15 @@
   - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步版本参数校验并新增 `test_p3_s2_finance_dashboard_grid_colors_readout_import_collapse_and_calculator_copy`
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；98/98 离线单测在 `23.574s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P3-S3`（满足自动续推门禁，继续推进本轮第 3 个切片）
+
+
+## [RUN-015 / Slice 3] 2026-12-07 12:26 (Asia/Shanghai) — Slice P3-S3
+- **Status**: SUCCESS（达到单轮 `max_slices_per_run=3` 上限，本轮圆满收尾）
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit, 含 1 轮 CSS 优先级定向修复) -> `qa-verifier` (flash, 2 轮全量通过) -> `code-reviewer` (flash, 首轮 `CHANGES_REQUESTED` -> 复核 `APPROVED`)
+- **Changes**:
+  - `app/static/icons.svg` & `app/static/app.js`: 新增 `<symbol id="edit">`；`loadChat()` 将会话重命名/删除改为纯 SVG 图标按钮（`createSvgUseIcon("edit"/"trash", 14)`），保留类名、`aria-label`、`title` 与 `aria-pressed`；`updateActiveSession()` 同步 `.is-active` 状态类
+  - `app/static/index.html`: 优化 `#chat-welcome-template` 副标题排版并升级 6 张 `.quick-question-card` 为带 `.quick-question-badge` 场景图标徽章的 2×3 卡片网格；递增 `workbench.css?v=16`、`app.js?v=19`
+  - `app/static/workbench.css`: 去除 `.chat-panel` 双重外框，打造居中大留白阅读流（`max-width: 800px`，保留 `.chat-markdown` `72ch` 与 `.chat-table-scroll`）、底部悬浮圆角输入坞及轻盈胶囊 `.chat-tool-trace`；重构 `.chat-session-row` 单行对齐与悬停/聚焦/选中/触摸显现紧凑操作按钮；补齐高权重 CSS 选择器（`.chat-session-row-actions .chat-session-rename:hover:not(:disabled)`、`.chat-session-delete:hover:not(:disabled)`、`button.chat-session-item:hover:not(:disabled)`、`button.quick-question-card:hover:not(:disabled)`、`.quick-question-copy span`）防止被 `.ghost-button`/`button` 基础规则覆盖
+  - `tests/test_chat_ui_contracts.py` & `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步版本参数校验并新增 `test_p3_s3_icons_and_welcome_grid_contracts`、`test_p3_s3_session_compact_icon_actions_and_immersive_css_contracts`
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；100/100 离线单测在 `23.659s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` 复核 `APPROVED`。
+- **Next**: `P3-S4`（本轮已完成 `3/3` 切片上限，下一周期从 `P3-S4` 市场商品动态、选品工作台视觉细节与表头防折行重构起步）

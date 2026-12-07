@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=15" />
+    <link rel="stylesheet" href="/static/workbench.css?v=16" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=18" type="module"></script>
+    <script src="/static/app.js?v=19" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -557,31 +557,61 @@
           <svg class="ui-icon" width="48" height="48" aria-hidden="true"><use href="/static/icons.svg#assistant"></use></svg>
         </div>
         <h3>欢迎使用 AI 运营助手</h3>
-        <p>支持多 Agent 协同诊断、实时流式解答、长短期偏好记忆与外部 MCP 取数</p>
+        <p class="chat-welcome-subtitle">融合多 Agent 协同诊断、实时流式解答、偏好记忆与外部 MCP 取数</p>
         <div class="quick-questions">
           <button class="quick-btn quick-question-card" type="button" data-question="帮我分析近期天猫与抖音平台主营品类的销量大盘趋势与价格带分布。">
-            <strong>大盘趋势</strong>
-            <span>洞察天猫/抖音品类月度销量趋势与核心价格带</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#trend"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>大盘趋势</strong>
+              <span>洞察天猫与抖音品类月度销量趋势与核心价格带</span>
+            </span>
           </button>
           <button class="quick-btn quick-question-card" type="button" data-question="请结合成本、退货率与推广占比，帮我核算主推 SKU 的毛利率与保本 ROI。">
-            <strong>利润与 ROI 核对</strong>
-            <span>精确核算单品毛利率、保本 ROI 与推广安全线</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#currency"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>利润与 ROI 核对</strong>
+              <span>精确核算单品毛利率、保本 ROI 与推广安全线</span>
+            </span>
           </button>
           <button class="quick-btn quick-question-card" type="button" data-question="汇总近期关注竞品的价格、促销与主图变动，并分析买家评价核心痛点。">
-            <strong>竞品洞察</strong>
-            <span>追踪竞品价格/促销异动与社媒口碑差评归因</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#activity"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>竞品洞察</strong>
+              <span>追踪竞品价格及促销异动与社媒口碑差评归因</span>
+            </span>
           </button>
           <button class="quick-btn quick-question-card" type="button" data-question="最近一份日报里有哪些销量、转化率或库存异常？请协同排查原因并给出动作建议。">
-            <strong>异常诊断</strong>
-            <span>多 Agent 联动定位下滑 SKU、库存告急与退款波动</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#alert"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>异常诊断</strong>
+              <span>多 Agent 联动定位下滑 SKU、库存告急与退款波动</span>
+            </span>
           </button>
           <button class="quick-btn quick-question-card" type="button" data-question="最近一份日报里销量与销售额最高的 SKU 是什么？">
-            <strong>热销 SKU 复盘</strong>
-            <span>快速提取近期经营日报中领跑单品的成交表现</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#sales"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>热销 SKU 复盘</strong>
+              <span>快速提取近期经营日报中领跑单品的成交表现</span>
+            </span>
           </button>
           <button class="quick-btn quick-question-card" type="button" data-question="当前有哪些 Agent 在工作？MCP 接入情况如何？">
-            <strong>系统与数据源状态</strong>
-            <span>检查各运营 Agent 协同能力与外部 MCP 连接情况</span>
+            <span class="quick-question-badge" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" aria-hidden="true"><use href="/static/icons.svg#plug"></use></svg>
+            </span>
+            <span class="quick-question-copy">
+              <strong>系统与数据源状态</strong>
+              <span>检查各运营 Agent 协同能力与外部 MCP 连接情况</span>
+            </span>
           </button>
         </div>
       </div>

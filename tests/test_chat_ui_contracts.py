@@ -235,6 +235,103 @@ class ChatUiContractsTests(unittest.TestCase):
             {},
         )
 
+    def test_p3_s3_icons_and_welcome_grid_contracts(self) -> None:
+        icons_svg = (STATIC_DIR / "icons.svg").read_text(encoding="utf-8")
+        defined_symbols = set(re.findall(r'<symbol\s+id="([^"]+)"', icons_svg))
+        self.assertIn("edit", defined_symbols)
+        self.assertIn("trash", defined_symbols)
+        self.assertIn('<symbol id="edit" viewBox="0 0 24 24">', icons_svg)
+
+        self.assertIn("/static/workbench.css?v=16", self.index_html)
+        self.assertIn("/static/app.js?v=19", self.index_html)
+
+        welcome_nodes = [
+            node
+            for node in self.dom.elements
+            if any(anc.get("id") == "chat-welcome-template" for anc in node["ancestors"])
+        ]
+        self.assertTrue(
+            any("chat-welcome-subtitle" in node["attrs"].get("class", "").split() for node in welcome_nodes),
+            "#chat-welcome-template must include .chat-welcome-subtitle",
+        )
+        cards = [
+            node
+            for node in welcome_nodes
+            if "quick-question-card" in node["attrs"].get("class", "").split()
+        ]
+        self.assertEqual(len(cards), 6)
+        combined_questions = " ".join(node["attrs"].get("data-question", "") for node in cards)
+        for keyword in ("大盘", "ROI", "竞品", "异常"):
+            self.assertIn(keyword, combined_questions)
+
+        badges = [
+            node
+            for node in welcome_nodes
+            if "quick-question-badge" in node["attrs"].get("class", "").split()
+        ]
+        self.assertEqual(len(badges), 6)
+
+        welcome_uses = [
+            node["attrs"].get("href", "")
+            for node in welcome_nodes
+            if node["tag"] == "use" and "icons.svg#" in node["attrs"].get("href", "")
+        ]
+        self.assertGreaterEqual(len(welcome_uses), 7)
+        for href in welcome_uses:
+            symbol_id = href.split("icons.svg#", 1)[1]
+            self.assertIn(symbol_id, defined_symbols, f"Missing symbol #{symbol_id} in icons.svg")
+
+    def test_p3_s3_session_compact_icon_actions_and_immersive_css_contracts(self) -> None:
+        self.assertIn('createSvgUseIcon("edit", 14)', self.app_js)
+        self.assertIn('createSvgUseIcon("trash", 14)', self.app_js)
+        self.assertIn('"ghost-button chat-session-rename"', self.app_js)
+        self.assertIn('"ghost-button chat-session-delete"', self.app_js)
+        self.assertIn('rename.setAttribute("title",', self.app_js)
+        self.assertIn('remove.setAttribute("title",', self.app_js)
+        self.assertIn('item.setAttribute("aria-pressed", String(active))', self.app_js)
+        self.assertIn('.closest(".chat-session-row")?.classList.toggle("is-active", active)', self.app_js)
+
+        for selector_or_rule in (
+            "grid-template-columns: repeat(3, minmax(0, 1fr));",
+            "grid-template-columns: repeat(2, minmax(0, 1fr));",
+            "grid-template-columns: minmax(0, 1fr);",
+            ".chat-session-row:hover .chat-session-row-actions",
+            ".chat-session-row:focus-within .chat-session-row-actions",
+            ".chat-session-row.is-active .chat-session-row-actions",
+            "@media (hover: none)",
+            "opacity: 0;",
+            "pointer-events: none;",
+            ".chat-session-meta",
+            ".chat-messages > .chat-message",
+            "margin-inline: auto;",
+            "border-radius: 18px;",
+            "border-radius: 999px;",
+            ".chat-tool-trace[open]",
+            ".chat-send-btn.is-stop",
+            ".chat-message-actions",
+            ".chat-inline-edit",
+            "#chat-session-search",
+        ):
+            self.assertIn(selector_or_rule, self.workbench_css)
+
+        panel_match = re.search(r"(?:^|\n)\.chat-panel\s*\{([^}]+)\}", self.workbench_css)
+        self.assertIsNotNone(panel_match, "Missing .chat-panel rule in workbench.css")
+        panel_block = panel_match.group(1)
+        self.assertIn("border: 0;", panel_block)
+        self.assertIn("background: transparent;", panel_block)
+        self.assertIn("box-shadow: none;", panel_block)
+
+        # Specificity guards against .ghost-button:hover:not(:disabled) & button:hover:not(:disabled)
+        for specificity_selector in (
+            ".chat-session-row-actions .chat-session-rename:hover:not(:disabled)",
+            ".chat-session-row-actions .chat-session-delete:hover:not(:disabled)",
+            "button.chat-session-item:hover:not(:disabled)",
+            "button.quick-question-card:hover:not(:disabled)",
+            ".quick-question-copy span",
+        ):
+            self.assertIn(specificity_selector, self.workbench_css)
+        self.assertNotRegex(self.workbench_css, r"\.quick-question-card\s+span\s*\{")
+
 
 if __name__ == "__main__":
     unittest.main()

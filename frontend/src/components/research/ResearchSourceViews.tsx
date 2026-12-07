@@ -1,0 +1,703 @@
+import * as React from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
+
+export type QueryKind = "social" | "categories" | "monthly" | "ranking" | "detail" | "reviews";
+export type PlatformKey = "tmall" | "jd" | "douyin" | "xhs";
+
+export const QUERY_LABELS: Record<QueryKind, string> = {
+  social: "讨论样本",
+  categories: "类目候选",
+  monthly: "月销量趋势",
+  ranking: "销量排行",
+  detail: "商品属性",
+  reviews: "买家评价",
+};
+
+export const QUERY_PLATFORMS: Record<QueryKind, PlatformKey[]> = {
+  social: ["xhs", "douyin"],
+  categories: ["tmall", "jd", "douyin"],
+  monthly: ["tmall", "jd", "douyin"],
+  ranking: ["tmall", "jd", "douyin"],
+  detail: ["tmall", "jd", "douyin"],
+  reviews: ["tmall", "jd"],
+};
+
+export const QUERY_GUIDES: Record<QueryKind, string> = {
+  social: "采集小红书或抖音的真实种草笔记与用户讨论，适合看卖点与痛点。",
+  categories: "先查出平台准确的类目名称，后续查「月度销量趋势」或「热销排行」更精准。",
+  monthly: "查看该类目近几个月的销量、销售额与环比趋势（月份留空默认近 3 个完整月）。",
+  ranking: "拉取类目下的热销商品榜单与成交价格带，结果中可直接点击查看单品详情。",
+  detail: "根据商品编号查询单个商品的价格、规格属性与主卖点。",
+  reviews: "根据商品编号采集买家真实评价，用于分析产品口碑与差评痛点。",
+};
+
+export const PLATFORM_LABELS: Record<string, string> = {
+  tmall: "天猫",
+  taobao: "淘宝",
+  jd: "京东",
+  douyin: "抖音",
+  xhs: "小红书",
+  pdd: "拼多多",
+  amazon: "亚马逊",
+  shopee: "Shopee",
+  mcp: "MCP",
+};
+
+export const PHASE_LABELS: Record<string, string> = {
+  queued: "等待取数",
+  running: "取数中",
+  finished: "任务完成",
+  cancelled: "已取消",
+  awaiting_approval: "待确认查询",
+  paused: "任务暂停",
+};
+
+export const TOOL_LABELS: Record<string, [string, string]> = {
+  run: ["执行市场数据查询", "发起一次具体的平台数据查询（如销量、排行、社媒讨论、商品详情等）"],
+  discover: ["查看支持的数据目录", "查看该数据源开放了哪些平台、指标和可查操作"],
+  task: ["查询任务进度与结果", "按任务编号查看异步采集任务的实时进度，或读取已完成的结果"],
+  export: ["导出查询结果文件", "将已完成的查询任务结果导出为文件"],
+  cancel: ["取消运行中的任务", "按任务编号中止正在排队或采集中的外部任务"],
+  get_pricing: ["查看数据计费标准", "查看不同数据查询接口的积分/额度消耗规则"],
+  get_usage: ["查看账户剩余额度", "查询当前账号的接口用量与剩余可用额度"],
+  connection_status: ["检查数据源连接状态", "核对当前外部数据源服务是否在线正常"],
+  docs: ["查看数据源接口文档", "读取该数据源提供的官方能力说明与参数文档"],
+  list_operations: ["查看支持的数据能力", "查看当前数据源开放的查询操作目录"],
+  get_operation_schema: ["查看操作说明", "查看某个查询操作支持的参数说明"],
+  search_values: ["查找类目 / 品牌原值", "按关键词搜索平台准确的类目名或品牌名"],
+  query_metrics: ["查询月度销量与大盘指标", "按类目、品牌或平台查询月度销量/销售额趋势"],
+  search_products: ["搜索平台商品", "按关键词在电商平台检索商品列表与编号"],
+  get_product_detail: ["获取商品详情", "按商品 ID 查询标题、价格、主图与卖点属性"],
+  get_product_reviews: ["获取买家评价", "按商品 ID 拉取买家评论与评分样本"],
+  search_social: ["检索社媒种草与讨论", "在小红书或抖音检索热门笔记、互动数与评论"],
+  get_task_status: ["查询异步任务进度", "按任务编号读取正在采集中的查询结果"],
+  approve_task: ["确认并执行估价任务", "确认外部计费任务继续执行"],
+  keyword_research: ["关键词拓展与热度查询", "查询核心词的搜索热度与相关长尾词"],
+};
+
+export const FIELD_LABELS: Record<string, string> = {
+  keyword: "关键词",
+  keywords: "关键词",
+  query: "搜索词",
+  q: "搜索词",
+  platform: "目标平台",
+  site: "站点",
+  marketplace: "站点",
+  operation: "查询操作",
+  field: "查询字段",
+  category: "类目名称",
+  category_l1: "一级类目",
+  category_l2: "二级类目",
+  category_l3: "三级类目",
+  brand: "品牌名称",
+  product_id: "商品编号（ID）",
+  item_id: "商品编号（ID）",
+  sku: "SKU 编码",
+  asin: "ASIN 编号",
+  url: "商品链接",
+  start: "起始月份",
+  end: "结束月份",
+  start_date: "开始日期",
+  end_date: "结束日期",
+  start_month: "起始月份",
+  end_month: "结束月份",
+  days: "查询天数",
+  page: "页码",
+  page_num: "页码",
+  page_size: "每页条数",
+  limit: "返回条数",
+  top_k: "返回条数",
+  sort: "排序方式",
+  order_by: "排序字段",
+  include_details: "同时获取详情与评论",
+  include_comments: "同时获取评论",
+  task_id: "任务编号",
+  task_ref: "任务编号",
+  filters: "筛选条件",
+  metrics: "统计指标",
+  group_by: "分组维度",
+  input: "查询参数对象",
+};
+
+export const ENUM_LABELS: Record<string, string> = {
+  tmall: "天猫",
+  taobao: "淘宝",
+  jd: "京东",
+  douyin: "抖音",
+  xhs: "小红书",
+  pdd: "拼多多",
+  amazon: "亚马逊",
+  shopee: "Shopee",
+  category_l1: "一级类目",
+  category_l2: "二级类目",
+  category_l3: "三级类目",
+  brand: "品牌",
+};
+
+export function platformLabel(key: string): string {
+  return PLATFORM_LABELS[key] || key;
+}
+
+export function friendlyToolName(name: string, description = ""): string {
+  const exact = TOOL_LABELS[name];
+  if (exact) return exact[0];
+  const lower = String(name || "").toLowerCase();
+  if (lower.includes("review") || lower.includes("comment")) return "买家评价查询";
+  if (lower.includes("detail") || lower.includes("item") || lower.includes("asin")) return "商品详情查询";
+  if (lower.includes("social") || lower.includes("note") || lower.includes("post")) return "社媒讨论查询";
+  if (lower.includes("rank") || lower.includes("top")) return "热销榜单查询";
+  if (lower.includes("metric") || lower.includes("sales") || lower.includes("trend")) return "销量趋势查询";
+  if (lower.includes("search") || lower.includes("find")) return "关键词 / 商品搜索";
+  if (lower.includes("task") || lower.includes("status")) return "任务进度 / 状态查询";
+  if (lower.includes("keyword")) return "关键词热度分析";
+  if (description && /[\u4e00-\u9fff]/.test(description)) {
+    const first = description.split(/[。！？\n]/)[0].trim();
+    if (first.length >= 3 && first.length <= 22) return first;
+  }
+  return name;
+}
+
+export function friendlyToolDescription(name: string, description?: string): string {
+  const exact = TOOL_LABELS[name];
+  if (description && /[\u4e00-\u9fff]/.test(description)) return description;
+  if (exact) return exact[1];
+  return description || `调用「${friendlyToolName(name)}」获取外部数据并加入当前研究项目。`;
+}
+
+export function friendlyFieldLabel(key: string, schema: Record<string, unknown> = {}): string {
+  if (FIELD_LABELS[key]) return FIELD_LABELS[key];
+  if (typeof schema.title === "string" && /[\u4e00-\u9fff]/.test(schema.title)) {
+    return schema.title;
+  }
+  return key.replace(/_/g, " ");
+}
+
+function fmtNum(val: unknown): string {
+  if (val == null || val === "") return "—";
+  const n = Number(val);
+  if (!Number.isFinite(n)) return String(val);
+  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+}
+
+function fmtPct(val: unknown): string {
+  if (val == null || val === "") return "—";
+  const n = Number(val);
+  if (!Number.isFinite(n)) return String(val);
+  const sign = n > 0 ? "+" : "";
+  return `${sign}${(n * 100).toFixed(1)}%`;
+}
+
+export function CrossPlatformCompareTable({
+  sources,
+}: {
+  sources: Array<Record<string, unknown>>;
+}) {
+  const rows = React.useMemo(() => {
+    const out: Array<{
+      month: string;
+      platform: string;
+      scope: string;
+      units: string;
+      unitsMom: string;
+      posts: string;
+      postsMom: string;
+      ref: string;
+    }> = [];
+
+    for (const src of sources) {
+      const input = (src.input ?? {}) as Record<string, unknown>;
+      const filters = Array.isArray(input.filters)
+        ? (input.filters as Array<Record<string, unknown>>)
+        : [];
+      const scope = String(filters[0]?.value ?? input.query ?? "");
+      const ref = String(src.ref ?? "");
+      const plat = platformLabel(String(src.platform ?? ""));
+      const data = (src.data ?? {}) as Record<string, unknown>;
+
+      if (src.kind === "monthly" && Array.isArray(data.points)) {
+        for (const p of data.points as Array<Record<string, unknown>>) {
+          out.push({
+            month: String(p.month ?? ""),
+            platform: plat,
+            scope,
+            units: fmtNum(p.units),
+            unitsMom: fmtPct(p.units_mom),
+            posts: "—",
+            postsMom: "—",
+            ref,
+          });
+        }
+      } else if (src.kind === "social" && Array.isArray(data.months)) {
+        for (const m of data.months as Array<Record<string, unknown>>) {
+          out.push({
+            month: String(m.month ?? ""),
+            platform: plat,
+            scope,
+            units: "—",
+            unitsMom: "—",
+            posts: fmtNum(m.posts),
+            postsMom: fmtPct(m.posts_mom),
+            ref,
+          });
+        }
+      }
+    }
+    return out.sort((a, b) => b.month.localeCompare(a.month));
+  }, [sources]);
+
+  if (rows.length === 0) return null;
+
+  return (
+    <div className="border-b border-border-subtle pb-6">
+      <h3 className="mb-3 text-[13px] font-semibold text-foreground">跨平台月度对比</h3>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-border text-muted-foreground">
+              <th className="py-2 pr-4 text-left font-medium">月份</th>
+              <th className="py-2 px-3 text-left font-medium">平台</th>
+              <th className="py-2 px-3 text-left font-medium">范围</th>
+              <th className="py-2 px-3 text-right font-medium">销量</th>
+              <th className="py-2 px-3 text-right font-medium">销量环比</th>
+              <th className="py-2 px-3 text-right font-medium">样本帖子</th>
+              <th className="py-2 px-3 text-right font-medium">样本环比</th>
+              <th className="py-2 pl-3 text-left font-medium">来源</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border-subtle">
+            {rows.map((r, i) => (
+              <tr key={`${r.month}-${r.ref}-${i}`} className="hover:bg-surface-hover/40">
+                <td className="py-2 pr-4 font-mono text-foreground">{r.month}</td>
+                <td className="py-2 px-3 text-foreground">{r.platform}</td>
+                <td className="py-2 px-3 text-foreground-secondary">{r.scope || "—"}</td>
+                <td className="py-2 px-3 text-right tabular-nums text-foreground">{r.units}</td>
+                <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                  {r.unitsMom}
+                </td>
+                <td className="py-2 px-3 text-right tabular-nums text-foreground">{r.posts}</td>
+                <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                  {r.postsMom}
+                </td>
+                <td className="py-2 pl-3 font-mono text-muted-foreground">{r.ref}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+interface ResearchSourceDataViewProps {
+  source: Record<string, unknown>;
+  taskRequest?: Record<string, unknown>;
+  onSelectCategory: (platform: PlatformKey, field: string, value: string) => void;
+  onInspectProduct: (platform: PlatformKey, productId: string) => void;
+}
+
+export function ResearchSourceDataView({
+  source,
+  taskRequest,
+  onSelectCategory,
+  onInspectProduct,
+}: ResearchSourceDataViewProps) {
+  const [postsOpen, setPostsOpen] = React.useState(false);
+  const kind = String(source.kind ?? "");
+  const plat = String(source.platform ?? "") as PlatformKey;
+  const data = source.data as Record<string, unknown> | unknown[] | undefined;
+
+  if (!data) return null;
+
+  if (kind === "mcp") {
+    const hasContent = Array.isArray(data)
+      ? data.length > 0
+      : typeof data === "object" && Object.keys(data).length > 0;
+    if (!hasContent) return null;
+    return (
+      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+        {Array.isArray(data) ? data.join("\n\n") : JSON.stringify(data, null, 2)}
+      </pre>
+    );
+  }
+
+  if (kind === "monthly" && !Array.isArray(data) && Array.isArray(data.points) && data.points.length) {
+    const points = data.points as Array<Record<string, unknown>>;
+    const peak = data.peak as Record<string, unknown> | undefined;
+    const low = data.low as Record<string, unknown> | undefined;
+    return (
+      <div className="space-y-2.5">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-border text-muted-foreground">
+                <th className="py-2 pr-4 text-left font-medium">月份</th>
+                <th className="py-2 px-3 text-right font-medium">销量</th>
+                <th className="py-2 px-3 text-right font-medium">销售额</th>
+                <th className="py-2 px-3 text-right font-medium">销量环比</th>
+                <th className="py-2 pl-3 text-right font-medium">销售额环比</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-subtle">
+              {points.map((row, idx) => (
+                <tr key={idx} className="hover:bg-surface-hover/40">
+                  <td className="py-2 pr-4 font-mono text-foreground">{String(row.month ?? "")}</td>
+                  <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                    {fmtNum(row.units)}
+                  </td>
+                  <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                    {fmtNum(row.gmv)}
+                  </td>
+                  <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                    {fmtPct(row.units_mom)}
+                  </td>
+                  <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary">
+                    {fmtPct(row.gmv_mom)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {peak && low && (
+          <p className="text-xs text-muted-foreground">
+            样本销量最高月 {String(peak.month)}，最低月 {String(low.month)}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  if (kind === "social" && !Array.isArray(data) && Number(data.sample_posts) > 0) {
+    const months = Array.isArray(data.months) ? (data.months as Array<Record<string, unknown>>) : [];
+    const terms = Array.isArray(data.terms) ? (data.terms as Array<Record<string, unknown>>) : [];
+    const posts = Array.isArray(data.posts) ? (data.posts as Array<Record<string, unknown>>) : [];
+    const hasAnyCommentText = posts.some(
+      (p) => Array.isArray(p.comment_items) && p.comment_items.length > 0,
+    );
+
+    return (
+      <div className="space-y-4">
+        <p className="text-xs text-muted-foreground">
+          搜索样本 {fmtNum(data.sample_posts)} 条，其中 {fmtNum(data.undated_posts)} 条无发布日期。
+        </p>
+
+        {months.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-border text-muted-foreground">
+                  <th className="py-2 pr-4 text-left font-medium">发布月份</th>
+                  <th className="py-2 px-3 text-right font-medium">样本帖子</th>
+                  <th className="py-2 px-3 text-right font-medium">样本量环比</th>
+                  <th className="py-2 px-3 text-right font-medium">评论量</th>
+                  <th className="py-2 pl-3 text-right font-medium">有评论数据的帖子</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {months.map((row, idx) => (
+                  <tr key={idx}>
+                    <td className="py-2 pr-4 font-mono text-foreground">{String(row.month ?? "")}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {fmtNum(row.posts)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                      {fmtPct(row.posts_mom)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {fmtNum(row.comment_total)}
+                    </td>
+                    <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary">
+                      {fmtNum(row.posts_with_comments_metric)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {terms.length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-border text-muted-foreground">
+                  <th className="py-2 pr-4 text-left font-medium">月份</th>
+                  <th className="py-2 px-3 text-left font-medium">话题词</th>
+                  <th className="py-2 px-3 text-right font-medium">提及帖子</th>
+                  <th className="py-2 pl-3 text-right font-medium">环比</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border-subtle">
+                {terms.map((row, idx) => (
+                  <tr key={idx}>
+                    <td className="py-2 pr-4 font-mono text-foreground">{String(row.month ?? "")}</td>
+                    <td className="py-2 px-3 text-foreground">{String(row.term ?? "")}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {fmtNum(row.count)}
+                    </td>
+                    <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary">
+                      {fmtPct(row.mom)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {posts.length > 0 && (
+          <div>
+            <button
+              type="button"
+              onClick={() => setPostsOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground hover:opacity-80 cursor-pointer"
+            >
+              {postsOpen ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+              {hasAnyCommentText
+                ? `查看帖子与对应评论样本（${posts.length} 条）`
+                : `查看帖子样本（${posts.length} 条）`}
+            </button>
+
+            {postsOpen && (
+              <div className="mt-2.5 overflow-x-auto">
+                <table className="w-full border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-border text-muted-foreground">
+                      <th className="py-2 pr-4 text-left font-medium">帖子内容与对应评论</th>
+                      <th className="py-2 px-3 text-left font-medium">发布月份</th>
+                      <th className="py-2 px-3 text-right font-medium">点赞数</th>
+                      <th className="py-2 pl-3 text-right font-medium">评论数</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle">
+                    {posts.map((post, idx) => {
+                      const title = String(post.title ?? "");
+                      const text = String(post.text ?? "");
+                      const comments = Array.isArray(post.comment_items)
+                        ? (post.comment_items as Array<Record<string, unknown>>)
+                        : [];
+                      return (
+                        <tr key={idx} className="align-top">
+                          <td className="py-2.5 pr-4 space-y-1.5">
+                            <div className="flex items-start gap-1.5">
+                              <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                                帖子
+                              </span>
+                              <span className="font-medium text-foreground">
+                                {title || text || "（无标题帖子）"}
+                              </span>
+                            </div>
+                            {title && text && text !== title && (
+                              <p className="text-foreground-secondary leading-relaxed">
+                                {text.length > 180 ? `${text.slice(0, 180)}…` : text}
+                              </p>
+                            )}
+                            {comments.length > 0 ? (
+                              <div className="space-y-1 border-l-2 border-border-subtle pl-2.5">
+                                {comments.map((c, ci) => (
+                                  <div key={ci} className="text-[11.5px] text-foreground-secondary">
+                                    <span className="mr-1.5 rounded bg-surface-subtle px-1 py-0.5 text-[10px] text-muted-foreground">
+                                      评论
+                                    </span>
+                                    {c.author ? `${String(c.author)}：` : ""}
+                                    {String(c.text ?? "")}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : Number(post.comments) > 0 ? (
+                              <p className="text-[11px] text-muted-foreground">
+                                未拉取评论正文（勾选「同时采集帖子详情与首层评论」重查可查看评论）
+                              </p>
+                            ) : null}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-muted-foreground whitespace-nowrap">
+                            {String(post.month || "—")}
+                          </td>
+                          <td className="py-2.5 px-3 text-right tabular-nums text-foreground">
+                            {fmtNum(post.likes)}
+                          </td>
+                          <td className="py-2.5 pl-3 text-right tabular-nums text-foreground">
+                            {fmtNum(post.comments)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (kind === "categories" && Array.isArray(data) && data.length > 0) {
+    const reqInput = (taskRequest?.input ?? {}) as Record<string, unknown>;
+    const fieldName = String(reqInput.field ?? "category_l3");
+    const values: string[] = [];
+    for (const row of data as Array<Record<string, unknown>>) {
+      const v = row.value ?? row.raw_value ?? row.name ?? row.label ?? row[fieldName];
+      if (typeof v === "string") values.push(v);
+    }
+    if (values.length === 0) return null;
+    return (
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-border text-muted-foreground">
+              <th className="py-2 pr-4 text-left font-medium">
+                平台类目名称（点击右侧按钮自动填入查询表单）
+              </th>
+              <th className="py-2 pl-4 text-right font-medium">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border-subtle">
+            {values.map((val, idx) => (
+              <tr key={idx} className="hover:bg-surface-hover/40">
+                <td className="py-2 pr-4 text-foreground">{val}</td>
+                <td className="py-2 pl-4 text-right">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => onSelectCategory(plat, fieldName, val)}
+                  >
+                    选用此类目
+                  </Button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  if (kind === "ranking" && !Array.isArray(data) && Array.isArray(data.items) && data.items.length) {
+    const items = data.items as Array<Record<string, unknown>>;
+    const bands = Array.isArray(data.price_bands)
+      ? (data.price_bands as Array<Record<string, unknown>>)
+      : [];
+    return (
+      <div className="space-y-4">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-border text-muted-foreground">
+                <th className="py-2 pr-4 text-left font-medium">商品 ID</th>
+                <th className="py-2 px-3 text-right font-medium">销量</th>
+                <th className="py-2 px-3 text-right font-medium">销售额</th>
+                <th className="py-2 px-3 text-right font-medium">平均成交价</th>
+                <th className="py-2 pl-3 text-right font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border-subtle">
+              {items.map((row, idx) => {
+                const avgPrice =
+                  Number(row.units) > 0 && row.gmv != null
+                    ? `¥${fmtNum(Number(row.gmv) / Number(row.units))}`
+                    : "—";
+                const pid = String(row.product_id ?? "");
+                return (
+                  <tr key={idx} className="hover:bg-surface-hover/40">
+                    <td className="py-2 pr-4 font-mono text-foreground">{pid}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {fmtNum(row.units)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {fmtNum(row.gmv)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                      {avgPrice}
+                    </td>
+                    <td className="py-2 pl-3 text-right">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => onInspectProduct(plat, pid)}
+                      >
+                        查商品属性
+                      </Button>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+
+        {bands.length > 0 && (
+          <div className="space-y-2">
+            <p className="text-xs text-muted-foreground">
+              价格带按榜单商品的销售额除以销量划分。
+            </p>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-border text-muted-foreground">
+                    <th className="py-2 pr-4 text-left font-medium">平均成交价区间</th>
+                    <th className="py-2 px-3 text-right font-medium">商品数</th>
+                    <th className="py-2 pl-3 text-right font-medium">榜单样本占比</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {bands.map((b, idx) => (
+                    <tr key={idx}>
+                      <td className="py-2 pr-4 text-foreground">{String(b.band ?? "")}</td>
+                      <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                        {fmtNum(b.products)}
+                      </td>
+                      <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary">
+                        {fmtPct(b.share)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (kind === "detail" && !Array.isArray(data) && Object.keys(data).length > 0) {
+    return (
+      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+        {JSON.stringify(data, null, 2)}
+      </pre>
+    );
+  }
+
+  if (kind === "reviews" && Array.isArray(data) && data.length > 0) {
+    return (
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-xs">
+          <thead>
+            <tr className="border-b border-border text-muted-foreground">
+              <th className="py-2 pr-4 text-left font-medium">评价内容</th>
+              <th className="py-2 pl-4 text-right font-medium">评分</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border-subtle">
+            {(data as Array<Record<string, unknown>>).map((r, idx) => (
+              <tr key={idx}>
+                <td className="py-2 pr-4 text-foreground">{String(r.text ?? "")}</td>
+                <td className="py-2 pl-4 text-right tabular-nums text-foreground-secondary">
+                  {fmtNum(r.rating)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  return null;
+}

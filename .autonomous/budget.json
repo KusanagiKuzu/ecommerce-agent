@@ -1,0 +1,25 @@
+{
+  "mode": "normal",
+  "cadence_hours": 2,
+  "quota_window_hours": 5,
+  "continue_on_success": true,
+  "max_slices_per_run": 10,
+  "max_run_minutes": 115,
+  "lock_ttl_minutes": 25,
+  "stop_on_slice_failure": true,
+  "stop_on_quota_warning": true,
+  "max_fix_retries": 2,
+  "max_consecutive_slice_failures": 2,
+  "subagent_timeouts_seconds": {
+    "codebase-researcher": 180,
+    "feature-developer": 480,
+    "qa-verifier": 240,
+    "code-reviewer": 180
+  },
+  "test_command_timeout_seconds": 60,
+  "allow_paid_mcp_in_auto": false,
+  "target_branch": "feat/phase3-ui-redesign",
+  "auto_push": true,
+  "forbidden_branches": ["main", "master"],
+  "last_quota_warning": null
+}

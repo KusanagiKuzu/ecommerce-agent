@@ -35,6 +35,22 @@ def _strip_optional_quotes(value: str) -> str:
     return value
 
 
+def _positive_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except ValueError:
+        return default
+    if value <= 0 or value != value or value in (float("inf"), float("-inf")):
+        return default
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str | URL = DEFAULT_DATABASE_URL
@@ -50,6 +66,10 @@ class Settings:
     admin_password: str = field(default="admin123", repr=False)
     daily_hour: int = 9
     scheduler_enabled: bool = True
+    mcp_connect_timeout: float = 20.0
+    mcp_read_timeout: float = 60.0
+    mcp_session_timeout: float = 90.0
+    mcp_trust_env: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -85,4 +105,9 @@ class Settings:
             daily_hour=hour,
             scheduler_enabled=os.environ.get("SCHEDULER_ENABLED", "1").lower()
             not in {"0", "false"},
+            mcp_connect_timeout=_positive_float_env("MCP_CONNECT_TIMEOUT", 20.0),
+            mcp_read_timeout=_positive_float_env("MCP_READ_TIMEOUT", 60.0),
+            mcp_session_timeout=_positive_float_env("MCP_SESSION_TIMEOUT", 90.0),
+            mcp_trust_env=os.environ.get("MCP_TRUST_ENV", "").strip().lower()
+            in {"1", "true", "yes", "on"},
         )

@@ -7,7 +7,7 @@ import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -46,9 +46,11 @@ from app.routes import (
     selection,
     settings as mcp_settings,
 )
+from app.services.chat_tasks import ChatTaskManager
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).with_name("static")
+FRONTEND_DIST_DIR = STATIC_DIR / "dist"
 
 
 def _init_database_and_admin(sessions, settings: Settings) -> None:
@@ -61,7 +63,7 @@ def _init_database_and_admin(sessions, settings: Settings) -> None:
             Base.metadata.create_all(connection)
             ensure_sqlite_dev_schema(connection)
     except OperationalError as exc:
-        raise RuntimeError("SQLite 初始化失败，请检查数据库文件路径及目录写入权限") from exc
+        raise RuntimeError("数据库初始化失败，请检查数据库连接配置及权限") from exc
 
     with sessions() as db:
         ensure_default_admin(
@@ -116,6 +118,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     rag_engine = _build_hybrid_rag_engine(sessions, model)
     ops_for_scheduler = operations_agent if getattr(model, "api_key", True) else None
     scheduler = AutomationScheduler(sessions, settings, ops_for_scheduler)
+    chat_tasks = ChatTaskManager(session_factory=sessions, memory_service=memory)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI):
@@ -130,6 +133,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker
+            await chat_tasks.shutdown()
             sessions.kw["bind"].dispose()
 
     application = FastAPI(title="电商 Agent 运营工作台", version="2.0.0", lifespan=lifespan)
@@ -144,6 +148,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     application.state.chat = orchestrator
     application.state.rag_engine = rag_engine
     application.state.scheduler = scheduler
+    application.state.chat_tasks = chat_tasks
 
     application.add_middleware(
         TrustedHostMiddleware,
@@ -163,6 +168,12 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         return response
 
     application.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+    if (FRONTEND_DIST_DIR / "assets").is_dir():
+        application.mount(
+            "/assets",
+            StaticFiles(directory=FRONTEND_DIST_DIR / "assets"),
+            name="frontend-assets",
+        )
     for router in (
         auth_router,
         chat.router,
@@ -178,7 +189,12 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @application.exception_handler(ModelError)
     @application.exception_handler(McpError)
     async def service_error(_: Request, exc):
-        return JSONResponse({"detail": str(exc)}, status_code=503)
+        payload = {"detail": str(exc)}
+        diagnostic = getattr(exc, "diagnostic", None)
+        if isinstance(exc, McpError) and diagnostic is not None:
+            payload["ok"] = False
+            payload["diagnostic"] = diagnostic
+        return JSONResponse(payload, status_code=503)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request: Request, exc: RequestValidationError):
@@ -187,17 +203,27 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         details = [{field: issue[field] for field in ("loc", "msg", "type")} for issue in exc.errors()]
         return JSONResponse({"detail": details}, status_code=422)
 
-    @application.get("/login", include_in_schema=False)
-    def login_page():
-        return FileResponse(STATIC_DIR / "login.html", headers={"Cache-Control": "no-cache"})
+    def _spa_index():
+        dist_index = FRONTEND_DIST_DIR / "index.html"
+        if not dist_index.is_file():
+            raise HTTPException(
+                503,
+                "前端尚未构建，请先运行 `npm --prefix frontend run build`。",
+            )
+        return FileResponse(dist_index, headers={"Cache-Control": "no-cache"})
 
     @application.get("/", include_in_schema=False)
-    def dashboard():
-        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
-
+    @application.get("/login", include_in_schema=False)
+    @application.get("/competitors", include_in_schema=False)
+    @application.get("/market", include_in_schema=False)
+    @application.get("/consumer", include_in_schema=False)
+    @application.get("/copy", include_in_schema=False)
+    @application.get("/assistant", include_in_schema=False)
     @application.get("/rag", include_in_schema=False)
-    def knowledge_page():
-        return FileResponse(STATIC_DIR / "rag.html", headers={"Cache-Control": "no-cache"})
+    @application.get("/settings", include_in_schema=False)
+    @application.get("/users", include_in_schema=False)
+    def spa_routes():
+        return _spa_index()
 
     @application.get("/api/status")
     def status(
@@ -208,8 +234,12 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         enabled_mcp = db.scalar(
             select(func.count(McpConnection.id)).where(McpConnection.enabled.is_(True))
         )
+        bind = db.get_bind()
+        database_dialect = (
+            bind.dialect.name if bind is not None else sessions.kw["bind"].dialect.name
+        )
         return {
-            "database": "sqlite",
+            "database": database_dialect,
             "model": bool(settings.deepseek_key),
             "market_source": source.name if source else None,
             "daily_hour": settings.daily_hour,

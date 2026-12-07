@@ -1,6 +1,10 @@
+from collections.abc import Mapping
+from datetime import date
 import hashlib
 import json
 import os
+import re
+from typing import Any
 from app.db.models import McpConnection
 from app.integrations.mcp_client import McpClient, McpError, listed_tools, market_connection, tool_object
 
@@ -250,6 +254,82 @@ def _resolved_items(pages):
             continue
 
 
+_GROUP_VALUE_KEYS = ("data", "rows", "items", "matches", "values")
+_GROUP_META_KEYS = ("field", "name", "keyword", "kw")
+_CONTAINER_KEYS = (
+    "error",
+    "task_ref",
+    "meta",
+    "data",
+    "rows",
+    "items",
+    "results",
+    "matches",
+    "values",
+    "additional_results",
+    "searches",
+)
+
+
+def _group_meta(node: dict, default_name: str | None = None) -> dict[str, str]:
+    meta = {
+        key: node[key]
+        for key in _GROUP_META_KEYS
+        if isinstance(node.get(key), str) and node[key]
+    }
+    if default_name and "name" not in meta:
+        meta["name"] = default_name
+    return meta
+
+
+def _is_search_group(node: object) -> bool:
+    return isinstance(node, dict) and any(
+        isinstance(node.get(key), (list, dict)) for key in _GROUP_VALUE_KEYS
+    )
+
+
+def _flatten_group_items(group: dict, default_name: str | None = None) -> list[dict]:
+    meta = _group_meta(group, default_name=default_name)
+    output: list[dict] = []
+    for key in _GROUP_VALUE_KEYS:
+        nested = group.get(key)
+        if isinstance(nested, list):
+            for item in nested:
+                if isinstance(item, dict):
+                    output.append({**meta, **item})
+                elif isinstance(item, str):
+                    output.append({**meta, "value": item})
+            if output:
+                return output
+        elif isinstance(nested, dict):
+            rows = records(nested)
+            if rows:
+                return [{**meta, **row} for row in rows]
+    return output
+
+
+def _extract_additional_groups(container: object) -> list[dict]:
+    output: list[dict] = []
+    if isinstance(container, list):
+        for item in container:
+            if _is_search_group(item):
+                output.extend(_flatten_group_items(item))
+            elif isinstance(item, dict):
+                output.append(item)
+    elif isinstance(container, dict):
+        for name, item in container.items():
+            name_str = str(name)
+            if _is_search_group(item):
+                output.extend(_flatten_group_items(item, default_name=name_str))
+            elif isinstance(item, list):
+                for entry in item:
+                    if isinstance(entry, dict):
+                        output.append({"name": name_str, **entry})
+                    elif isinstance(entry, str):
+                        output.append({"name": name_str, "value": entry})
+    return output
+
+
 def records(payload: dict | None) -> list[dict]:
     if not payload:
         return []
@@ -257,19 +337,45 @@ def records(payload: dict | None) -> list[dict]:
         return list(_resolved_items(payload["result_pages"]))
     if "task_ref" in payload and "results" in payload:
         return list(_resolved_items([payload]))
+
+    has_additional = any(key in payload for key in ("additional_results", "searches"))
+    top_meta = _group_meta(payload) if has_additional else {}
+    primary_rows: list[dict] = []
     for key in ("data", "rows", "items", "results", "matches", "values"):
         data = payload.get(key)
         if isinstance(data, list) and data:
-            rows = [row for row in data if isinstance(row, dict)]
-            if key in {"matches", "values"}:
-                rows.extend({"value": row} for row in data if isinstance(row, str))
+            if key == "results" and any(_is_search_group(row) for row in data):
+                rows: list[dict] = []
+                for row in data:
+                    if _is_search_group(row):
+                        rows.extend(_flatten_group_items(row))
+                    elif isinstance(row, dict):
+                        rows.append(row)
+            else:
+                rows = [row for row in data if isinstance(row, dict)]
+                if key in {"matches", "values"}:
+                    rows.extend({"value": row} for row in data if isinstance(row, str))
             if rows:
-                return rows
+                primary_rows = [{**top_meta, **row} for row in rows] if top_meta else rows
+                break
         if isinstance(data, dict):
             rows = records(data)
             if rows:
-                return rows
-    return [] if any(key in payload for key in ("error", "task_ref", "meta", "data")) else [payload]
+                primary_rows = [{**top_meta, **row} for row in rows] if top_meta else rows
+                break
+
+    if has_additional:
+        extra_rows: list[dict] = []
+        for extra_key in ("additional_results", "searches"):
+            if extra_key in payload:
+                extra_rows.extend(_extract_additional_groups(payload.get(extra_key)))
+        combined = primary_rows + extra_rows
+        if combined:
+            return combined
+    elif primary_rows:
+        return primary_rows
+
+    return [] if any(key in payload for key in _CONTAINER_KEYS) else [payload]
 
 
 def native_records(payload: dict) -> list[dict]:
@@ -285,3 +391,182 @@ def native_records(payload: dict) -> list[dict]:
         else:
             output.append(item)
     return output
+
+
+_CACHE_IGNORED_PARAM_KEYS = frozenset(
+    {
+        "dry_run",
+        "max_credits",
+        "request_key",
+        "idempotency_key",
+        "approved_plan_digest",
+        "quote_token",
+        "wait_seconds",
+        "task_query",
+    }
+)
+_ORDER_INSENSITIVE_LIST_KEYS = frozenset(
+    {"metrics", "group_by", "filters", "values", "fields"}
+)
+_MONTH_PREFIX_RE = re.compile(
+    r"^(\d{4})-(0[1-9]|1[0-2])(?:-(0[1-9]|[12]\d|3[01]))?(?:[T\s].*)?$"
+)
+_DATA_THROUGH_KEYS = ("data_through", "dataThrough")
+_NESTED_DATA_THROUGH_CONTAINERS = (
+    "meta",
+    "data",
+    "coverage",
+    "summary",
+    "info",
+    "pagination",
+)
+_NESTED_DATA_THROUGH_KEYS = (
+    "data_through",
+    "dataThrough",
+    "latest_month",
+    "end_month",
+    "through",
+)
+_ROW_DATE_KEYS = (
+    "data_through",
+    "dataThrough",
+    "month",
+    "stat_month",
+    "period",
+    "date",
+    "day",
+)
+
+
+def _normalize_year_month(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    match = _MONTH_PREFIX_RE.match(raw)
+    if not match:
+        return None
+    year = int(match.group(1))
+    month = int(match.group(2))
+    day_text = match.group(3)
+    if day_text is not None:
+        try:
+            date(year, month, int(day_text))
+        except ValueError:
+            return None
+    return f"{year:04d}-{month:02d}"
+
+
+def latest_closed_calendar_month(*, today: date | None = None) -> str:
+    """返回指定日期（默认当天）对应的上一个已完整结束的自然月 YYYY-MM。"""
+    ref_day = today or date.today()
+    if ref_day.month == 1:
+        return f"{ref_day.year - 1:04d}-12"
+    return f"{ref_day.year:04d}-{ref_day.month - 1:02d}"
+
+
+def _canonicalize_cache_value(value: Any, *, key_name: str | None = None) -> Any:
+    if isinstance(value, Mapping):
+        normalized: dict[str, Any] = {}
+        for raw_key in sorted(value.keys(), key=lambda item: str(item)):
+            str_key = str(raw_key)
+            if str_key in _CACHE_IGNORED_PARAM_KEYS:
+                continue
+            item_val = value[raw_key]
+            if item_val is None:
+                continue
+            if str_key == "dataset" and isinstance(item_val, str):
+                normalized[str_key] = item_val.strip().lower()
+            elif str_key in {"kw", "keyword"} and isinstance(item_val, str):
+                normalized[str_key] = item_val.strip()
+            else:
+                normalized[str_key] = _canonicalize_cache_value(
+                    item_val, key_name=str_key
+                )
+        return normalized
+    if isinstance(value, (list, tuple)):
+        items = [_canonicalize_cache_value(item) for item in value]
+        if key_name in _ORDER_INSENSITIVE_LIST_KEYS:
+            items.sort(
+                key=lambda item: json.dumps(
+                    item, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+                )
+            )
+        return items
+    return value
+
+
+def normalize_cache_params(
+    operation: str, params: Mapping[str, Any]
+) -> tuple[str, str]:
+    """过滤非业务运行期参数并对等价结构稳定归一化，返回 (dataset, sha256_hex)。"""
+    dataset = str(params.get("dataset") or "").strip().lower() if isinstance(params, Mapping) else ""
+    canonical_params = (
+        _canonicalize_cache_value(params) if isinstance(params, Mapping) else {}
+    )
+    canonical_obj = {
+        "operation": str(operation or "").strip(),
+        "dataset": dataset,
+        "params": canonical_params,
+    }
+    serialized = json.dumps(
+        canonical_obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
+    return dataset, hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def extract_data_through(
+    payload: Any, params: Mapping[str, Any] | None = None
+) -> str | None:
+    """从 KlearData 返回体或请求 time 参数中提取截止自然月 YYYY-MM。"""
+    if isinstance(payload, Mapping):
+        for key in _DATA_THROUGH_KEYS:
+            parsed = _normalize_year_month(payload.get(key))
+            if parsed:
+                return parsed
+        for container_key in _NESTED_DATA_THROUGH_CONTAINERS:
+            nested = payload.get(container_key)
+            if isinstance(nested, Mapping):
+                for key in _NESTED_DATA_THROUGH_KEYS:
+                    parsed = _normalize_year_month(nested.get(key))
+                    if parsed:
+                        return parsed
+        row_months: list[str] = []
+        for row in records(dict(payload)):
+            if not isinstance(row, Mapping):
+                continue
+            for key in _ROW_DATE_KEYS:
+                parsed = _normalize_year_month(row.get(key))
+                if parsed:
+                    row_months.append(parsed)
+                    break
+        if row_months:
+            return max(row_months)
+
+    if isinstance(params, Mapping):
+        time_spec = params.get("time")
+        if isinstance(time_spec, Mapping):
+            for key in ("end", "month", "data_through"):
+                parsed = _normalize_year_month(time_spec.get(key))
+                if parsed:
+                    return parsed
+        for key in ("data_through", "month", "end"):
+            parsed = _normalize_year_month(params.get(key))
+            if parsed:
+                return parsed
+
+    return None
+
+
+def is_closed_calendar_month(
+    data_through: str | None, *, today: date | None = None
+) -> bool:
+    """严格判断 data_through 对应自然月是否严格早于 today 所在自然月。"""
+    normalized = _normalize_year_month(data_through)
+    if not normalized:
+        return False
+    ref_day = today or date.today()
+    year = int(normalized[:4])
+    month = int(normalized[5:7])
+    return (year, month) < (ref_day.year, ref_day.month)

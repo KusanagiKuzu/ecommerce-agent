@@ -8,14 +8,13 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert
 
 from app.agents.product_research_agent import research_context
 from app.analysis.research import build_query, compact_fallback_query, research_summary
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
 from app.db.models import Evidence, McpConnection, Research, utc_now
-from app.db.session import begin_immediate
+from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
     QUERY_OPERATIONS,
@@ -285,7 +284,7 @@ async def query_source(
         sort_keys=True,
     )
     key = hashlib.sha256(fingerprint.encode()).hexdigest()
-    statement = insert(Evidence).values(
+    statement = dialect_insert(db, Evidence).values(
         research_id=research_id,
         request_key=key,
         kind=body.kind,

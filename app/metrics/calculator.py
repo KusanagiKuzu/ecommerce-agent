@@ -2,8 +2,39 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+
+MONEY_QUANT = Decimal("0.01")
+
+FINANCE_FIELDS: tuple[str, ...] = (
+    "sales",
+    "product_cost",
+    "ad_spend",
+    "platform_fee",
+    "logistics_fee",
+    "refund_amount",
+)
+
+FINANCE_FIELD_LABELS: dict[str, str] = {
+    "sales": "销售额(sales)",
+    "product_cost": "商品成本(product_cost)",
+    "ad_spend": "推广/广告费(ad_spend)",
+    "platform_fee": "平台佣金/服务费(platform_fee)",
+    "logistics_fee": "物流/运费(logistics_fee)",
+    "refund_amount": "退款金额(refund_amount)",
+}
+
+FINANCE_FORMULAS: dict[str, str] = {
+    "gross_profit": "sales - refund_amount - product_cost",
+    "gross_margin": "gross_profit / sales",
+    "net_profit": "sales - refund_amount - product_cost - ad_spend - platform_fee - logistics_fee",
+    "net_margin": "net_profit / sales",
+    "ad_roi": "sales / ad_spend",
+    "breakeven_roi": "1 / gross_margin",
+    "acos": "ad_spend / sales",
+    "refund_rate": "refund_amount / sales",
+}
 
 
 def ratio(numerator, denominator):
@@ -144,3 +175,158 @@ def calculate_daily_metrics(day: date, rows: list[Any]):
         sales_change=comparable_growth("sales"),
     )
     return summary, result
+
+
+def _to_decimal(value: Any) -> Decimal | None:
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        return value
+    return Decimal(str(value))
+
+
+def _quantize_money(value: Decimal | None) -> Decimal | None:
+    if value is None:
+        return None
+    return value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+def _strict_decimal_sum(rows: list[Any], field: str) -> Decimal | None:
+    """严格汇总财务字段：只要任一行缺失（None）即返回 None，严禁将 None 当作 0。"""
+    if not rows:
+        return None
+    total = Decimal("0")
+    for row in rows:
+        val = _to_decimal(getattr(row, field, None))
+        if val is None:
+            return None
+        total += val
+    return _quantize_money(total)
+
+
+def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
+    """基于 StoreDaily 记录进行确定性 Decimal 财务核算，严格遵循反幻觉原则。"""
+    row_count = len(rows)
+    if row_count == 0:
+        return {
+            "row_count": 0,
+            "sales": None,
+            "product_cost": None,
+            "ad_spend": None,
+            "platform_fee": None,
+            "logistics_fee": None,
+            "refund_amount": None,
+            "gross_profit": None,
+            "gross_margin": None,
+            "net_profit": None,
+            "net_margin": None,
+            "ad_roi": None,
+            "breakeven_roi": None,
+            "loss_making_ad_warning": False,
+            "ad_roi_status": "insufficient_data",
+            "acos": None,
+            "refund_rate": None,
+            "missing_fields": [],
+            "missing_row_counts": {},
+            "is_complete": False,
+            "missing_notice": "当前筛选范围内没有已导入的经营/财务数据，无法核算财务指标。请先导入经营及成本费用明细。",
+            "formulas": dict(FINANCE_FORMULAS),
+        }
+
+    missing_fields: list[str] = []
+    missing_row_counts: dict[str, int] = {}
+    totals: dict[str, Decimal | None] = {}
+
+    for field in FINANCE_FIELDS:
+        missing_count = sum(1 for row in rows if getattr(row, field, None) is None)
+        if missing_count > 0:
+            missing_fields.append(field)
+            missing_row_counts[field] = missing_count
+            totals[field] = None
+        else:
+            totals[field] = _strict_decimal_sum(rows, field)
+
+    sales = totals["sales"]
+    product_cost = totals["product_cost"]
+    ad_spend = totals["ad_spend"]
+    platform_fee = totals["platform_fee"]
+    logistics_fee = totals["logistics_fee"]
+    refund_amount = totals["refund_amount"]
+
+    if sales is not None and refund_amount is not None and product_cost is not None:
+        gross_profit = _quantize_money(sales - refund_amount - product_cost)
+    else:
+        gross_profit = None
+
+    gross_margin = ratio(gross_profit, sales)
+
+    if (
+        sales is not None
+        and refund_amount is not None
+        and product_cost is not None
+        and ad_spend is not None
+        and platform_fee is not None
+        and logistics_fee is not None
+    ):
+        net_profit = _quantize_money(
+            sales - refund_amount - product_cost - ad_spend - platform_fee - logistics_fee
+        )
+    else:
+        net_profit = None
+
+    net_margin = ratio(net_profit, sales)
+    ad_roi = ratio(sales, ad_spend)
+    if gross_margin is not None and gross_margin > Decimal("0"):
+        breakeven_roi = (Decimal("1") / gross_margin).quantize(
+            Decimal("0.000001"), rounding=ROUND_HALF_UP
+        )
+    else:
+        breakeven_roi = None
+
+    if ad_roi is not None and breakeven_roi is not None:
+        loss_making_ad_warning = ad_roi < breakeven_roi
+        ad_roi_status = "loss_making" if loss_making_ad_warning else "healthy"
+    else:
+        loss_making_ad_warning = False
+        ad_roi_status = "insufficient_data"
+
+    acos = ratio(ad_spend, sales)
+    refund_rate = ratio(refund_amount, sales)
+
+    is_complete = len(missing_fields) == 0
+    if missing_fields:
+        missing_detail = "、".join(
+            f"{FINANCE_FIELD_LABELS[field]}缺失 {missing_row_counts[field]}/{row_count} 条"
+            for field in missing_fields
+        )
+        missing_notice: str | None = (
+            f"检测到财务字段缺失（{missing_detail}），依赖缺失字段的指标暂无法核算，页面已留空展示（严禁按 0 估算），"
+            "请补齐导入对应成本/费用明细后再核算。"
+        )
+    else:
+        missing_notice = None
+
+    return {
+        "row_count": row_count,
+        "sales": sales,
+        "product_cost": product_cost,
+        "ad_spend": ad_spend,
+        "platform_fee": platform_fee,
+        "logistics_fee": logistics_fee,
+        "refund_amount": refund_amount,
+        "gross_profit": gross_profit,
+        "gross_margin": gross_margin,
+        "net_profit": net_profit,
+        "net_margin": net_margin,
+        "ad_roi": ad_roi,
+        "breakeven_roi": breakeven_roi,
+        "loss_making_ad_warning": loss_making_ad_warning,
+        "ad_roi_status": ad_roi_status,
+        "acos": acos,
+        "refund_rate": refund_rate,
+        "missing_fields": missing_fields,
+        "missing_row_counts": missing_row_counts,
+        "is_complete": is_complete,
+        "missing_notice": missing_notice,
+        "formulas": dict(FINANCE_FORMULAS),
+    }

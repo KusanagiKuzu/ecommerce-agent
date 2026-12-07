@@ -57,8 +57,14 @@ class StoreDaily(Base):
     day: Mapped[date] = mapped_column(Date, index=True)
     store: Mapped[str] = mapped_column(String(100), index=True)
     sku: Mapped[str] = mapped_column(String(100), index=True)
+    platform: Mapped[str | None] = mapped_column(String(32), nullable=True)
     units: Mapped[int | None]
     sales: Mapped[Decimal | None] = mapped_column(Numeric(15, 2))
+    product_cost: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    ad_spend: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    platform_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    logistics_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    refund_amount: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
     visitors: Mapped[int | None]
     orders: Mapped[int | None]
     refunds: Mapped[int | None]
@@ -221,8 +227,11 @@ class McpConnection(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(120), unique=True)
-    endpoint: Mapped[str] = mapped_column(Text)
+    endpoint: Mapped[str] = mapped_column(Text, default="")
     transport: Mapped[str] = mapped_column(String(24))
+    command: Mapped[str] = mapped_column(String(256), default="")
+    args: Mapped[list] = mapped_column(JSON, default=list)
+    env: Mapped[dict] = mapped_column(JSON, default=dict)
     api_key: Mapped[str] = mapped_column(Text, default="")
     headers: Mapped[dict] = mapped_column(JSON, default=dict)
     enabled: Mapped[bool] = mapped_column(default=True)
@@ -327,4 +336,49 @@ class MemoryItem(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now, onupdate=utc_now, index=True
+    )
+
+
+class CategoryAlias(Base):
+    """口语词/简称到平台标准类目字段与原值的同义词映射表。"""
+
+    __tablename__ = "category_aliases"
+    __table_args__ = (
+        UniqueConstraint("platform", "user_term", name="uq_category_alias_platform_term"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    user_term: Mapped[str] = mapped_column(String(120), index=True)
+    field: Mapped[str] = mapped_column(String(32))
+    canonical_value: Mapped[str] = mapped_column(String(200))
+    confirmed: Mapped[bool] = mapped_column(default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now, index=True
+    )
+
+
+class McpQueryCache(Base):
+    """KlearData 月度大盘只读查询本地快照缓存（仅缓存已结束自然月数据）。"""
+
+    __tablename__ = "mcp_query_cache"
+    __table_args__ = (
+        UniqueConstraint(
+            "dataset",
+            "normalized_params_hash",
+            "data_through",
+            name="uq_mcp_query_cache_key",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    dataset: Mapped[str] = mapped_column(String(64), index=True)
+    operation: Mapped[str] = mapped_column(String(64), index=True)
+    normalized_params_hash: Mapped[str] = mapped_column(String(64), index=True)
+    data_through: Mapped[str] = mapped_column(String(32), index=True)
+    payload: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=utc_now, onupdate=utc_now
     )

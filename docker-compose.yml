@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: ecommerce-agent-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ecommerce}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecommerce}
+      POSTGRES_DB: ${POSTGRES_DB:-ecommerce_agent}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-ecommerce} -d ${POSTGRES_DB:-ecommerce_agent}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # 在 .env 中设置以下连接串即可连接上述 PostgreSQL 16 实例（本地运行 app）：
+  # DATABASE_URL=postgresql+psycopg://ecommerce:ecommerce@localhost:5432/ecommerce_agent
+  # 若将应用也容器化运行，可取消以下示例注释：
+  # app:
+  #   build: .
+  #   depends_on:
+  #     postgres:
+  #       condition: service_healthy
+  #   environment:
+  #     DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-ecommerce}:${POSTGRES_PASSWORD:-ecommerce}@postgres:5432/${POSTGRES_DB:-ecommerce_agent}
+  #   ports:
+  #     - "8000:8000"
+
+volumes:
+  postgres_data:

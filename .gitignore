@@ -13,3 +13,6 @@ __pycache__/
 .pytest_cache/
 .vscode/
 *.log
+.autonomous/run.lock
+frontend/node_modules/
+app/static/dist/

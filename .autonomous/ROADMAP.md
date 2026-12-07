@@ -103,7 +103,7 @@
   - 修复 `商品变动分析` 表格全部表头双行折行问题：为表头与分类列加 `white-space: nowrap`、合理列宽、数字列右对齐 `tabular-nums` 及横向滚动容器；
   - 将首屏过重的「添加关注商品」大表单收拢为顶部 `+ 添加关注商品` 按钮展开的抽屉/折叠面板，优先展示关注 KPI 与商品变动明细表；
   - 统一市场趋势、商品开发洞察与文案评分页面的卡片间距、表头与空状态质感。
-- [ ] **P3-S5**：修复 `设置 → MCP 对接`（`#settings`）与 `业务知识库`（`rag.html` / `rag.css`）排版问题（`app/static/index.html`、`app/static/mcp-settings.js`、`app/static/workbench.css`、`app/static/rag.css`）：
+- [x] **P3-S5**：修复 `设置 → MCP 对接`（`#settings`）与 `业务知识库`（`rag.html` / `rag.css`）排版问题（`app/static/index.html`、`app/static/mcp-settings.js`、`app/static/workbench.css`、`app/static/rag.css`）：
   - 修复 `本地查询缓存与类目别名` 标题与说明并排导致单字换行（`名` 掉到第二行）的问题，改为标题与说明上下堆叠；
   - 统一 MCP 服务器卡片状态徽章、缓存统计卡片（4 列均衡网格）与明细表排版；同步升级 `rag.html` / `rag.css` 视觉 Tokens 与主站保持完全一致。
 

@@ -6,9 +6,9 @@
   <title>业务知识库 · 电商运营台</title>
   <script src="/static/auth-check.js"></script>
   <link rel="stylesheet" href="/static/theme.css" />
-  <link rel="stylesheet" href="/static/rag.css?v=4" />
+  <link rel="stylesheet" href="/static/rag.css?v=5" />
   <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-  <script src="/static/rag.js?v=4" type="module"></script>
+  <script src="/static/rag.js?v=5" type="module"></script>
 </head>
 <body>
   <aside class="sider">
@@ -45,6 +45,10 @@
       <h1 id="panel-title">智能问答与检索</h1>
       <div class="topbar-right">
         <span class="badge" id="stat-badge">— 份资料</span>
+        <button class="theme-toggle-btn" id="theme-toggle" type="button" aria-pressed="false" aria-label="切换到深色模式" title="切换外观主题">
+          <span class="theme-toggle-indicator" aria-hidden="true"></span>
+          <span class="theme-toggle-label">浅色</span>
+        </button>
         <nav class="rag-mobile-nav" aria-label="知识库导航">
           <button class="btn btn-outline active" data-view="search" type="button" aria-pressed="true">问答</button>
           <button class="btn btn-outline" data-view="upload" type="button" aria-pressed="false">文档</button>

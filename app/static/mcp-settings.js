@@ -78,6 +78,12 @@ function parseArgsInput(raw) {
   return splitShellArgs(text);
 }
 
+function emptyNotice(message) {
+  const node = empty(message);
+  node.classList.add("empty-state");
+  return node;
+}
+
 function formatTransportLabel(transport) {
   if (transport === "sse") return "SSE";
   if (transport === "stdio") return "stdio（本地）";
@@ -290,11 +296,18 @@ export function mountMcp(onConnectionsChanged, onReference) {
       const targetDisplay = item.transport === "stdio"
         ? [item.command, ...(item.args || [])].filter(Boolean).join(" ")
         : item.endpoint;
-      const meta = [
-        formatTransportLabel(item.transport),
-        item.enabled ? "已启用" : "已停用",
-        `优先级 ${item.priority ?? 10}`,
-      ];
+      const titleRow = el("div", null, { class: "mcp-server-title-row" });
+      const badges = el("div", null, { class: "mcp-server-badges" });
+      badges.append(
+        el("span", item.enabled ? "已启用" : "已停用", {
+          class: `badge-pill mcp-status-badge ${item.enabled ? "ok" : "off"}`,
+        }),
+        el("span", formatTransportLabel(item.transport), {
+          class: `badge-pill mcp-transport-badge ${item.transport === "stdio" ? "warn" : "info"}`,
+        }),
+      );
+      titleRow.append(el("strong", item.name), badges);
+      const meta = [`优先级 ${item.priority ?? 10}`];
       if (item.transport === "stdio" && item.has_env && item.env_keys?.length) {
         meta.push(`环境变量 ${item.env_keys.join(" / ")}`);
       }
@@ -302,9 +315,9 @@ export function mountMcp(onConnectionsChanged, onReference) {
         meta.push("仅管理员可操作");
       }
       identity.append(
-        el("strong", item.name),
+        titleRow,
         el("small", targetDisplay || "—", { title: targetDisplay || "" }),
-        el("small", meta.join(" · "))
+        el("small", meta.join(" · "), { class: "mcp-server-meta" })
       );
       const actions = el("div", null, { class: "mcp-server-actions" });
       const stdioLocked = item.transport === "stdio" && !admin;
@@ -361,7 +374,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
       card.append(identity, actions);
       return card;
     }));
-    if (!shown.length) list.append(empty(connections.length ? "没有匹配的服务器。" : "还没有保存 MCP 服务器。"));
+    if (!shown.length) list.append(emptyNotice(connections.length ? "没有匹配的服务器。" : "还没有保存 MCP 服务器。"));
   }
 
   async function loadConnectionsOnly() {
@@ -421,7 +434,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
 
     const items = Array.isArray(data.items) ? data.items : [];
     if (!items.length) {
-      cacheSummary.append(empty("暂无本地查询缓存记录。"));
+      cacheSummary.append(emptyNotice("暂无本地查询缓存记录。"));
       return;
     }
     const rows = items.map(item => [
@@ -430,7 +443,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
       item.data_through,
       timestamp(item.updated_at),
     ]);
-    cacheSummary.append(table(["平台", "操作", "数据截至", "更新时间"], rows));
+    cacheSummary.append(table(["平台", "操作", "数据截至", "更新时间"], rows, { numericCols: [2, 3] }));
   }
 
   async function loadCacheSummary() {
@@ -448,7 +461,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
     if (!aliasList) return;
     aliasList.replaceChildren();
     if (!items.length) {
-      aliasList.append(empty("暂无匹配的类目同义词别名。"));
+      aliasList.append(emptyNotice("暂无匹配的类目同义词别名。"));
       return;
     }
     const admin = isAdmin();
@@ -478,7 +491,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
         delButton,
       ];
     });
-    aliasList.append(table(["平台", "用户词", "字段", "标准类目", "状态", "创建时间", "操作"], rows));
+    aliasList.append(table(["平台", "用户词", "字段", "标准类目", "状态", "创建时间", "操作"], rows, { numericCols: [5] }));
   }
 
   async function loadAliases() {

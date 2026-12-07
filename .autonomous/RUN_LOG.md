@@ -283,3 +283,14 @@
   - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py` & `tests/test_chat_ui_contracts.py`: 同步静态资源版本号断言并新增 `test_p3_s4_competitors_selection_and_listing_contracts`
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；101/101 离线单测在 `38.581s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P3-S5`（满足自动续推门禁，继续推进本轮第 2 个切片）
+
+
+## [RUN-016 / Slice 2] 2026-12-07 13:37 (Asia/Shanghai) — Slice P3-S5
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/workbench.css` & `app/static/mcp-settings.js`: 覆写 `#mcp-manager .section-heading` 与 `.mcp-cache-alias-panel .section-heading` 为纵向堆叠，彻底修复「本地查询缓存与类目别名」单字折行；将 `.mcp-cache-metrics` 重构为桌面端 4 列均衡网格（960px 2 列 / 620px 1 列）并启用 `tabular-nums`；为 MCP 服务器卡片新增语义化状态/传输方式 `.badge-pill` 徽章，为缓存/别名明细表注入 `numericCols` 与防折行表头；递增 `workbench.css?v=18`、`app.js?v=21`、`mcp-settings.js?v=3`
+  - `app/static/rag.html` & `app/static/rag.css` & `app/static/rag.js`: 清除 `rag.css` 旧版紫色硬编码，全量对齐 `theme.css` `--app-*` Design Tokens（含 `[data-theme="dark"]`、8px 栅格、表头防折行、`tabular-nums`、虚线空状态与 `var(--app-error-soft)`）；顶栏新增 `#theme-toggle` 同步 `app_theme` 持久化（零 `innerHTML` / 内联事件）；递增 `rag.css?v=5`、`rag.js?v=5`
+  - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py` & `tests/test_chat_ui_contracts.py`: 同步版本号断言并新增 `test_p3_s5_mcp_settings_and_rag_design_system_contracts`
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；102/102 离线单测在 `31.756s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P3-S6`（满足自动续推门禁，继续推进本轮第 3 个切片）

@@ -1402,7 +1402,13 @@ button.quick-question-card:focus-visible {
 .mcp-manager-toolbar { justify-content: space-between; margin-bottom: 20px; }
 .mcp-section-heading h2 { font-size: 17px; color: var(--ink); }
 #mcp-server-list { display: grid; gap: 9px; }
-.mcp-server-card { border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow); }
+.mcp-server-card { border-radius: var(--radius); border: 1px solid var(--border); background: var(--surface); box-shadow: var(--shadow); padding: 14px 18px; }
+.mcp-server-identity { gap: 5px; }
+.mcp-server-title-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.mcp-server-title-row strong { font-size: 14.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.mcp-server-badges { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; flex-shrink: 0; }
+.mcp-status-badge, .mcp-transport-badge { font-size: 11.5px; line-height: 1.2; }
+.mcp-server-meta { font-variant-numeric: tabular-nums; }
 .mcp-server-actions { flex-wrap: wrap; gap: 7px; flex-shrink: 0; }
 .mcp-server-actions button { min-height: 34px; padding-inline: 11px; font-size: 13px; }
 .mcp-delete-button { color: var(--danger); }
@@ -1468,12 +1474,22 @@ button.quick-question-card:focus-visible {
 .mcp-diagnostic.is-error {
   border-color: var(--app-error-border);
 }
-.mcp-diagnostic-grid,
-.mcp-cache-metrics {
+.mcp-diagnostic-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 10px;
   margin-top: 10px;
+}
+.mcp-cache-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--app-space-3);
+  margin-top: var(--app-space-2);
+}
+.mcp-cache-metrics .mcp-diagnostic-item strong {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
 }
 .mcp-diagnostic-item {
   display: grid;
@@ -1511,6 +1527,54 @@ button.quick-question-card:focus-visible {
   margin-top: 18px;
   display: grid;
   gap: 18px;
+}
+#mcp-manager .section-heading,
+.mcp-cache-alias-panel .section-heading {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: var(--app-space-1);
+  min-height: 0;
+}
+#mcp-manager .section-heading h2,
+.mcp-cache-alias-panel .section-heading h2 {
+  margin: 0;
+  white-space: normal;
+  line-height: 1.35;
+}
+#mcp-manager .section-heading .hint,
+.mcp-cache-alias-panel .section-heading .hint {
+  margin: 0;
+  max-width: 72ch;
+}
+.mcp-cache-alias-panel .table-wrap {
+  margin: var(--app-space-2) 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  max-width: 100%;
+  scrollbar-width: thin;
+  scrollbar-color: var(--app-scrollbar-thumb) transparent;
+}
+.mcp-cache-alias-panel table {
+  min-width: max-content;
+  font-size: 13px;
+}
+.mcp-cache-alias-panel :is(th, td) {
+  padding: 10px 12px;
+  vertical-align: middle;
+}
+.mcp-cache-alias-panel th {
+  white-space: nowrap;
+  background: var(--app-table-head-bg);
+  color: var(--app-table-head-ink);
+}
+.mcp-cache-alias-panel :is(th, td).num-cell {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 .mcp-subpanel {
   display: grid;
@@ -2536,6 +2600,9 @@ button.quick-question-card:focus-visible {
   .finance-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .mcp-cache-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 760px) {
@@ -2553,6 +2620,9 @@ button.quick-question-card:focus-visible {
 
 @media (max-width: 620px) {
   .finance-kpi-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .mcp-cache-metrics {
     grid-template-columns: minmax(0, 1fr);
   }
 }

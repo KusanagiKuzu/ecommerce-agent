@@ -381,11 +381,11 @@ class Phase2RegressionTests(unittest.TestCase):
 
         # 3. 静态资源版本参数一致性与文件存在性
         self.assertIn("/static/selection-workbench.css?v=4", index_html)
-        self.assertIn("/static/workbench.css?v=17", index_html)
-        self.assertIn("/static/app.js?v=20", index_html)
+        self.assertIn("/static/workbench.css?v=18", index_html)
+        self.assertIn("/static/app.js?v=21", index_html)
         self.assertIn("./selection-workbench.js?v=4", app_js)
-        self.assertIn("/static/rag.css?v=4", rag_html)
-        self.assertIn("/static/rag.js?v=4", rag_html)
+        self.assertIn("/static/rag.css?v=5", rag_html)
+        self.assertIn("/static/rag.js?v=5", rag_html)
         for js_name in ("app.js", "rag.js", "mcp-settings.js", "selection-workbench.js"):
             js_text = (STATIC_DIR / js_name).read_text(encoding="utf-8")
             self.assertIn('from "./ui.js"', js_text, f"{js_name} must consistently import ./ui.js")

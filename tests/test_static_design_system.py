@@ -64,6 +64,9 @@ class StaticDesignSystemTests(unittest.TestCase):
         self.ui_js = (STATIC_DIR / "ui.js").read_text(encoding="utf-8")
         self.index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         self.login_html = (STATIC_DIR / "login.html").read_text(encoding="utf-8")
+        self.rag_html = (STATIC_DIR / "rag.html").read_text(encoding="utf-8")
+        self.rag_css = (STATIC_DIR / "rag.css").read_text(encoding="utf-8")
+        self.rag_js = (STATIC_DIR / "rag.js").read_text(encoding="utf-8")
 
     def test_html_static_asset_references_exist(self) -> None:
         for html_file in ("index.html", "login.html", "rag.html"):
@@ -137,8 +140,8 @@ class StaticDesignSystemTests(unittest.TestCase):
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
         self.assertIn('/static/selection-workbench.css?v=4', self.index_html)
-        self.assertIn('/static/workbench.css?v=17', self.index_html)
-        self.assertIn('/static/app.js?v=20', self.index_html)
+        self.assertIn('/static/workbench.css?v=18', self.index_html)
+        self.assertIn('/static/app.js?v=21', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -288,7 +291,7 @@ class StaticDesignSystemTests(unittest.TestCase):
             )
             self.assertTrue(has_field, f"Missing form field [name={field_name}] in #mcp-form")
 
-        self.assertIn("./mcp-settings.js?v=2", self.app_js)
+        self.assertIn("./mcp-settings.js?v=3", self.app_js)
         self.assertIn("diagnostic", self.ui_js)
 
         for token in (
@@ -688,6 +691,104 @@ class StaticDesignSystemTests(unittest.TestCase):
         self.assertIn("./selection-workbench.js?v=4", self.app_js)
         for forbidden in ("innerHTML", "insertAdjacentHTML(", "eval(", "new Function(", "document.write("):
             self.assertNotIn(forbidden, self.selection_workbench_js, f"{forbidden} forbidden in selection-workbench.js")
+
+    def test_p3_s5_mcp_settings_and_rag_design_system_contracts(self) -> None:
+        # 1. MCP「本地查询缓存与类目别名」标题与说明纵向堆叠，禁止单字折行
+        self.assertIn('id="mcp-cache-alias-panel"', self.index_html)
+        heading_match = re.search(
+            r"#mcp-manager\s+\.section-heading,\s*\.mcp-cache-alias-panel\s+\.section-heading\s*\{([^}]+)\}",
+            self.workbench_css,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(heading_match, "Missing vertical stacking override for .mcp-cache-alias-panel .section-heading")
+        heading_block = heading_match.group(1)
+        self.assertIn("flex-direction: column", heading_block)
+        self.assertIn("align-items: flex-start", heading_block)
+        self.assertIn("gap: var(--app-space-1)", heading_block)
+        self.assertIn("white-space: normal", self.workbench_css)
+
+        # 2. MCP 缓存统计 4 列均衡网格与响应式断点、数值等宽
+        cache_grid_match = re.search(r"(?:^|\n)\.mcp-cache-metrics\s*\{([^}]+)\}", self.workbench_css)
+        self.assertIsNotNone(cache_grid_match, "Missing .mcp-cache-metrics rule in workbench.css")
+        self.assertIn("repeat(4, minmax(0, 1fr))", cache_grid_match.group(1))
+        self.assertNotIn("auto-fit", cache_grid_match.group(1))
+
+        media_960_tail = self.workbench_css.split("@media (max-width: 960px)", 2)[-1]
+        self.assertIn(".mcp-cache-metrics", media_960_tail)
+        self.assertIn("repeat(2, minmax(0, 1fr))", media_960_tail)
+        media_620_tail = self.workbench_css.split("@media (max-width: 620px)", 2)[-1]
+        self.assertIn(".mcp-cache-metrics", media_620_tail)
+        self.assertIn("minmax(0, 1fr)", media_620_tail)
+
+        # 3. MCP 服务器卡片语义化状态徽章、明细表防折行/numericCols 与零 XSS
+        self.assertIn("./mcp-settings.js?v=3", self.app_js)
+        for token in (
+            "mcp-server-title-row",
+            "mcp-server-badges",
+            "mcp-status-badge",
+            "mcp-transport-badge",
+            "badge-pill",
+            "numericCols: [2, 3]",
+            "numericCols: [5]",
+            'from "./ui.js"',
+        ):
+            self.assertIn(token, self.mcp_settings_js, f"Missing {token} in mcp-settings.js")
+
+        for css_token in (
+            ".mcp-server-title-row",
+            ".mcp-status-badge",
+            ".mcp-cache-alias-panel .table-wrap",
+            ".mcp-cache-alias-panel th",
+            ".mcp-cache-alias-panel :is(th, td).num-cell",
+        ):
+            self.assertIn(css_token, self.workbench_css, f"Missing {css_token} in workbench.css")
+
+        for forbidden in ("innerHTML", "insertAdjacentHTML(", "eval(", "new Function(", "document.write("):
+            self.assertNotIn(forbidden, self.mcp_settings_js, f"{forbidden} forbidden in mcp-settings.js")
+
+        # 4. 业务知识库 rag.html / rag.css / rag.js 视觉 Tokens、深色主题与安全契约
+        rag_inspector = _parse_html("rag.html")
+        for node in rag_inspector.elements:
+            for attr_name in node["attrs"]:
+                self.assertFalse(attr_name.startswith("on"), f"Inline event handler forbidden in rag.html: {attr_name}")
+
+        for req_id in ("theme-toggle", "knowledge-results", "rag-empty-state", "documents", "stat-badge"):
+            self.assertIsNotNone(_find_by_id(rag_inspector, req_id), f"Missing #{req_id} in rag.html")
+        for req_attr in ("data-rag-panel", "data-view", "data-query-mode"):
+            self.assertTrue(
+                any(req_attr in node["attrs"] for node in rag_inspector.elements),
+                f"Missing [{req_attr}] hook in rag.html",
+            )
+
+        self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.rag_html)
+        self.assertIn('<link rel="stylesheet" href="/static/rag.css?v=5" />', self.rag_html)
+        self.assertIn('<script src="/static/rag.js?v=5" type="module"></script>', self.rag_html)
+
+        rag_css_lower = self.rag_css.lower()
+        for legacy_purple in ("#723cf9", "#8d34f9", "#5f2bd0"):
+            self.assertNotIn(legacy_purple, rag_css_lower, f"Legacy purple {legacy_purple} must be removed from rag.css")
+
+        for token in (
+            "--app-canvas",
+            "--app-surface",
+            "--app-primary",
+            "--app-primary-strong",
+            "--app-line",
+            "--app-space-",
+            "--app-error-soft",
+            '[data-theme="dark"]',
+            ".rag-markdown th",
+            "white-space: nowrap",
+            "font-variant-numeric: tabular-nums",
+            "#rag-empty-state",
+            ".theme-toggle-btn",
+        ):
+            self.assertIn(token, self.rag_css, f"Missing {token} in rag.css")
+
+        for js_token in ("app_theme", "#theme-toggle", "localStorage.setItem", "dataset.theme", "rag-empty-state"):
+            self.assertIn(js_token, self.rag_js, f"Missing {js_token} in rag.js")
+        for forbidden in ("innerHTML", "insertAdjacentHTML(", "eval(", "new Function(", "document.write("):
+            self.assertNotIn(forbidden, self.rag_js, f"{forbidden} forbidden in rag.js")
 
 
 if __name__ == "__main__":

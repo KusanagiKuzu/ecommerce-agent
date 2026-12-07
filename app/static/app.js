@@ -1,6 +1,6 @@
 import { $, $$, api, busy, button, chatRequest, download, el, empty, fields, fmt, markdownToHtml, options, output, pct, platform, status, submit, table, timestamp } from "./ui.js";
 import { mountResearch } from "./selection-workbench.js?v=4";
-import { mountMcp } from "./mcp-settings.js?v=2";
+import { mountMcp } from "./mcp-settings.js?v=3";
 
 const loadMarket = mountResearch($(".research[data-kind='market']"));
 const loadConsumers = mountResearch($(".research[data-kind='consumer']"));

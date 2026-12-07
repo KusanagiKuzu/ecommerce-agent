@@ -1,5 +1,42 @@
 import { $, $$, api, busy, el, fields, renderMarkdown, status, submit, timestamp } from "./ui.js";
 
+const THEME_STORAGE_KEY = "app_theme";
+const themeToggleBtn = $("#theme-toggle");
+
+function getActiveTheme() {
+  if (document.documentElement.dataset.theme === "dark") return "dark";
+  if (document.documentElement.dataset.theme === "light") return "light";
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "dark" || saved === "light") return saved;
+  } catch { /* ignore storage access errors */ }
+  return "light";
+}
+
+function applyTheme(theme, { persist = false } = {}) {
+  const normalized = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = normalized;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    } catch { /* ignore storage access errors */ }
+  }
+  if (themeToggleBtn) {
+    const isDark = normalized === "dark";
+    themeToggleBtn.setAttribute("aria-pressed", String(isDark));
+    themeToggleBtn.setAttribute("aria-label", isDark ? "切换到浅色模式" : "切换到深色模式");
+    themeToggleBtn.title = isDark ? "当前：深色模式（点击切换浅色）" : "当前：浅色模式（点击切换深色）";
+    const labelNode = $(".theme-toggle-label", themeToggleBtn);
+    if (labelNode) labelNode.textContent = isDark ? "深色" : "浅色";
+  }
+}
+
+applyTheme(getActiveTheme());
+themeToggleBtn?.addEventListener("click", () => {
+  const nextTheme = getActiveTheme() === "dark" ? "light" : "dark";
+  applyTheme(nextTheme, { persist: true });
+});
+
 const titles = {
   search: "智能问答与检索",
   upload: "上传与资料管理",
@@ -36,7 +73,7 @@ $$("[data-query-mode]").forEach(btn => {
 function renderEmptyState() {
   const target = $("#knowledge-results");
   target.replaceChildren();
-  const wrap = el("div", null, { class: "chat-empty" });
+  const wrap = el("div", null, { class: "chat-empty", id: "rag-empty-state" });
   const hero = el("div", null, { class: "hero" });
   const ns = "http://www.w3.org/2000/svg";
   const heroSvg = document.createElementNS(ns, "svg");

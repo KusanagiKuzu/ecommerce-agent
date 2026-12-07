@@ -5,9 +5,9 @@ const labels = {
   social: "讨论样本", detail: "商品属性", reviews: "买家评价",
 };
 const platforms = {
-  categories: ["tmall", "jd", "douyin"], monthly: ["tmall", "jd", "douyin"],
-  ranking: ["tmall", "jd", "douyin"], social: ["xhs", "douyin"],
-  detail: ["tmall", "jd", "douyin"], reviews: ["tmall", "jd"],
+  categories: ["tmall", "douyin"], monthly: ["tmall", "douyin"],
+  ranking: ["tmall", "douyin"], social: ["xhs", "douyin"],
+  detail: ["tmall", "jd", "douyin"], reviews: ["tmall"],
 };
 const phase = {
   queued: "等待取数", running: "取数中", finished: "任务完成", cancelled: "已取消",
@@ -17,8 +17,8 @@ const phase = {
 const queryGuides = {
   social: "采集小红书或抖音的真实种草笔记与用户讨论，适合看卖点与痛点。",
   categories: "先查出平台准确的类目名称，后续查「月度销量趋势」或「热销排行」更精准。",
-  monthly: "查看该类目近几个月的销量、销售额与环比趋势（月份留空默认近 3 个完整月）。",
-  ranking: "拉取类目下的热销商品榜单与成交价格带，结果中可直接点击查看单品详情。",
+  monthly: "查看该类目近几个月的销量、销售额与环比趋势（月份留空默认近 2 个完整月）。",
+  ranking: "拉取类目下近 1 个完整月的热销 Top 5 榜单与价格带，结果中可直接点击查看单品详情。",
   detail: "根据商品编号查询单个商品的价格、规格属性与主卖点。",
   reviews: "根据商品编号采集买家真实评价，用于分析产品口碑与差评痛点。",
 };
@@ -63,7 +63,7 @@ const FIELD_LABELS = {
   brand: "品牌名称",
   product_id: "商品编号（ID）",
   item_id: "商品编号（ID）",
-  sku: "SKU 编码",
+  sku: "商品编码",
   asin: "ASIN 编号",
   url: "商品链接",
   start: "起始月份",
@@ -145,9 +145,9 @@ function configure(form) {
   $$("[data-query]", form).forEach(node => {
     node.hidden = !node.dataset.query.split(" ").includes(type);
   });
-  for (const field of ["field", "scope", "start", "end", "product_id", "page", "include_details"]) {
+  for (const field of ["field", "scope", "start", "end", "product_id", "page"]) {
     const input = form.elements[field];
-    input.disabled = Boolean(input.closest("[data-query][hidden]"));
+    if (input) input.disabled = Boolean(input.closest("[data-query][hidden]"));
   }
 }
 
@@ -202,8 +202,6 @@ function showData(container, source, task, form) {
               list.append(row);
             }
             cell.append(list);
-          } else if (Number(post.comments) > 0) {
-            cell.append(el("small", "未拉取评论正文（勾选「同时采集帖子详情与首层评论」重新查询即可查看该帖子的具体评论）", { class: "social-comment-hint" }));
           }
           return [cell, post.month || "—", fmt(post.likes), fmt(post.comments)];
         }),
@@ -543,8 +541,10 @@ export function mountResearch(panel) {
         await api(`/api/research/${researchId}/sources/${latest.id}`, "DELETE").catch(() => {});
       }
       if (current?.id === researchId) await show(researchId);
-      const reason = latest?.error?.message || latest?.error?.code || "外部数据采集失败";
-      throw new Error(`查询失败：${reason}（可稍后重试或换个条件）`);
+      const reason = latest?.error?.message
+        || latest?.error?.code
+        || "上游平台采集节点临时波动（未产生费用），可直接重试一次；如勾选了「详情与评论」，建议先取消勾选只查列表，或改选抖音";
+      throw new Error(`查询失败：${reason}`);
     }
     if (current?.id === researchId) await show(researchId);
     if (latest?.can_approve) {
@@ -598,20 +598,32 @@ export function mountResearch(panel) {
     sourceList.replaceChildren();
     if (!research.tasks.length) sourceList.append(empty("尚未添加数据来源。"));
     if (kind === "market") {
-      const compare = research.sources.flatMap(source => {
-        const scope = source.input.filters?.[0]?.value || source.input.query || "";
-        if (source.kind === "monthly") return source.data.points.map(row =>
-          [row.month, platform(source.platform), scope, fmt(row.units), pct(row.units_mom), "—", "—", source.ref]);
-        if (source.kind === "social") return source.data.months.map(row =>
-          [row.month, platform(source.platform), scope, "—", "—", fmt(row.posts), pct(row.posts_mom), source.ref]);
-        return [];
-      }).sort((a, b) => b[0].localeCompare(a[0]));
-      if (compare.length) {
-        const card = el("article", null, { class: "selection-table-card" });
-        card.append(el("h3", "跨平台月度对比", { class: "selection-table-toolbar" }), table(
-          ["月份", "平台", "范围", "销量", "销量环比", "样本帖子", "样本环比", "来源"], compare,
-        ));
-        sourceList.append(card);
+      const hasMonthly = research.sources.some(s => s.kind === "monthly" && s.data?.points?.length);
+      const comparePlatforms = new Set(
+        research.sources
+          .filter(s => (s.kind === "monthly" && s.data?.points?.length) || (s.kind === "social" && s.data?.months?.length))
+          .map(s => s.platform),
+      );
+      if (hasMonthly || comparePlatforms.size >= 2) {
+        const compare = research.sources.flatMap(source => {
+          const scope = source.input.filters?.[0]?.value || source.input.query || "";
+          if (source.kind === "monthly") return source.data.points.map(row =>
+            [row.month, platform(source.platform), scope, fmt(row.units), pct(row.units_mom), "—", "—", source.ref]);
+          if (source.kind === "social") return source.data.months.map(row =>
+            [row.month, platform(source.platform), scope, "—", "—", fmt(row.posts), pct(row.posts_mom), source.ref]);
+          return [];
+        }).sort((a, b) => b[0].localeCompare(a[0]));
+        if (compare.length) {
+          const card = el("article", null, { class: "selection-table-card" });
+          const head = el("div", null, { class: "selection-table-toolbar" });
+          head.append(el("h3", comparePlatforms.size >= 2 ? "跨平台月度对比" : "月度销量对比"));
+          const hideBtn = button("隐藏", () => card.remove(), "ghost-button");
+          head.append(hideBtn);
+          card.append(head, table(
+            ["月份", "平台", "范围", "销量", "销量环比", "样本帖子", "样本环比", "来源"], compare,
+          ));
+          sourceList.append(card);
+        }
       }
     }
     for (const [index, task] of research.tasks.entries()) {
@@ -705,9 +717,9 @@ export function mountResearch(panel) {
     const id = current.id;
     const values = fields(form);
     const data = { kind: values.kind, platform: values.platform, keyword: current.topic };
-    for (const field of ["field", "scope", "start", "end", "product_id", "page", "include_details"]) {
-      if (!form.elements[field].closest("[hidden]") && values[field]) {
-        data[field] = field === "page" ? Number(values[field]) : field === "include_details" ? true : values[field];
+    for (const field of ["field", "scope", "start", "end", "product_id", "page"]) {
+      if (form.elements[field] && !form.elements[field].closest("[hidden]") && values[field]) {
+        data[field] = field === "page" ? Number(values[field]) : values[field];
       }
     }
     const ack = await api(`/api/research/${id}/sources`, "POST", data);

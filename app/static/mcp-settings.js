@@ -88,6 +88,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
   const list = $("#mcp-server-list");
   const listStatus = $("#mcp-list-status");
   const search = $("#mcp-search");
+  const editorModal = $("#mcp-editor-modal");
   const editor = $("#mcp-form");
   const add = $("#mcp-add-server");
   const draftTest = $("#mcp-test-draft");
@@ -97,6 +98,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
   const stdioAdminNotice = $("#mcp-stdio-admin-notice");
   const envHint = $("#mcp-env-hint");
   const diagnosticPanel = $("#mcp-diagnostic");
+  const toolsModal = $("#mcp-tools-modal");
   const toolsPanel = $("#mcp-tools");
   const toolsForm = $("#mcp-tool-form");
   const toolOutput = $("#mcp-tool-result");
@@ -140,70 +142,96 @@ export function mountMcp(onConnectionsChanged, onReference) {
     diagnosticPanel.replaceChildren();
   }
 
-  function renderDiagnostic(targetName, { ok, result = null, error = null }) {
+  function closeTools() {
+    ++testRequest;
+    toolsPanel.hidden = true;
+    if (toolsModal) toolsModal.hidden = true;
+  }
+
+  function renderDiagnostic(targetName, { ok, result = null, error = null, source = null }) {
     if (!diagnosticPanel) return;
     diagnosticPanel.replaceChildren();
     diagnosticPanel.hidden = false;
     diagnosticPanel.classList.toggle("is-ok", Boolean(ok));
     diagnosticPanel.classList.toggle("is-error", !ok);
 
-    const header = el("header", null, { class: "mcp-editor-heading" });
-    const titleWrap = el("div");
-    const badge = el("span", ok ? "连通正常" : "连接失败", {
-      class: `badge-pill ${ok ? "ok" : "high"}`,
-    });
-    const heading = el("h3");
-    heading.append(badge, document.createTextNode(` ${targetName || "MCP 连接"} · 连通性诊断`));
-    titleWrap.append(heading);
-    const closeBtn = button("×", clearDiagnostic, "mcp-close-button");
-    closeBtn.setAttribute("aria-label", "关闭诊断结果");
-    header.append(titleWrap, closeBtn);
-    diagnosticPanel.append(header);
+    const bar = el("div", null, { class: "mcp-diagnostic-bar" });
+    const summary = el("div", null, { class: "mcp-diagnostic-summary" });
+    const actions = el("div", null, { class: "mcp-diagnostic-actions" });
 
+    const closeBtn = button("×", clearDiagnostic, "mcp-diagnostic-close");
+    closeBtn.setAttribute("aria-label", "关闭测试结果");
+
+    if (ok && result) {
+      const toolCount = (result.tools || []).length;
+      const elapsed = result.elapsed_ms != null ? ` · ${result.elapsed_ms}ms` : "";
+      const missing = result.missing_mappings || [];
+      summary.append(
+        el("span", "✓", { class: "mcp-diagnostic-icon", "aria-hidden": "true" }),
+        el("strong", targetName || "MCP 连接"),
+        document.createTextNode(` 测试通过，发现 ${toolCount} 个可用工具${elapsed}`)
+      );
+      if (missing.length) {
+        summary.append(
+          el("span", `（未找到映射：${missing.join("、")}）`, { class: "mcp-diagnostic-warn-inline" })
+        );
+      }
+      if (source && toolCount > 0) {
+        const openToolsBtn = button(
+          `查看工具 (${toolCount})`,
+          () => showTools(result, source),
+          "mcp-diagnostic-action-btn"
+        );
+        actions.append(openToolsBtn);
+      }
+      actions.append(closeBtn);
+      bar.append(summary, actions);
+      diagnosticPanel.append(bar);
+      return;
+    }
+
+    const diag = error?.diagnostic || {};
+    const hintText = diag.hint || error?.message || "连接失败，请核对配置后重试。";
+    summary.append(
+      el("span", "✕", { class: "mcp-diagnostic-icon", "aria-hidden": "true" }),
+      el("strong", targetName || "MCP 连接"),
+      document.createTextNode(` 连接失败：${hintText}`)
+    );
+
+    const detailBox = el("div", null, { class: "mcp-diagnostic-detail" });
+    detailBox.hidden = true;
     const grid = el("div", null, { class: "mcp-diagnostic-grid" });
     const addItem = (label, value) => {
       const card = el("div", null, { class: "mcp-diagnostic-item" });
       card.append(el("span", label, { class: "mcp-diagnostic-label" }), el("strong", value));
       grid.append(card);
     };
-
-    if (ok && result) {
-      const diag = result.diagnostic || {};
-      addItem("状态（ok）", "true");
-      addItem("发现工具数", String((result.tools || []).length));
-      addItem("阶段（stage）", diag.stage || "listed_tools");
-      if (result.elapsed_ms != null) addItem("耗时", `${result.elapsed_ms} ms`);
-      diagnosticPanel.append(grid);
-      const missing = result.missing_mappings || [];
-      if (missing.length) {
-        diagnosticPanel.append(
-          el("p", `未找到映射工具：${missing.join("、")}`, { class: "mcp-diagnostic-hint is-warn" })
-        );
-      }
-      return;
+    addItem("错误码", diag.error_code || "mcp_connection_error");
+    addItem("失败阶段", diag.stage || "unknown");
+    addItem("HTTP 状态码", diag.http_status != null ? String(diag.http_status) : "—");
+    addItem("重试次数", diag.retry_count != null ? String(diag.retry_count) : "0");
+    if (diag.transport) addItem("传输方式", diag.transport);
+    detailBox.append(grid);
+    if (error?.message && error.message !== hintText) {
+      detailBox.append(el("p", `原始详情：${error.message}`, { class: "mcp-diagnostic-raw" }));
     }
 
-    const diag = error?.diagnostic || {};
-    addItem("状态（ok）", "false");
-    addItem("错误码（error_code）", diag.error_code || "mcp_connection_error");
-    addItem("失败阶段（stage）", diag.stage || "unknown");
-    addItem("HTTP 状态码", diag.http_status != null ? String(diag.http_status) : "—");
-    addItem("重试次数（retry_count）", diag.retry_count != null ? String(diag.retry_count) : "0");
-    if (diag.transport) addItem("传输方式", diag.transport);
-    diagnosticPanel.append(grid);
+    const detailBtn = button("查看诊断", () => {
+      detailBox.hidden = !detailBox.hidden;
+      detailBtn.textContent = detailBox.hidden ? "查看诊断" : "收起诊断";
+    }, "mcp-diagnostic-action-btn");
 
-    const hintText = diag.hint || error?.message || "连接失败，请核对配置后重试。";
-    diagnosticPanel.append(
-      el("p", `诊断详情：${error?.message || hintText}`, { class: "hint" }),
-      el("p", `修复建议：${hintText}`, { class: "mcp-diagnostic-hint" })
-    );
+    actions.append(detailBtn, closeBtn);
+    bar.append(summary, actions);
+    diagnosticPanel.append(bar, detailBox);
   }
 
   function openEditor(source) {
     editing = source;
     editor.reset();
     editor.hidden = false;
-    $("#mcp-editor-title").textContent = source ? "编辑服务器" : "添加服务器";
+    if (editorModal) editorModal.hidden = false;
+    $("#mcp-editor-title").textContent = source ? "编辑服务器" : "连接新的 MCP 服务器";
     if (source) {
       for (const name of ["name", "transport", "endpoint", "priority"]) {
         editor.elements[name].value = source[name] ?? editor.elements[name].value;
@@ -229,8 +257,8 @@ export function mountMcp(onConnectionsChanged, onReference) {
     }
     if (envHint) {
       envHint.textContent = source?.has_env && source.env_keys?.length
-        ? `已脱敏保存环境变量键名：${source.env_keys.join("、")}（仅显示键名，不回显值；留空保留，填写新 JSON 将覆盖）。`
-        : "环境变量仅在服务端保存与注入，前端只展示键名。";
+        ? `已保存变量：${source.env_keys.join("、")}（留空保持不变）`
+        : "";
     }
     syncTransportFields();
     status(editor);
@@ -239,6 +267,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
 
   function closeEditor() {
     editor.hidden = true;
+    if (editorModal) editorModal.hidden = true;
     editor.reset();
     editing = null;
     if (envHint) envHint.textContent = "";
@@ -309,19 +338,19 @@ export function mountMcp(onConnectionsChanged, onReference) {
       const actions = el("div", null, { class: "mcp-server-actions" });
       const stdioLocked = item.transport === "stdio" && !admin;
 
-      const view = button("测试 / 工具", () => void busy(listStatus, view, async () => {
+      const view = button("测试", () => void busy(listStatus, view, async () => {
         const request = ++testRequest;
         try {
           const result = await api(`${BASE}/${item.id}/test`, "POST");
           if (request === testRequest) {
-            renderDiagnostic(item.name, { ok: true, result });
-            showTools(result, item);
+            renderDiagnostic(item.name, { ok: true, result, source: item });
           }
+          return "";
         } catch (error) {
           if (request === testRequest) {
-            renderDiagnostic(item.name, { ok: false, error });
+            renderDiagnostic(item.name, { ok: false, error, source: item });
           }
-          throw error;
+          return "";
         }
       }));
       const edit = button("编辑", () => openEditor(item));
@@ -345,7 +374,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
         void busy(listStatus, remove, async () => {
           await api(`${BASE}/${item.id}`, "DELETE");
           if (editing?.id === item.id) closeEditor();
-          if (inspecting?.id === item.id) toolsPanel.hidden = true;
+          if (inspecting?.id === item.id) closeTools();
           await refreshConnections();
           return "已删除连接";
         });
@@ -438,7 +467,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
     try {
       const data = await api(`${BASE}/cache`);
       renderCacheSummary(data);
-      status(cacheStatus, isAdmin() ? "" : "当前为普通成员只读视图，清理缓存需管理员权限。");
+      status(cacheStatus, "");
     } catch (error) {
       status(cacheStatus, error.message, true);
     }
@@ -492,7 +521,7 @@ export function mountMcp(onConnectionsChanged, onReference) {
     try {
       const items = await api(`${BASE}/aliases${query}`);
       renderAliases(items);
-      status(aliasStatus, isAdmin() ? "" : "当前为普通成员只读视图，删除别名需管理员权限。");
+      status(aliasStatus, "");
     } catch (error) {
       status(aliasStatus, error.message, true);
     }
@@ -526,20 +555,29 @@ export function mountMcp(onConnectionsChanged, onReference) {
   function showTools(result, source) {
     inspecting = source;
     catalog = result.tools;
-    $("#mcp-tools-title").textContent = `${source.name} · 工具`;
+    $("#mcp-tools-title").textContent = `${source.name} · 可用工具`;
     $("#mcp-tools-status").textContent = testMessage(result);
     options(toolsForm.elements.tool, catalog.map(tool => [tool.name, tool.name]));
     toolsForm.hidden = !source.enabled || !catalog.length;
     toolsPanel.hidden = false;
+    if (toolsModal) toolsModal.hidden = false;
     updateTool();
   }
 
   editor.elements.transport.addEventListener("change", syncTransportFields);
   add.addEventListener("click", () => openEditor(null));
   $("#mcp-close-editor").addEventListener("click", closeEditor);
-  $("#mcp-close-tools").addEventListener("click", () => {
-    ++testRequest;
-    toolsPanel.hidden = true;
+  $("#mcp-close-tools").addEventListener("click", closeTools);
+  editorModal?.addEventListener("click", event => {
+    if (event.target === editorModal) closeEditor();
+  });
+  toolsModal?.addEventListener("click", event => {
+    if (event.target === toolsModal) closeTools();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key !== "Escape") return;
+    if (toolsModal && !toolsModal.hidden) closeTools();
+    else if (editorModal && !editorModal.hidden) closeEditor();
   });
   search.addEventListener("input", renderConnections);
   submit(editor, async () => {
@@ -557,12 +595,11 @@ export function mountMcp(onConnectionsChanged, onReference) {
       const payload = editorData();
       try {
         const result = await api(`${BASE}/test${suffix}`, "POST", payload);
-        renderDiagnostic(payload.name || "草稿连接", { ok: true, result });
-        const names = result.tools.slice(0, 8).map(item => item.name);
-        return [testMessage(result), names.join("、")].filter(Boolean).join(" ");
+        const names = result.tools.slice(0, 6).map(item => item.name);
+        return `✓ ${testMessage(result)}${names.length ? `（${names.join("、")}）` : ""}`;
       } catch (error) {
-        renderDiagnostic(payload.name || "草稿连接", { ok: false, error });
-        throw error;
+        const diag = error?.diagnostic || {};
+        throw new Error(diag.hint || error?.message || "连接测试失败");
       }
     });
   });

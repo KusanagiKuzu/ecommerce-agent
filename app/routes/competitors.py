@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC
 from typing import Literal
 from uuid import UUID, uuid4
@@ -8,10 +9,11 @@ from sqlalchemy import select
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
-from app.db.models import McpConnection, Watch, WatchProductSearch
+from app.db.models import McpConnection, Watch, WatchProductSearch, WatchSnapshot
 from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
+    DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
     KlearData,
     approval_digest,
@@ -23,6 +25,7 @@ from app.integrations.market_platforms import load_market_platforms
 from app.integrations.mcp_client import McpError
 from app.services.competitors import (
     WATCH_PRODUCT_URLS,
+    detail_snapshot,
     group_changes,
     history_items,
     product_identity,
@@ -322,6 +325,64 @@ def watch_history(watch_id: int, db=Depends(get_db)):
     for item in items:
         item["captured_at"] = item["captured_at"].replace(tzinfo=UTC)
     return {"watch": watch_payload(row), "history": items}
+
+
+@router.post("/{watch_id}/collect")
+async def collect_watch_now(watch_id: int, db=Depends(get_db)):
+    row = _get_watch(db, watch_id)
+    operation = DETAIL_OPERATIONS.get(row.platform)
+    if not operation:
+        raise HTTPException(422, f"暂不支持手动采集该平台商品：{row.platform}")
+    provider = market_provider(db)
+    product_id = row.product_id
+    db.commit()
+
+    key = uuid4().hex
+    payload = await provider.run(
+        operation,
+        {"item_id": product_id},
+        key,
+        credits=MCP_QUERY_CREDIT_LIMIT,
+    )
+    for _ in range(5):
+        if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
+            await asyncio.sleep(2.5)
+            payload = await provider.refresh(payload)
+        else:
+            break
+    if payload.get("state") == "finished" and payload.get("task_ref") and "results" not in payload and "result_pages" not in payload:
+        payload = await provider.refresh(payload)
+
+    error = payload.get("error") or payload.get("read_error")
+    if approval_requested(payload):
+        raise HTTPException(409, "本次采集数据范围过大或需要额外确认。")
+    if isinstance(error, dict):
+        code = str(error.get("code") or "").lower()
+        if code == "insufficient_credits" or error.get("status") == 402:
+            raise HTTPException(502, "外部数据源当前可用额度不足，请检查账户状态。")
+        raise HTTPException(502, "外部数据源暂未返回该商品详情，请稍后重试。")
+    if error:
+        raise HTTPException(502, "外部数据源暂未返回该商品详情，请稍后重试。")
+    if payload.get("state") in {"queued", "running"}:
+        raise HTTPException(202, "数据源仍在采集中，请稍等几秒后再次点击「立即采集」。")
+
+    fields = detail_snapshot(payload)
+    if not fields:
+        raise HTTPException(502, "数据源未返回可保存的商品字段，请稍后重试。")
+
+    begin_immediate(db)
+    target = _get_watch(db, watch_id)
+    target.last_error = None
+    snap = WatchSnapshot(
+        watch_id=target.id,
+        source="mcp",
+        source_ref=key,
+        data=fields,
+        raw=payload,
+    )
+    db.add(snap)
+    db.commit()
+    return {"snapshot_id": snap.id, "fields": fields, "field_count": len(fields)}
 
 
 @router.post("/{watch_id}/report")

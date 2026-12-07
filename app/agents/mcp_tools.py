@@ -958,23 +958,29 @@ async def execute_chat_tool(
             inputs["limit"] = max(1, min(12, int(raw_limit))) if isinstance(raw_limit, int) else 10
         elif tool.operation == "search_social_content":
             want_details = bool(inputs.get("include_details"))
-            inputs = {
-                "platform": inputs["platform"],
-                "query": inputs["query"],
-                "pages": 1,
-                "include_details": want_details,
-                "include_comments": want_details,
-            }
+            plat = inputs["platform"]
             pages = 1
             if want_details:
-                inputs["detail_item_limit"] = 6
-                inputs["max_comments"] = 25
                 extra_run_args = {
                     "include_details": True,
                     "max_detail_items": 6,
                     "include_comments": True,
                     "max_comment_items": 6,
                 }
+            if plat == "xhs":
+                operation = "social.xhs.note.search"
+                inputs = {"query": inputs["query"]}
+            else:
+                inputs = {
+                    "platform": plat,
+                    "query": inputs["query"],
+                    "pages": 1,
+                    "include_details": want_details,
+                    "include_comments": want_details,
+                }
+                if want_details:
+                    inputs["detail_item_limit"] = 6
+                    inputs["max_comments"] = 25
         elif tool.operation == "product_detail":
             plat = inputs["platform"]
             operation = DETAIL_OPERATIONS[plat]

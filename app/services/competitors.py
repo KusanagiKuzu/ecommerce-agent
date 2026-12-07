@@ -9,7 +9,7 @@ from sqlalchemy import select
 from app.db.models import Watch, WatchSnapshot, utc_now
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-WATCH_FIELDS = ("price", "promotion", "main_image", "selling_points", "title")
+WATCH_FIELDS = ("price", "promotion", "main_image", "selling_points", "title", "sales", "good_ratio", "shop_name")
 
 
 def local_day_bounds(day: date):
@@ -217,27 +217,120 @@ def group_changes(db, *, product_type, days, include_evidence=False):
     return report
 
 
+def _nested_dict(obj: dict, *path: str) -> dict:
+    cur: object = obj
+    for key in path:
+        if not isinstance(cur, dict):
+            return {}
+        cur = cur.get(key)
+    return cur if isinstance(cur, dict) else {}
+
+
+def _douyin_privileges(product: dict, source_data: dict) -> str:
+    titles: list[str] = []
+    details = _nested_dict(product, "product_privilege", "privilege_info_label").get("privilege_info_detail")
+    if isinstance(details, list):
+        for entry in details:
+            if isinstance(entry, dict) and isinstance(entry.get("title"), str) and entry["title"].strip():
+                titles.append(entry["title"].strip())
+    if not titles:
+        modules = _nested_dict(source_data, "label", "service_module").get("module_list")
+        if isinstance(modules, list):
+            for mod in modules:
+                if not isinstance(mod, dict):
+                    continue
+                for content_item in _nested_dict(mod, "content").get("content_list") or []:
+                    for t_item in _nested_dict(content_item, "content").get("title_list") or []:
+                        txt = _nested_dict(t_item, "rich_text", "text").get("text")
+                        if isinstance(txt, str) and txt.strip() and txt.strip() not in titles:
+                            titles.append(txt.strip())
+    return "、".join(dict.fromkeys(titles))
+
+
 def detail_snapshot(payload: dict) -> dict:
     from app.analysis.research import native_detail
 
     value = native_detail(payload)
-    images = next((value[key] for key in ("item_imgs", "images", "main_images", "image_urls")
-                   if value.get(key)), [])
+    raw_results = payload.get("results") if isinstance(payload, dict) else None
+    raw_data = raw_results[0].get("data") if isinstance(raw_results, list) and raw_results and isinstance(raw_results[0], dict) else {}
+    if not isinstance(raw_data, dict):
+        raw_data = {}
+    source_data = value.get("source_data") or raw_data.get("source_data") or {}
+    if not isinstance(source_data, dict):
+        source_data = {}
+    model = _nested_dict(source_data, "model")
+    product = _nested_dict(model, "product")
+    product_base = _nested_dict(product, "product_base")
+    product_sales = _nested_dict(product, "product_sales")
+    product_comment = _nested_dict(product, "product_comment")
+    shop_base = _nested_dict(model, "shop", "shop_base")
+
+    images = next((node[key] for node in (value, product_base, product, source_data)
+                   for key in ("item_imgs", "images", "main_images", "image_urls", "big_imgs")
+                   if node.get(key)), [])
     image = images[0] if isinstance(images, list) and images else ""
     if isinstance(image, dict):
         image = image.get("url")
-    price = next((value[key] for key in ("sale_price", "current_price", "price")
-                  if value.get(key) is not None), None)
+    main_image = (
+        value.get("main_image")
+        or value.get("pic_url")
+        or product_base.get("cover")
+        or product_base.get("white_background")
+        or image
+    )
+
+    price = next((node[key] for node in (value, product_base, product, source_data)
+                  for key in ("sale_price", "current_price", "price", "min_price", "discount_price", "market_price")
+                  if node.get(key) is not None), None)
     if isinstance(price, dict):
         price = price.get("amount") or price.get("value")
+
     promotions = value.get("promotion") or value.get("promotions") or value.get("promotion_text")
+    if isinstance(promotions, list):
+        promotions = "；".join(str(p) for p in promotions if p) or None
     if not promotions and value.get("promotions") == []:
         promotions = "无活动"
     if not promotions and value.get("promotion_price") not in (None, "", price):
         promotions = f"促销价 ¥{value['promotion_price']}"
+
+    selling_points = (
+        value.get("selling_points")
+        or value.get("highlights")
+        or value.get("subtitle")
+        or _douyin_privileges(product, source_data)
+    )
+    if isinstance(selling_points, list):
+        selling_points = "、".join(str(x).strip() for x in selling_points if str(x).strip())
+
+    sales_val = next((node[key] for node in (product_sales, value, product)
+                      for key in ("total_sales", "sell_num", "sales", "monthly_sales")
+                      if node.get(key) not in (None, "")), None)
+    sales = f"已售 {sales_val} 件" if sales_val is not None else None
+
+    ratio_val = (
+        _nested_dict(product_comment, "comment_label").get("good_ratio")
+        or product_comment.get("good_ratio")
+        or value.get("good_ratio")
+    )
+    good_ratio = None
+    if ratio_val not in (None, ""):
+        ratio_text = str(ratio_val).strip()
+        good_ratio = ratio_text if ratio_text.endswith("%") else f"{ratio_text}%"
+
+    shop_name = (
+        shop_base.get("shop_name")
+        or value.get("shop_name")
+        or value.get("seller_name")
+        or _nested_dict(value, "shop").get("name")
+    )
+
     return snapshot_data({
-        "title": value.get("title") or value.get("name") or value.get("product_title"),
-        "price": price, "main_image": value.get("main_image") or value.get("pic_url") or image,
+        "title": value.get("title") or product_base.get("title") or value.get("name") or value.get("product_title"),
+        "price": price,
+        "main_image": main_image,
         "promotion": promotions,
-        "selling_points": value.get("selling_points") or value.get("highlights") or value.get("subtitle"),
+        "selling_points": selling_points,
+        "sales": sales,
+        "good_ratio": good_ratio,
+        "shop_name": shop_name,
     })

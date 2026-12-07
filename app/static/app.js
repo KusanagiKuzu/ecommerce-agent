@@ -17,7 +17,7 @@ const chatWorkspace = $(".chat-workspace");
 const chatHistoryToggle = $("#chat-history-toggle");
 const chatHistoryBackdrop = $("#chat-history-backdrop");
 const chatHistoryPanel = $("#chat-history-drawer");
-const watchLabels = { price: "价格", promotion: "促销", main_image: "主图", selling_points: "卖点", title: "标题" };
+const watchLabels = { price: "价格", promotion: "促销", main_image: "主图", selling_points: "卖点与服务保障", title: "标题", sales: "累计销量", good_ratio: "好评率", shop_name: "所属店铺" };
 
 // ── 全局主题切换与持久化 ──
 const THEME_STORAGE_KEY = "app_theme";
@@ -1172,6 +1172,154 @@ const dailyOutput = $("#daily-output");
 const diagnosisOutput = $("#daily-diagnosis");
 const dailyDiagnose = $("#daily-diagnose");
 const dailyReset = $("#daily-reset");
+const reportDateFilter = $("#report-date-filter");
+const overviewPage = $("#page-overview");
+const reportModal = $("#report-viewer-modal");
+const reportModalTitle = $("#report-viewer-title");
+const reportModalMeta = $("#report-viewer-meta");
+const reportModalBody = $("#report-viewer-body");
+const reportModalFooter = $("#report-viewer-footer");
+const reportModalClose = $("#report-viewer-close");
+
+function renderStructuredDiagnosis(text) {
+  const container = el("div", null, { class: "diag-report-layout" });
+  const raw = String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\s*\[\s*(?:\d+|日报[^\]]*)\s*\]/g, "")
+    .trim();
+  if (!raw) {
+    container.append(empty("暂无诊断内容。"));
+    return container;
+  }
+
+  // 解析【标题】区块以及「原因线索 / 排查项 / 建议动作」结构
+  const lines = raw.split("\n").map(line => line.trim()).filter(Boolean);
+  const blocks = [];
+  let currentBlock = null;
+  let currentSub = null;
+  let docHeading = "";
+
+  const subHeadingRe = /^(?:#{1,4}\s*)?(?:\*\*)?(原因线索|根因分析|排查项|核查项|建议动作|优化建议|处理建议)(?:\*\*)?[：:]?$/;
+  const sectionTitleRe = /^【([^】]+)】(.*)$/;
+
+  for (const line of lines) {
+    const secMatch = line.match(sectionTitleRe);
+    if (secMatch) {
+      const label = secMatch[1].trim();
+      const rest = secMatch[2].trim();
+      if (!currentBlock && !rest && /经营诊断|诊断报告/.test(label)) {
+        docHeading = label;
+        continue;
+      }
+      currentBlock = { title: label, summary: rest, sections: [] };
+      blocks.push(currentBlock);
+      currentSub = null;
+      continue;
+    }
+
+    const subMatch = line.match(subHeadingRe);
+    if (subMatch) {
+      if (!currentBlock) {
+        currentBlock = { title: docHeading || "诊断结论", summary: "", sections: [] };
+        blocks.push(currentBlock);
+      }
+      currentSub = { name: subMatch[1], items: [] };
+      currentBlock.sections.push(currentSub);
+      continue;
+    }
+
+    const bullet = line.replace(/^(?:[-*•]|\d+[.)、])\s*/, "").trim();
+    if (currentSub) {
+      currentSub.items.push(bullet);
+    } else if (currentBlock) {
+      currentBlock.summary = currentBlock.summary ? `${currentBlock.summary}\n${line}` : line;
+    } else {
+      currentBlock = { title: docHeading || "经营诊断", summary: line, sections: [] };
+      blocks.push(currentBlock);
+    }
+  }
+
+  const hasStructuredSections = blocks.some(b => b.sections.some(s => s.items.length));
+  if (!hasStructuredSections) {
+    const fallback = output(raw);
+    fallback.classList.add("chat-markdown", "report-markdown-body");
+    container.append(fallback);
+    return container;
+  }
+
+  const toneFor = (name) => {
+    if (/原因|根因/.test(name)) return "is-cause";
+    if (/排查|核查/.test(name)) return "is-check";
+    if (/建议|动作|优化|处理/.test(name)) return "is-action";
+    return "is-info";
+  };
+
+  for (const block of blocks) {
+    const section = el("section", null, { class: "diag-block" });
+    const summaryBanner = el("div", null, { class: "diag-summary-banner" });
+    const badge = el("span", block.title, { class: "badge-pill high diag-block-badge" });
+    const summaryWrap = el("div", null, { class: "diag-summary-text" });
+    summaryWrap.append(badge);
+    if (block.summary) {
+      summaryWrap.append(el("p", block.summary));
+    }
+    summaryBanner.append(summaryWrap);
+    section.append(summaryBanner);
+
+    if (block.sections.length) {
+      const grid = el("div", null, { class: "diag-columns-grid" });
+      for (const sub of block.sections) {
+        if (!sub.items.length) continue;
+        const card = el("article", null, { class: `diag-column-card ${toneFor(sub.name)}` });
+        const head = el("header", null, { class: "diag-column-head" });
+        head.append(el("h4", sub.name), el("span", `${sub.items.length} 项`, { class: "diag-column-count" }));
+        const ul = el("ul", null, { class: "diag-item-list" });
+        for (const itemText of sub.items) {
+          const li = el("li");
+          const skuMatch = itemText.match(/^([\u4e00-\u9fa5A-Za-z0-9_-]{2,24})[：:]\s*(.+)$/);
+          if (skuMatch) {
+            li.append(el("strong", skuMatch[1], { class: "diag-sku-tag" }), document.createTextNode(skuMatch[2]));
+          } else {
+            li.textContent = itemText;
+          }
+          ul.append(li);
+        }
+        card.append(head, ul);
+        grid.append(card);
+      }
+      section.append(grid);
+    }
+    container.append(section);
+  }
+  return container;
+}
+
+function closeReportModal() {
+  if (reportModal) reportModal.hidden = true;
+  overviewPage?.classList.remove("is-viewing-report");
+}
+
+function openReportModal({ title, meta = "", nodes = [], actions = [] }) {
+  if (!reportModal || !reportModalBody) return;
+  if (reportModalTitle) reportModalTitle.textContent = title || "报告详情";
+  if (reportModalMeta) {
+    reportModalMeta.textContent = meta;
+    reportModalMeta.hidden = !meta;
+  }
+  reportModalBody.replaceChildren(...nodes);
+  if (reportModalFooter) {
+    reportModalFooter.replaceChildren(...actions);
+    reportModalFooter.hidden = !actions.length;
+  }
+  overviewPage?.classList.add("is-viewing-report");
+  reportModal.hidden = false;
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+reportModalClose?.addEventListener("click", closeReportModal);
+document.addEventListener("keydown", event => {
+  if (event.key === "Escape" && reportModal && !reportModal.hidden) closeReportModal();
+});
 let dailyRevision = 0;
 
 const severityMeta = {
@@ -1216,7 +1364,7 @@ function buildDailyReportMarkdown(report, alertTasks = []) {
     lines.push(String(report.director_report.summary), "");
   }
   if (alerts.length) {
-    lines.push("| 店铺 | SKU | 级别 | 异常 | 当前 | 基准 | 处理状态 | AI 归因 / 评价 |");
+    lines.push("| 店铺 | 商品 | 级别 | 异常 | 当前 | 基准 | 处理状态 | AI 归因 / 评价 |");
     lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const item of alerts) {
       const task = taskMap.get(`${item.store}::${item.sku}::${item.code}`);
@@ -1242,7 +1390,7 @@ function buildDailyReportMarkdown(report, alertTasks = []) {
   }
   lines.push("## 商品经营明细", "");
   if (metrics.length) {
-    lines.push("| 店铺 | SKU | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |");
+    lines.push("| 店铺 | 商品 | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |");
     lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const item of metrics) {
       lines.push(`| ${item.store || "—"} | ${item.sku || "—"} | ${fmt(item.units)} | ${pct(item.units_change)} | ${fmt(item.sales)} | ${fmt(item.visitors)} | ${fmt(item.orders)} | ${pct(item.conversion)} | ${pct(item.refund_rate)} | ${fmt(item.stock)} | ${fmt(item.stock_days)} |`);
@@ -1279,9 +1427,12 @@ function buildDailyReportMarkdown(report, alertTasks = []) {
   return lines.join("\n");
 }
 
+let openCurrentAlertsView = null;
+
 function renderDaily(report, alertTasks = []) {
   dailyOutput.replaceChildren();
   diagnosisOutput.replaceChildren();
+  openCurrentAlertsView = null;
   dailyDiagnose.disabled = !report;
   dailyReset.disabled = !report;
   const tiles = {
@@ -1296,8 +1447,7 @@ function renderDaily(report, alertTasks = []) {
     dailyOutput.append(empty(daySelect.value ? "该日期尚未生成日报。" : "导入经营数据后可生成日报。"));
     return;
   }
-  if (report.agent_analysis?.report) diagnosisOutput.append(output(report.agent_analysis.report));
-  if (report.agent_error) diagnosisOutput.append(el("p", report.agent_error, { class: "error-text" }));
+
   const summary = report.summary;
   const brief = el("div", null, { class: "report-brief" });
   for (const item of [
@@ -1309,70 +1459,177 @@ function renderDaily(report, alertTasks = []) {
   ]) {
     brief.append(el("span", item));
   }
-  dailyOutput.append(brief, el("h3", "异常提醒与闭环跟进"), empty(
-    `基准期为 ${report.baseline_start} 起的前七日。触发销量、访客、转化率、退款率或库存阈值时自动生成异常任务。`
-  ));
+
+  // 构建「已生成报告列表」：点击后居中弹窗阅读，不再把长篇正文直接堆在页面上
+  const reportList = el("div", null, { class: "daily-report-list" });
+  const addReportRow = ({ title, meta, badgeText, badgeClass, buttonText = "查看报告", kind = "", onOpen }) => {
+    const row = el("div", null, { class: "daily-report-row", ...(kind ? { "data-report-kind": kind } : {}) });
+    const info = el("div", null, { class: "daily-report-row-info" });
+    const titleLine = el("div", null, { class: "daily-report-row-title" });
+    titleLine.append(el("strong", title));
+    if (badgeText) titleLine.append(el("span", badgeText, { class: `badge-pill ${badgeClass || "info"}` }));
+    info.append(titleLine, el("small", meta));
+    const openBtn = button(buttonText, onOpen, "ghost-button");
+    row.append(info, openBtn);
+    reportList.append(row);
+  };
+
+  addReportRow({
+    kind: "daily",
+    title: `${report.day} 运营日报`,
+    meta: `共 ${fmt(report.metrics.length)} 款商品 · ${fmt(report.alerts.length)} 条异常 · 基准期 ${report.baseline_start} 起前七日`,
+    badgeText: report.alerts.length ? `${report.alerts.length} 条异常` : "正常",
+    badgeClass: report.alerts.length ? "warn" : "ok",
+    onOpen: () => {
+      const nodes = [
+        brief.cloneNode(true),
+        el("h4", "商品经营明细", { class: "report-modal-subtitle" }),
+        table(
+          ["店铺", "商品", "销量", "销量较前日", "销售额", "访客", "订单", "转化率", "退款率", "库存", "可售天数"],
+          report.metrics.map(item => [
+            item.store, item.sku, fmt(item.units), pct(item.units_change), fmt(item.sales),
+            fmt(item.visitors), fmt(item.orders), pct(item.conversion), pct(item.refund_rate),
+            fmt(item.stock), fmt(item.stock_days),
+          ]),
+        ),
+      ];
+      if (report.competitor_changes.length) {
+        nodes.push(
+          el("h4", "同期相关商品变动", { class: "report-modal-subtitle" }),
+          table(
+            ["商品类型", "商品", "快照", "变动字段"],
+            report.competitor_changes.map(item => [
+              item.product_type, item.name, item.snapshot_id,
+              Object.keys(item.changes).map(field => watchLabels[field]).join("、"),
+            ]),
+          ),
+        );
+      }
+      openReportModal({
+        title: `${report.day} 运营日报`,
+        meta: `基准期 ${report.baseline_start} 起前七日 · 共 ${report.metrics.length} 款商品`,
+        nodes,
+        actions: [
+          button(
+            "导出 Markdown (.md)",
+            () => download(`运营日报-${report.day}.md`, buildDailyReportMarkdown(report, alertTasks), "text/markdown;charset=utf-8"),
+            "ghost-button",
+          ),
+          button("打印报告", () => window.print(), "ghost-button"),
+        ],
+      });
+    },
+  });
 
   const taskMap = new Map(
     alertTasks.map(task => [`${task.store}::${task.sku}::${task.alert_type}`, task])
   );
-
-  if (report.alerts.length) {
-    dailyOutput.append(table(
-      ["店铺", "SKU", "级别", "异常", "当前", "基准", "AI 归因 / 评价", "处理状态"],
-      report.alerts.map(item => {
-        const task = taskMap.get(`${item.store}::${item.sku}::${item.code}`);
-        const sevKey = task?.severity || item.severity || "medium";
-        const [sevLabel, sevClass] = severityMeta[sevKey] || ["关注", "warn"];
-        const sevBadge = el("span", sevLabel, { class: `badge-pill ${sevClass}` });
-        const noteText = task?.ai_cause
-          || (item.reviews || []).map(review => `${review.day} ${review.text}`).join("；")
-          || "—";
-        let statusCell = "—";
-        if (task?.id) {
-          const sel = el("select", null, { class: "alert-status-select", "aria-label": `${item.sku} 异常处理状态` });
-          for (const [val, label] of alertStatusOptions) {
-            const opt = new Option(label, val, false, (task.status || "pending") === val);
-            sel.append(opt);
-          }
-          sel.addEventListener("change", async () => {
-            sel.disabled = true;
-            try {
-              await api(`/alerts/${task.id}`, "PATCH", { status: sel.value });
-            } catch (err) {
-              status($("#daily-form"), err.message, true);
-            } finally {
-              sel.disabled = false;
+  const pendingAlerts = alertTasks.filter(t => (t.status || "pending") === "pending").length;
+  const openAlertsPage = () => {
+    const nodes = [
+      el("p", `基准期为 ${report.baseline_start} 起的前七日，触发销量、访客、转化率、退款率或库存阈值时自动生成异常任务。`, { class: "hint" }),
+    ];
+    if (report.alerts.length) {
+      nodes.push(table(
+        ["店铺", "商品", "级别", "异常", "当前", "基准", "AI 归因 / 评价", "处理状态"],
+        report.alerts.map(item => {
+          const task = taskMap.get(`${item.store}::${item.sku}::${item.code}`);
+          const sevKey = task?.severity || item.severity || "medium";
+          const [sevLabel, sevClass] = severityMeta[sevKey] || ["关注", "warn"];
+          const sevBadge = el("span", sevLabel, { class: `badge-pill ${sevClass}` });
+          const noteText = task?.ai_cause
+            || (item.reviews || []).map(review => `${review.day} ${review.text}`).join("；")
+            || "—";
+          let statusCell = "—";
+          if (task?.id) {
+            const sel = el("select", null, { class: "alert-status-select", "aria-label": `${item.sku} 异常处理状态` });
+            for (const [val, label] of alertStatusOptions) {
+              const opt = new Option(label, val, false, (task.status || "pending") === val);
+              sel.append(opt);
             }
-          });
-          statusCell = sel;
-        }
-        return [
-          item.store,
-          item.sku,
-          sevBadge,
-          item.label,
-          item.code === "stock" ? `${fmt(item.stock)} 件 / ${fmt(item.value)} 天` : pct(item.value),
-          item.code === "stock" ? `${item.reference} 天` : pct(item.reference),
-          noteText,
-          statusCell,
-        ];
-      }),
-    ));
-  } else {
-    dailyOutput.append(empty("当前数据未触发异常。"));
-  }
+            sel.addEventListener("change", async () => {
+              sel.disabled = true;
+              try {
+                await api(`/alerts/${task.id}`, "PATCH", { status: sel.value });
+                task.status = sel.value;
+              } catch (err) {
+                status($("#daily-form"), err.message, true);
+              } finally {
+                sel.disabled = false;
+              }
+            });
+            statusCell = sel;
+          }
+          return [
+            item.store,
+            item.sku,
+            sevBadge,
+            item.label,
+            item.code === "stock" ? `${fmt(item.stock)} 件 / ${fmt(item.value)} 天` : pct(item.value),
+            item.code === "stock" ? `${item.reference} 天` : pct(item.reference),
+            noteText,
+            statusCell,
+          ];
+        }),
+      ));
+    } else {
+      nodes.push(empty("当前数据未触发异常。"));
+    }
+    openReportModal({
+      title: `${report.day} 异常提醒与闭环跟进`,
+      meta: `共 ${fmt(report.alerts.length)} 条异常${pendingAlerts ? ` · 待处理 ${fmt(pendingAlerts)} 条` : ""}`,
+      nodes,
+      actions: [
+        button(
+          "导出日报 Markdown (.md)",
+          () => download(`运营日报-${report.day}.md`, buildDailyReportMarkdown(report, alertTasks), "text/markdown;charset=utf-8"),
+          "ghost-button",
+        ),
+        button("打印报告", () => window.print(), "ghost-button"),
+      ],
+    });
+  };
+  openCurrentAlertsView = openAlertsPage;
 
-  dailyOutput.append(el("h3", "商品经营明细"), table(
-    ["店铺", "SKU", "销量", "销量较前日", "销售额", "访客", "订单", "转化率", "退款率", "库存", "可售天数"],
-    report.metrics.map(item => [item.store, item.sku, fmt(item.units), pct(item.units_change), fmt(item.sales),
-      fmt(item.visitors), fmt(item.orders), pct(item.conversion), pct(item.refund_rate), fmt(item.stock), fmt(item.stock_days)]),
-  ));
-  if (report.competitor_changes.length) {
-    dailyOutput.append(el("h3", "同期相关商品变动"), table(["商品类型", "商品", "快照", "变动字段"],
-      report.competitor_changes.map(item => [item.product_type, item.name, item.snapshot_id,
-        Object.keys(item.changes).map(field => watchLabels[field]).join("、")])));
+  addReportRow({
+    kind: "alerts",
+    title: `${report.day} 异常提醒与闭环跟进`,
+    meta: report.alerts.length
+      ? `共 ${fmt(report.alerts.length)} 条异常${pendingAlerts ? ` · 待处理 ${fmt(pendingAlerts)} 条` : ""}，点击查看明细并更新处理状态`
+      : "当日经营指标正常，未触发异常",
+    badgeText: report.alerts.length ? `${report.alerts.length} 条异常` : "无异常",
+    badgeClass: report.alerts.length ? "high" : "ok",
+    buttonText: "查看明细",
+    onOpen: openAlertsPage,
+  });
+
+  if (report.agent_analysis?.report) {
+    const diagText = report.agent_analysis.report;
+    addReportRow({
+      kind: "diagnosis",
+      title: `${report.day} AI 异常深度诊断报告`,
+      meta: "由智能诊断完成归因分析与优化建议，点击查看结构化报告",
+      badgeText: "AI 诊断",
+      badgeClass: "ok",
+      onOpen: () => {
+        openReportModal({
+          title: `${report.day} AI 异常深度诊断报告`,
+          meta: `诊断日期：${report.day} · 异常 ${report.alerts.length} 条 · 覆盖 ${report.metrics.length} 款商品`,
+          nodes: [renderStructuredDiagnosis(diagText)],
+          actions: [
+            button(
+              "导出诊断 Markdown (.md)",
+              () => download(`AI异常诊断-${report.day}.md`, diagText, "text/markdown;charset=utf-8"),
+              "ghost-button",
+            ),
+            button("打印报告", () => window.print(), "ghost-button"),
+          ],
+        });
+      },
+    });
   }
+  diagnosisOutput.append(reportList);
+  if (report.agent_error) diagnosisOutput.append(el("p", report.agent_error, { class: "error-text" }));
 
   const exportActions = el("div", null, { class: "form-actions daily-export-actions" });
   exportActions.append(
@@ -1409,6 +1666,8 @@ async function loadDaily() {
 }
 
 const financePlatformFilter = $("#finance-platform-filter");
+const financeDaysFilter = $("#finance-days-filter");
+const financeRangeSubtitle = $("#finance-range-subtitle");
 const financeWarningBanner = $("#finance-warning-banner");
 const financeNoticeBanner = $("#finance-notice-banner");
 const financeKpiGrid = $("#finance-kpi-grid");
@@ -1579,6 +1838,40 @@ function formatDayReadout(day) {
   return `${day.date} | 销售额 ${sales} | 毛利 ${gross} | 净利 ${net} | 广告费 ${ad} | 推广ROI ${roi} / 保本ROI ${beRoi}${warn}`;
 }
 
+function smoothSplinePath(points) {
+  if (!points.length) return "";
+  if (points.length === 1) return `M ${points[0][0].toFixed(2)} ${points[0][1].toFixed(2)}`;
+  let d = `M ${points[0][0].toFixed(2)} ${points[0][1].toFixed(2)}`;
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const tension = 0.18;
+    const cp1x = p1[0] + (p2[0] - p0[0]) * tension;
+    const cp1y = p1[1] + (p2[1] - p0[1]) * tension;
+    const cp2x = p2[0] - (p3[0] - p1[0]) * tension;
+    const cp2y = p2[1] - (p3[1] - p1[1]) * tension;
+    d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2[0].toFixed(2)} ${p2[1].toFixed(2)}`;
+  }
+  return d;
+}
+
+function topRoundedBarPath(x, y, w, h, radius) {
+  const r = Math.min(radius, w / 2, h);
+  const right = x + w;
+  const bottom = y + h;
+  return [
+    `M ${x.toFixed(2)} ${bottom.toFixed(2)}`,
+    `L ${x.toFixed(2)} ${(y + r).toFixed(2)}`,
+    `Q ${x.toFixed(2)} ${y.toFixed(2)} ${(x + r).toFixed(2)} ${y.toFixed(2)}`,
+    `L ${(right - r).toFixed(2)} ${y.toFixed(2)}`,
+    `Q ${right.toFixed(2)} ${y.toFixed(2)} ${right.toFixed(2)} ${(y + r).toFixed(2)}`,
+    `L ${right.toFixed(2)} ${bottom.toFixed(2)}`,
+    "Z",
+  ].join(" ");
+}
+
 function renderFinanceTrendChart(daily) {
   if (!financeTrendChart) return;
   if (!Array.isArray(daily) || !daily.length) {
@@ -1603,18 +1896,19 @@ function renderFinanceTrendChart(daily) {
   const rawMin = Math.min(0, ...values);
   const rawMax = Math.max(0, ...values);
   const span = Math.max(rawMax - rawMin, 100);
-  const minVal = rawMin < 0 ? rawMin - span * 0.1 : 0;
-  const maxVal = rawMax + span * 0.1;
+  const minVal = rawMin < 0 ? rawMin - span * 0.08 : 0;
+  const maxVal = rawMax + span * 0.12;
   const valueRange = Math.max(maxVal - minVal, 1);
 
-  const width = 760;
-  const height = 250;
-  const pad = { top: 18, right: 20, bottom: 38, left: 66 };
+  const width = 1120;
+  const height = 270;
+  const pad = { top: 24, right: 26, bottom: 36, left: 64 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
   const yOf = val => pad.top + ((maxVal - val) / valueRange) * plotH;
   const zeroY = yOf(0);
 
+  const stage = el("div", null, { class: "finance-chart-stage" });
   const svg = createSvgElement("svg", {
     class: "finance-chart-svg",
     viewBox: `0 0 ${width} ${height}`,
@@ -1622,6 +1916,23 @@ function renderFinanceTrendChart(daily) {
     "aria-label": "营收、毛利、净利与广告费日趋势图",
   });
 
+  // 现代 SaaS 渐变定义
+  const defs = createSvgElement("defs");
+  const makeVertGrad = (id, stops) => {
+    const grad = createSvgElement("linearGradient", { id, x1: "0", y1: "0", x2: "0", y2: "1" });
+    for (const [offset, color, opacity] of stops) {
+      grad.append(createSvgElement("stop", { offset, "stop-color": color, "stop-opacity": String(opacity) }));
+    }
+    return grad;
+  };
+  defs.append(
+    makeVertGrad("fin-bar-grad", [["0%", "rgb(59, 130, 246)", 0.28], ["100%", "rgb(59, 130, 246)", 0.04]]),
+    makeVertGrad("fin-bar-grad-active", [["0%", "rgb(37, 99, 235)", 0.44], ["100%", "rgb(59, 130, 246)", 0.1]]),
+    makeVertGrad("fin-net-area", [["0%", "rgb(37, 99, 235)", 0.14], ["100%", "rgb(37, 99, 235)", 0.0]]),
+  );
+  svg.append(defs);
+
+  // 极简水平参考线
   const gridGroup = createSvgElement("g", { class: "finance-chart-grid" });
   const tickCount = 4;
   for (let t = 0; t <= tickCount; t++) {
@@ -1634,16 +1945,18 @@ function renderFinanceTrendChart(daily) {
         x2: width - pad.right,
         y2: y.toFixed(2),
         stroke: "var(--app-line)",
-        "stroke-dasharray": t === 0 ? "none" : "3 3",
+        "stroke-opacity": t === 0 ? "0.9" : "0.55",
+        "stroke-dasharray": t === 0 ? "none" : "3 4",
       }),
       createSvgElement(
         "text",
         {
-          x: pad.left - 8,
-          y: (y + 4).toFixed(2),
+          x: pad.left - 10,
+          y: (y + 3.5).toFixed(2),
           "text-anchor": "end",
           fill: "var(--app-muted)",
           "font-size": "11",
+          class: "finance-axis-text",
         },
         formatAxisMoney(val),
       ),
@@ -1664,51 +1977,89 @@ function renderFinanceTrendChart(daily) {
   svg.append(gridGroup);
 
   const slotW = plotW / daily.length;
-  const barW = Math.min(26, Math.max(6, slotW * 0.44));
-  const barsGroup = createSvgElement("g", { class: "finance-chart-bars" });
+  const barW = Math.min(28, Math.max(6, slotW * 0.36));
   const xPoints = daily.map((_, idx) => pad.left + slotW * (idx + 0.5));
 
+  // 悬停垂直参考线（初始隐藏）
+  const crosshair = createSvgElement("line", {
+    x1: "0",
+    y1: pad.top,
+    x2: "0",
+    y2: height - pad.bottom,
+    stroke: "rgb(148, 163, 184)",
+    "stroke-width": "1",
+    "stroke-dasharray": "3 3",
+    opacity: "0",
+    class: "finance-chart-crosshair",
+  });
+  svg.append(crosshair);
+
+  // 渐变无边框顶部圆角柱（销售额）+ 柱顶数据标注
+  const barsGroup = createSvgElement("g", { class: "finance-chart-bars" });
+  const barNodes = new Map();
+  const labelStep = daily.length <= 14 ? 1 : Math.ceil(daily.length / 10);
   daily.forEach((day, idx) => {
     if (day.sales == null || !Number.isFinite(Number(day.sales))) return;
     const val = Number(day.sales);
     const valY = yOf(val);
     const topY = Math.min(zeroY, valY);
-    const rectH = Math.max(2, Math.abs(zeroY - valY));
-    barsGroup.append(
-      createSvgElement("rect", {
-        x: (xPoints[idx] - barW / 2).toFixed(2),
-        y: topY.toFixed(2),
-        width: barW.toFixed(2),
-        height: rectH.toFixed(2),
-        rx: "3",
-        fill: "var(--app-primary)",
-        "fill-opacity": "0.24",
-        stroke: "var(--app-primary)",
-        "stroke-opacity": "0.55",
-      }),
-    );
+    const rectH = Math.max(3, Math.abs(zeroY - valY));
+    const barPath = createSvgElement("path", {
+      d: topRoundedBarPath(xPoints[idx] - barW / 2, topY, barW, rectH, 6),
+      fill: "url(#fin-bar-grad)",
+      class: "finance-chart-bar",
+    });
+    barNodes.set(idx, barPath);
+    barsGroup.append(barPath);
+    if (idx % labelStep === 0 || idx === daily.length - 1) {
+      barsGroup.append(
+        createSvgElement(
+          "text",
+          {
+            x: xPoints[idx].toFixed(2),
+            y: Math.max(pad.top - 4, topY - 7).toFixed(2),
+            "text-anchor": "middle",
+            fill: "rgb(37, 99, 235)",
+            "font-size": "11.5",
+            class: "finance-point-label is-bar",
+          },
+          formatAxisMoney(val),
+        ),
+      );
+    }
   });
   svg.append(barsGroup);
 
+  // 平滑曲线 + 净利柔和渐变面积
   const lineConfigs = [
-    { key: "gross_profit", color: "var(--app-success)", label: "毛利" },
-    { key: "net_profit", color: "var(--app-info)", label: "净利" },
-    { key: "ad_spend", color: "var(--app-warning)", label: "广告费" },
+    { key: "gross_profit", color: "rgb(16, 185, 129)", label: "毛利", area: false },
+    { key: "net_profit", color: "rgb(37, 99, 235)", label: "净利", area: true },
+    { key: "ad_spend", color: "rgb(245, 158, 11)", label: "广告费", area: false },
   ];
 
+  const areasGroup = createSvgElement("g", { class: "finance-chart-areas" });
   const linesGroup = createSvgElement("g", { class: "finance-chart-lines" });
+  const dotsByIndex = daily.map(() => []);
+
   for (const series of lineConfigs) {
     let segment = [];
     const flushSegment = () => {
       if (segment.length >= 2) {
+        const pathD = smoothSplinePath(segment);
+        if (series.area) {
+          const last = segment[segment.length - 1];
+          const first = segment[0];
+          const areaD = `${pathD} L ${last[0].toFixed(2)} ${zeroY.toFixed(2)} L ${first[0].toFixed(2)} ${zeroY.toFixed(2)} Z`;
+          areasGroup.append(createSvgElement("path", { d: areaD, fill: "url(#fin-net-area)" }));
+        }
         linesGroup.append(
-          createSvgElement("polyline", {
+          createSvgElement("path", {
+            d: pathD,
             fill: "none",
             stroke: series.color,
-            "stroke-width": "2.2",
+            "stroke-width": "2.4",
             "stroke-linecap": "round",
             "stroke-linejoin": "round",
-            points: segment.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" "),
           }),
         );
       }
@@ -1721,30 +2072,58 @@ function renderFinanceTrendChart(daily) {
         flushSegment();
         return;
       }
-      const cx = xPoints[idx];
-      const cy = yOf(Number(raw));
-      segment.push([cx, cy]);
+      segment.push([xPoints[idx], yOf(Number(raw))]);
     });
     flushSegment();
 
     daily.forEach((day, idx) => {
       const raw = day[series.key];
       if (raw == null || !Number.isFinite(Number(raw))) return;
-      linesGroup.append(
-        createSvgElement("circle", {
-          cx: xPoints[idx].toFixed(2),
-          cy: yOf(Number(raw)).toFixed(2),
-          r: "3.5",
-          fill: series.color,
-          stroke: "var(--surface)",
-          "stroke-width": "1.5",
-        }),
-      );
+      const cx = xPoints[idx].toFixed(2);
+      const cy = yOf(Number(raw)).toFixed(2);
+      const halo = createSvgElement("circle", {
+        cx,
+        cy,
+        r: "8",
+        fill: series.color,
+        "fill-opacity": "0",
+        class: "finance-dot-halo",
+      });
+      const restRadius = daily.length > 20 ? "1.8" : "2.6";
+      const dot = createSvgElement("circle", {
+        cx,
+        cy,
+        r: restRadius,
+        fill: "var(--surface)",
+        stroke: series.color,
+        "stroke-width": daily.length > 20 ? "1.6" : "2",
+        class: "finance-dot",
+      });
+      dotsByIndex[idx].push({ dot, halo, color: series.color, restRadius });
+      linesGroup.append(halo, dot);
+      if (daily.length <= 12 || idx === 0 || idx === daily.length - 1 || idx % labelStep === 0) {
+        const yOffset = series.key === "ad_spend" ? 16 : -9;
+        linesGroup.append(
+          createSvgElement(
+            "text",
+            {
+              x: cx,
+              y: (Number(cy) + yOffset).toFixed(2),
+              "text-anchor": "middle",
+              fill: series.color,
+              "font-size": "11",
+              class: "finance-point-label",
+            },
+            formatAxisMoney(Number(raw)),
+          ),
+        );
+      }
     });
   }
-  svg.append(linesGroup);
+  svg.append(areasGroup, linesGroup);
 
-  const xStep = Math.max(1, Math.ceil(daily.length / 7));
+  // X 轴日期刻度（支持更长时间跨度）
+  const xStep = Math.max(1, Math.ceil(daily.length / 10));
   const labelsGroup = createSvgElement("g", { class: "finance-chart-labels" });
   daily.forEach((day, idx) => {
     if (idx % xStep !== 0 && idx !== daily.length - 1) return;
@@ -1753,10 +2132,11 @@ function renderFinanceTrendChart(daily) {
         "text",
         {
           x: xPoints[idx].toFixed(2),
-          y: height - 12,
+          y: height - 11,
           "text-anchor": "middle",
           fill: "var(--app-muted)",
           "font-size": "11",
+          class: "finance-axis-text",
         },
         day.date.slice(5),
       ),
@@ -1764,10 +2144,109 @@ function renderFinanceTrendChart(daily) {
   });
   svg.append(labelsGroup);
 
-  const readout = el("div", formatDayReadout(daily[daily.length - 1]), {
+  // 现代悬浮 Tooltip 卡片 + 底部结构化分色指标条
+  const tooltip = el("div", null, { class: "finance-chart-tooltip", hidden: "true" });
+  const readout = el("div", null, {
     class: "finance-chart-readout",
     "aria-live": "polite",
   });
+
+  const renderReadout = (day) => {
+    readout.replaceChildren();
+    if (!day) return;
+    readout.append(el("span", day.date, { class: "finance-readout-date" }));
+    const items = [
+      ["rgb(59, 130, 246)", "销售额", formatFinanceMoney(day.sales) || "—"],
+      ["rgb(16, 185, 129)", "毛利", formatFinanceMoney(day.gross_profit) || "—"],
+      ["rgb(37, 99, 235)", "净利", formatFinanceMoney(day.net_profit) || "—"],
+      ["rgb(245, 158, 11)", "广告费", formatFinanceMoney(day.ad_spend) || "—"],
+    ];
+    for (const [color, label, value] of items) {
+      const chip = el("span", null, { class: "finance-readout-chip" });
+      const dot = el("i", null, { class: "finance-tooltip-dot" });
+      dot.style.background = color;
+      chip.append(dot, el("span", label, { class: "finance-readout-label" }), el("strong", value));
+      readout.append(chip);
+    }
+    const adRoi = day.ad_roi != null ? Number(day.ad_roi) : null;
+    const beRoi = day.breakeven_roi != null ? Number(day.breakeven_roi) : null;
+    const isLoss = adRoi != null && beRoi != null && adRoi < beRoi;
+    const roiChip = el("span", null, {
+      class: `finance-readout-chip is-roi ${isLoss ? "is-loss" : "is-ok"}`,
+    });
+    roiChip.append(
+      el("span", "推广 / 保本 ROI", { class: "finance-readout-label" }),
+      el("strong", `${formatFinanceRoi(day.ad_roi) || "—"} / ${formatFinanceRoi(day.breakeven_roi) || "—"}`),
+    );
+    readout.append(roiChip);
+  };
+  renderReadout(daily[daily.length - 1]);
+
+  let activeIdx = -1;
+  const clearActive = () => {
+    if (activeIdx >= 0) {
+      const prevBar = barNodes.get(activeIdx);
+      if (prevBar) prevBar.setAttribute("fill", "url(#fin-bar-grad)");
+      for (const item of dotsByIndex[activeIdx] || []) {
+        item.dot.setAttribute("r", item.restRadius || "2.6");
+        item.dot.setAttribute("fill", "var(--surface)");
+        item.halo.setAttribute("fill-opacity", "0");
+      }
+    }
+    activeIdx = -1;
+    crosshair.setAttribute("opacity", "0");
+    tooltip.hidden = true;
+  };
+
+  const activate = (idx) => {
+    if (activeIdx === idx) return;
+    clearActive();
+    activeIdx = idx;
+    const day = daily[idx];
+    const x = xPoints[idx];
+    crosshair.setAttribute("x1", x.toFixed(2));
+    crosshair.setAttribute("x2", x.toFixed(2));
+    crosshair.setAttribute("opacity", "1");
+
+    const bar = barNodes.get(idx);
+    if (bar) bar.setAttribute("fill", "url(#fin-bar-grad-active)");
+    for (const item of dotsByIndex[idx] || []) {
+      item.dot.setAttribute("r", "4.5");
+      item.dot.setAttribute("fill", item.color);
+      item.halo.setAttribute("fill-opacity", "0.22");
+    }
+
+    renderReadout(day);
+
+    tooltip.replaceChildren();
+    tooltip.append(el("div", day.date, { class: "finance-tooltip-date" }));
+    const rows = [
+      ["rgb(59, 130, 246)", "销售额", formatFinanceMoney(day.sales)],
+      ["rgb(16, 185, 129)", "毛利", formatFinanceMoney(day.gross_profit)],
+      ["rgb(37, 99, 235)", "净利", formatFinanceMoney(day.net_profit)],
+      ["rgb(245, 158, 11)", "广告费", formatFinanceMoney(day.ad_spend)],
+    ];
+    for (const [color, label, value] of rows) {
+      const r = el("div", null, { class: "finance-tooltip-row" });
+      const left = el("span", null, { class: "finance-tooltip-label" });
+      const swatch = el("i", null, { class: "finance-tooltip-dot" });
+      swatch.style.background = color;
+      left.append(swatch, document.createTextNode(label));
+      r.append(left, el("strong", value));
+      tooltip.append(r);
+    }
+    const roiFooter = el("div", `推广 ROI ${formatFinanceRoi(day.ad_roi)} · 保本 ${formatFinanceRoi(day.breakeven_roi)}`, {
+      class: "finance-tooltip-foot",
+    });
+    tooltip.append(roiFooter);
+    tooltip.hidden = false;
+
+    const pctX = (x / width) * 100;
+    tooltip.style.left = `${pctX.toFixed(2)}%`;
+    tooltip.classList.toggle("is-right", pctX < 62);
+    tooltip.classList.toggle("is-left", pctX >= 62);
+  };
+
   const hitGroup = createSvgElement("g", { class: "finance-chart-hits" });
   daily.forEach((day, idx) => {
     const summaryLine = formatDayReadout(day);
@@ -1782,22 +2261,26 @@ function renderFinanceTrendChart(daily) {
       "aria-label": summaryLine,
       class: "finance-chart-hit",
     });
-    hit.append(createSvgElement("title", {}, summaryLine));
-    const show = () => { readout.textContent = summaryLine; };
-    hit.addEventListener("mouseenter", show);
-    hit.addEventListener("focus", show);
+    hit.addEventListener("mouseenter", () => activate(idx));
+    hit.addEventListener("focus", () => activate(idx));
     hitGroup.append(hit);
   });
   svg.append(hitGroup);
+  stage.addEventListener("mouseleave", clearActive);
 
-  financeTrendChart.replaceChildren(svg, readout);
+  stage.append(svg, tooltip);
+  financeTrendChart.replaceChildren(stage, readout);
 }
 
 async function loadFinanceOverview() {
   if (!financeKpiGrid) return;
   const ticket = ++financeRevision;
   const selectedPlatform = financePlatformFilter?.value || "";
-  const params = new URLSearchParams({ days: "30" });
+  const selectedDays = financeDaysFilter?.value || "30";
+  if (financeRangeSubtitle) {
+    financeRangeSubtitle.textContent = `按平台汇总最近 ${selectedDays} 天利润与推广 ROI。`;
+  }
+  const params = new URLSearchParams({ days: selectedDays });
   if (selectedPlatform) params.set("platform", selectedPlatform);
   try {
     const data = await api(`/operations/finance/overview?${params.toString()}`);
@@ -1817,24 +2300,32 @@ async function loadFinanceOverview() {
 
 async function loadDates() {
   const days = await api("/reports/dates");
-  options(daySelect, days.map(day => [day, day]), days.length ? undefined : "暂无经营日期");
+  const datePairs = days.map(day => [day, day]);
+  const placeholder = days.length ? undefined : "暂无经营日期";
+  options(daySelect, datePairs, placeholder);
+  if (reportDateFilter) {
+    options(reportDateFilter, datePairs, placeholder);
+    reportDateFilter.value = daySelect.value;
+  }
   await Promise.all([loadDaily(), loadFinanceOverview()]);
 }
 
 financePlatformFilter?.addEventListener("change", () => void loadFinanceOverview());
+financeDaysFilter?.addEventListener("change", () => void loadFinanceOverview());
 $("#finance-export-csv")?.addEventListener("click", () => {
   const trigger = $("#finance-export-csv");
   const statusRegion = $("#finance-export-status");
   void busy(statusRegion, trigger, async () => {
     const selectedPlatform = financePlatformFilter?.value || "";
-    const params = new URLSearchParams({ days: "30" });
+    const selectedDays = financeDaysFilter?.value || "30";
+    const params = new URLSearchParams({ days: selectedDays });
     if (selectedPlatform) params.set("platform", selectedPlatform);
     await downloadAuthedFile(
       `/operations/finance/export?${params.toString()}`,
       "finance_overview_export.csv",
       "财务导出失败",
     );
-    return "已导出财务 CSV（UTF-8 BOM）。";
+    return "已导出财务数据表格";
   });
 });
 $("#finance-print-btn")?.addEventListener("click", () => window.print());
@@ -1851,7 +2342,18 @@ $("#download-template").addEventListener("click", () => {
     return "已下载标准经营表模板（含平台与财务列）。";
   });
 });
-daySelect.addEventListener("change", () => void loadDaily());
+daySelect.addEventListener("change", () => {
+  if (reportDateFilter && reportDateFilter.value !== daySelect.value) {
+    reportDateFilter.value = daySelect.value;
+  }
+  void loadDaily();
+});
+reportDateFilter?.addEventListener("change", () => {
+  if (daySelect.value !== reportDateFilter.value) {
+    daySelect.value = reportDateFilter.value;
+  }
+  void loadDaily();
+});
 submit($("#daily-form"), async () => {
   const day = daySelect.value;
   if (!day) throw new Error("请先导入经营数据");
@@ -1861,6 +2363,10 @@ submit($("#daily-form"), async () => {
     ++dailyRevision;
     renderDaily(report, tasks);
   }
+  const count = Array.isArray(report?.alerts) ? report.alerts.length : 0;
+  return count
+    ? `已生成 ${day} 日报，发现 ${count} 条异常，已展示在下方「运营日报」中。`
+    : `已生成 ${day} 日报，当日未触发异常。`;
 });
 dailyReset.addEventListener("click", () => {
   const day = daySelect.value;
@@ -1874,20 +2380,58 @@ dailyReset.addEventListener("click", () => {
     return `已清空 ${day} 的分析结果，可重新生成日报。`;
   });
 });
-dailyDiagnose.addEventListener("click", () => void busy($("#daily-form"), null, async () => {
-  dailyDiagnose.disabled = true;
+dailyDiagnose.addEventListener("click", () => {
   const day = daySelect.value;
-  try {
-    const result = await api(`/reports/daily/diagnose?day=${day}`, "POST");
-    const tasks = await api(`/alerts?day=${day}`).catch(() => []);
-    if (day === daySelect.value) {
-      await loadDaily();
-      if (!tasks.length && result.report) diagnosisOutput.replaceChildren(output(result.report));
-    }
-  } finally {
-    if (day === daySelect.value) dailyDiagnose.disabled = false;
+  if (!day) {
+    status($("#daily-form"), "请先选择经营日期并生成日报", true);
+    return;
   }
-}));
+  const prevLabel = dailyDiagnose.textContent;
+  void busy($("#daily-form"), dailyDiagnose, async () => {
+    dailyDiagnose.textContent = "AI 排查中...";
+    try {
+      const result = await api(`/reports/daily/diagnose?day=${day}`, "POST");
+      if (day === daySelect.value) {
+        await loadDaily();
+        if (result?.report && !diagnosisOutput.querySelector('[data-report-kind="diagnosis"]')) {
+          const row = el("div", null, { class: "daily-report-row", "data-report-kind": "diagnosis" });
+          const info = el("div", null, { class: "daily-report-row-info" });
+          const titleLine = el("div", null, { class: "daily-report-row-title" });
+          titleLine.append(el("strong", `${day} AI 异常深度诊断报告`), el("span", "AI 诊断", { class: "badge-pill ok" }));
+          info.append(titleLine, el("small", "点击弹窗阅读完整诊断内容"));
+          const openBtn = button("查看报告", () => {
+            openReportModal({
+              title: `${day} AI 异常深度诊断报告`,
+              meta: `诊断日期：${day}`,
+              nodes: [renderStructuredDiagnosis(result.report)],
+              actions: [
+                button("导出诊断 Markdown (.md)", () => download(`AI异常诊断-${day}.md`, result.report, "text/markdown;charset=utf-8"), "ghost-button"),
+                button("打印报告", () => window.print(), "ghost-button"),
+              ],
+            });
+          }, "ghost-button");
+          row.append(info, openBtn);
+          const list = diagnosisOutput.querySelector(".daily-report-list") || diagnosisOutput;
+          list.append(row);
+        }
+        diagnosisOutput.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return "AI 异常排查已完成，已加入下方报告列表，点击「查看报告」即可弹窗阅读。";
+    } finally {
+      dailyDiagnose.textContent = prevLabel;
+      if (day === daySelect.value) dailyDiagnose.disabled = false;
+    }
+  });
+});
+for (const tile of $$('[data-jump-alerts="true"]')) {
+  tile.addEventListener("click", () => {
+    if (openCurrentAlertsView) {
+      openCurrentAlertsView();
+    } else {
+      diagnosisOutput?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+}
 
 // ── 商品文案生成、8 维质量评分与关键词覆盖率 ──
 function renderListingQuality(draft) {
@@ -1978,6 +2522,47 @@ $("#export-draft").addEventListener("click", () => download("商品文案.txt", 
 // ── 市场商品动态与关注商品监控 ──
 const watches = $("#watches");
 const watchHistory = $("#watch-history");
+const watchPagination = $("#watch-pagination");
+const watchSearchInput = $("#watch-search-input");
+const watchStatusFilter = $("#watch-status-filter");
+const watchAddModal = $("#watch-add-modal");
+const watchOpenAdd = $("#watch-open-add");
+const watchCloseAdd = $("#watch-close-add");
+const competitorsPage = $("#page-competitors");
+const watchHistoryModal = $("#watch-history-modal");
+const watchHistoryTitle = $("#watch-history-title");
+const watchCloseHistory = $("#watch-close-history");
+const WATCH_PAGE_SIZE = 8;
+let watchCurrentPage = 1;
+
+function openWatchAddModal() {
+  if (watchAddModal) watchAddModal.hidden = false;
+  watchForm?.elements?.name?.focus();
+}
+function closeWatchAddModal() {
+  if (watchAddModal) watchAddModal.hidden = true;
+}
+function openWatchHistoryModal(title) {
+  if (watchHistoryTitle && title) watchHistoryTitle.textContent = title;
+  competitorsPage?.classList.add("is-viewing-watch");
+  if (watchHistoryModal) watchHistoryModal.hidden = false;
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+function closeWatchHistoryModal() {
+  if (watchHistoryModal) watchHistoryModal.hidden = true;
+  competitorsPage?.classList.remove("is-viewing-watch");
+}
+watchOpenAdd?.addEventListener("click", openWatchAddModal);
+watchCloseAdd?.addEventListener("click", closeWatchAddModal);
+watchCloseHistory?.addEventListener("click", closeWatchHistoryModal);
+watchAddModal?.addEventListener("click", e => { if (e.target === watchAddModal) closeWatchAddModal(); });
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape") return;
+  if (watchHistoryModal && !watchHistoryModal.hidden) closeWatchHistoryModal();
+  else if (watchAddModal && !watchAddModal.hidden) closeWatchAddModal();
+});
+watchSearchInput?.addEventListener("input", () => { watchCurrentPage = 1; renderWatches(); });
+watchStatusFilter?.addEventListener("change", () => { watchCurrentPage = 1; renderWatches(); });
 const watchAutomation = $("#watch-automation-form");
 const watchForm = $("#watch-form");
 const watchProductSearch = $("#watch-product-search");
@@ -2066,19 +2651,27 @@ submit(watchProductSearch, async form => {
   renderWatchProducts(result.items);
 });
 
-async function showWatch(id) {
+async function showWatch(id, { openModal = true } = {}) {
   selectedWatch = id;
   const revision = ++watchRevision;
   const result = await api(`/api/competitors/${id}/history`);
   if (revision !== watchRevision) return;
   const item = result.watch;
-  watchHistory.replaceChildren(el("h3", `${item.name} 的采集历史`));
-  if (!result.history.length) watchHistory.append(empty("暂无快照。定时任务会通过已启用的适配连接查询商品详情。"));
+  watchHistory.replaceChildren();
+  const topActions = el("div", null, { class: "form-actions" });
+  const collectNowBtn = button("立即采集最新内容", () => void busy(topActions, collectNowBtn, async () => {
+    const res = await api(`/api/competitors/${id}/collect`, "POST");
+    await Promise.all([loadWatches(), showWatch(id, { openModal: true })]);
+    return `采集成功，已获取 ${res.field_count ?? 0} 项商品信息`;
+  }), "ghost-button");
+  topActions.append(collectNowBtn, el("span", null, { class: "status" }));
+  watchHistory.append(topActions);
+  if (!result.history.length) watchHistory.append(empty("暂无快照。点击上方「立即采集最新内容」或等待定时采集。"));
   else {
     const body = [];
     for (const snapshot of result.history) {
       for (const [field, value] of Object.entries(snapshot.fields)) {
-        const origin = { browser: "浏览器", kleardata: "MCP", mcp: "MCP" }[snapshot.source] || snapshot.source;
+        const origin = { browser: "浏览器", kleardata: "数据源", mcp: "数据源" }[snapshot.source] || snapshot.source;
         const previous = snapshot.changes[field]?.before ?? (snapshot.compared_fields?.includes(field) ? value : null);
         body.push([snapshot.id, timestamp(snapshot.captured_at), origin,
           watchLabels[field] || field, previous == null ? "—" : changeText(field, previous),
@@ -2089,37 +2682,81 @@ async function showWatch(id) {
     const actions = el("div", null, { class: "form-actions" });
     const resultBox = el("div");
     const generate = button("生成变动报告", () => void busy(actions, generate, async () => {
-      const result = await api(`/api/competitors/${id}/report`, "POST");
-      resultBox.replaceChildren(output(result.report), button("导出报告", () => download("商品变动报告.md", result.report)));
+      const reportRes = await api(`/api/competitors/${id}/report`, "POST");
+      const md = output(reportRes.report);
+      md.classList.add("chat-markdown", "report-markdown-body");
+      resultBox.replaceChildren(md, button("导出报告", () => download(`${item.name}-变动报告.md`, reportRes.report)));
     }));
     actions.append(generate, el("span", null, { class: "status" }));
     watchHistory.append(actions, resultBox);
   }
+  if (openModal) openWatchHistoryModal(`${item.name} · 采集历史与变化`);
 }
 
 function renderWatches() {
   const { product_type } = fields(watchAnalysis);
-  const items = watchItems.filter(item => !product_type || item.product_type === product_type);
+  const keyword = (watchSearchInput?.value || "").trim().toLowerCase();
+  const statusVal = watchStatusFilter?.value || "";
+  const items = watchItems.filter(item => {
+    if (product_type && item.product_type !== product_type) return false;
+    if (statusVal === "active" && !item.active) return false;
+    if (statusVal === "paused" && item.active) return false;
+    if (keyword) {
+      const hay = `${item.name || ""} ${item.product_type || ""} ${platform(item.platform)} ${item.url || ""}`.toLowerCase();
+      if (!hay.includes(keyword)) return false;
+    }
+    return true;
+  });
   if (!items.some(item => item.id === selectedWatch)) {
     selectedWatch = null;
     ++watchRevision;
-    watchHistory.replaceChildren();
   }
   if (!items.length) {
-    watches.replaceChildren(empty(watchItems.length ? "当前筛选范围内没有关注商品。" : "还没有关注商品。"));
+    watches.replaceChildren(empty(watchItems.length ? "没有匹配当前搜索或筛选条件的关注商品。" : "还没有关注商品，点击右上角「+ 添加关注商品」即可开始。"));
+    if (watchPagination) { watchPagination.hidden = true; watchPagination.replaceChildren(); }
     return;
   }
-  watches.replaceChildren(table(["商品类型", "商品", "平台", "状态", ""], items.map(item => {
+
+  const totalPages = Math.max(1, Math.ceil(items.length / WATCH_PAGE_SIZE));
+  if (watchCurrentPage > totalPages) watchCurrentPage = totalPages;
+  const start = (watchCurrentPage - 1) * WATCH_PAGE_SIZE;
+  const pageItems = items.slice(start, start + WATCH_PAGE_SIZE);
+
+  watches.replaceChildren(table(["商品类型", "自定义商品名称", "平台", "状态", "操作"], pageItems.map(item => {
     const actions = el("div", null, { class: "form-actions" });
-    const history = button("查看变化", () => void busy(actions, history, () => showWatch(item.id)));
+    const history = button("查看变化", () => void busy(actions, history, () => showWatch(item.id, { openModal: true })));
+    const collectBtn = button("立即采集", () => void busy(actions, collectBtn, async () => {
+      const res = await api(`/api/competitors/${item.id}/collect`, "POST");
+      await loadWatches();
+      return `已采集 ${res.field_count ?? 0} 项字段`;
+    }));
     const toggle = button(item.active ? "暂停" : "启用", () => void busy(actions, toggle, async () => {
       await api(`/api/competitors/${item.id}`, "PATCH", { active: !item.active });
       await loadWatches();
     }));
-    actions.append(history, toggle, el("span", null, { class: "status" }));
+    actions.append(history, collectBtn, toggle, el("span", null, { class: "status" }));
+    const statusLabel = item.last_error
+      ? (/insufficient_credits|402/i.test(item.last_error) ? "数据源暂不可用" : "采集异常")
+      : (item.active ? "关注中" : "已暂停");
     return [item.product_type, el("a", item.name, { href: item.url, target: "_blank", rel: "noopener noreferrer" }),
-      platform(item.platform), item.last_error || (item.active ? "关注中" : "已暂停"), actions];
+      platform(item.platform), statusLabel, actions];
   })));
+
+  if (watchPagination) {
+    watchPagination.replaceChildren();
+    watchPagination.hidden = items.length <= WATCH_PAGE_SIZE;
+    if (!watchPagination.hidden) {
+      const prevBtn = button("上一页", () => { watchCurrentPage = Math.max(1, watchCurrentPage - 1); renderWatches(); }, "ghost-button");
+      const nextBtn = button("下一页", () => { watchCurrentPage = Math.min(totalPages, watchCurrentPage + 1); renderWatches(); }, "ghost-button");
+      prevBtn.disabled = watchCurrentPage <= 1;
+      nextBtn.disabled = watchCurrentPage >= totalPages;
+      watchPagination.append(
+        el("span", `共 ${fmt(items.length)} 个关注商品 · 第 ${watchCurrentPage} / ${totalPages} 页`, { class: "hint" }),
+        el("div", null, { class: "form-actions" }),
+      );
+      watchPagination.lastElementChild.append(prevBtn, nextBtn);
+    }
+  }
 }
 
 async function loadWatchAnalysis() {
@@ -2183,7 +2820,23 @@ watchAnalysis.addEventListener("submit", event => {
     const params = new URLSearchParams(fields(watchAnalysis));
     const result = await api(`/api/competitors/analysis/report?${params}`, "POST");
     if (revision !== analysisRevision) return;
-    watchAnalysisReport.replaceChildren(output(result.report), button("导出分组报告", () => download("市场商品动态分析.md", result.report)));
+    const openGroupReport = () => {
+      const md = output(result.report);
+      md.classList.add("chat-markdown", "report-markdown-body");
+      watchHistory.replaceChildren(
+        md,
+        el("div", null, { class: "form-actions" }),
+      );
+      watchHistory.lastElementChild.append(
+        button("导出分组报告 (.md)", () => download("市场商品动态分析.md", result.report, "text/markdown;charset=utf-8"), "ghost-button"),
+      );
+      openWatchHistoryModal("商品分组变动分析报告");
+    };
+    const row = el("div", null, { class: "daily-report-row" });
+    const info = el("div", null, { class: "daily-report-row-info" });
+    info.append(el("strong", "商品分组变动分析报告"), el("small", "报告已生成，点击在弹窗中阅读或导出"));
+    row.append(info, button("查看报告", openGroupReport, "ghost-button"));
+    watchAnalysisReport.replaceChildren(row);
   }).finally(() => { if (revision === analysisRevision) generateWatchAnalysis.disabled = !analysisReady; });
 });
 
@@ -2197,7 +2850,7 @@ async function loadWatches() {
     .map(connection => [connection.id, connection.enabled ? connection.name : `${connection.name}（已停用）`]), "自动选择");
   watchAutomation.elements.connection_id.value = selected?.id ?? "";
   renderWatches();
-  await Promise.all([loadWatchAnalysis(), selectedWatch ? showWatch(selectedWatch) : null]);
+  await loadWatchAnalysis();
 }
 
 submit(watchAutomation, async form => {
@@ -2213,6 +2866,8 @@ submit(watchForm, async form => {
   form.reset();
   watchAnalysis.elements.product_type.value = "";
   selectedWatch = item.id;
+  watchCurrentPage = 1;
+  closeWatchAddModal();
   await loadWatches();
   return "已添加关注。已启用的适配连接会按计划查询该商品。";
 });

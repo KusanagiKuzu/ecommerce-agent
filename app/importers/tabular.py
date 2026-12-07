@@ -11,10 +11,31 @@ MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_OPERATING_ROWS = 50_000
 MAX_AMOUNT = Decimal("9999999999999.99")
 VALID_PLATFORMS = {"taobao", "tmall", "jd", "pdd", "douyin"}
+PLATFORM_ALIASES = {
+    "taobao": "taobao",
+    "淘宝": "taobao",
+    "淘宝网": "taobao",
+    "tmall": "tmall",
+    "天猫": "tmall",
+    "天猫商城": "tmall",
+    "天猫旗舰店": "tmall",
+    "jd": "jd",
+    "京东": "jd",
+    "京东商城": "jd",
+    "京东自营": "jd",
+    "pdd": "pdd",
+    "pinduoduo": "pdd",
+    "拼多多": "pdd",
+    "douyin": "douyin",
+    "抖音": "douyin",
+    "抖音电商": "douyin",
+    "抖音小店": "douyin",
+    "抖音商城": "douyin",
+}
 ALIASES = {
     "day": ("day", "date", "日期"),
     "store": ("store", "shop", "店铺", "店铺名称"),
-    "sku": ("sku", "商品编码", "商家编码"),
+    "sku": ("sku", "商品", "商品名称", "商品名", "款号", "商品编码", "商家编码"),
     "platform": ("platform", "平台", "平台名称", "电商平台"),
     "units": ("units", "units_sold", "销量", "销售件数"),
     "sales": ("sales", "sales_amount", "销售额", "成交金额"),
@@ -106,10 +127,10 @@ def _number(value: str, field: str):
 
 
 def _platform(value: str) -> str:
-    normalized = value.strip().lower()
+    normalized = PLATFORM_ALIASES.get(value.strip().lower(), "")
     if normalized not in VALID_PLATFORMS:
         raise ValueError(
-            f"platform 仅支持 {', '.join(sorted(VALID_PLATFORMS))}，不支持：{value}"
+            f"平台仅支持 天猫/淘宝/京东/拼多多/抖音（或对应英文简写），不支持：{value}"
         )
     return normalized
 
@@ -126,7 +147,7 @@ def read_operating_rows(name: str, data: bytes) -> list[dict]:
         known = [field for field in fields if field]
         required = {"day", "store", "sku"}
         if not required.issubset(known) or not set(known) - required:
-            raise ValueError(f"{sheet} 缺少日期、店铺、SKU 或可导入的指标列")
+            raise ValueError(f"{sheet} 缺少日期、店铺、商品或可导入的指标列")
         if len(set(known)) != len(known):
             raise ValueError(f"{sheet} 存在重复的字段列")
         for line, values in iterator:
@@ -140,7 +161,7 @@ def read_operating_rows(name: str, data: bytes) -> list[dict]:
                 day = _day(raw.get("day"))
                 store, sku = _cell(raw.get("store")), _cell(raw.get("sku"))
                 if not store or not sku or max(len(store), len(sku)) > 100:
-                    raise ValueError("店铺和 SKU 为必填，单项最多 100 个字符")
+                    raise ValueError("店铺和商品为必填，单项最多 100 个字符")
                 row = {"day": day, "store": store, "sku": sku}
                 for field in set(raw) - required:
                     value = _cell(raw[field])

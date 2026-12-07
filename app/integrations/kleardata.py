@@ -39,8 +39,8 @@ def credit_limit_for(kind: str, *, include_details: bool = False) -> int:
         return _env_credit_limit(env_name, default_val)
     return _env_credit_limit("MCP_QUERY_CREDIT_LIMIT", MCP_QUERY_CREDIT_LIMIT)
 DETAIL_OPERATIONS = {
-    "tmall": "commerce.taobao.product.detail.v3",
-    "taobao": "commerce.taobao.product.detail.v3",
+    "tmall": "commerce.taobao.product.detail.v2",
+    "taobao": "commerce.taobao.product.detail.v2",
     "jd": "commerce.jd.product.detail",
     "douyin": "commerce.douyin.product.detail",
 }
@@ -166,7 +166,7 @@ class KlearData:
             ).get("kind") == "failed":
                 return result
             pages, cursor, seen = [], None, set()
-            for _ in range(30):
+            for _ in range(80):
                 query = {**args, "view": "results"}
                 if cursor:
                     query["result_ref"] = cursor
@@ -227,6 +227,65 @@ def approval_upper_bound(payload: dict) -> int | None:
     return None
 
 
+def _recover_truncated_fragment(raw: str) -> list[dict]:
+    """当超大响应分片被截断导致完整 JSON 校验失败时，抢救已拉取分片中完整的社媒条目或归一化头部。"""
+    recovered: list[dict] = []
+    decoder = json.JSONDecoder()
+    needle = '"aweme_info":{'
+    pos = 0
+    seen_ids: set[str] = set()
+    while True:
+        idx = raw.find(needle, pos)
+        if idx == -1:
+            break
+        obj_start = idx + len('"aweme_info":')
+        try:
+            aweme, end_pos = decoder.raw_decode(raw, obj_start)
+        except ValueError:
+            pos = obj_start + 1
+            continue
+        pos = end_pos
+        if not isinstance(aweme, dict):
+            continue
+        aweme_id = str(aweme.get("aweme_id") or "").strip()
+        desc = str(aweme.get("desc") or "").strip()
+        if not aweme_id or aweme_id in seen_ids or not desc:
+            continue
+        seen_ids.add(aweme_id)
+        author_obj = aweme.get("author") if isinstance(aweme.get("author"), dict) else {}
+        stats = aweme.get("statistics") if isinstance(aweme.get("statistics"), dict) else {}
+        recovered.append(
+            {
+                "aweme_id": aweme_id,
+                "title": desc[:140],
+                "text": desc,
+                "author": author_obj.get("nickname") or "",
+                "engagement": {
+                    "likes": stats.get("digg_count"),
+                    "comments": stats.get("comment_count"),
+                    "saves": stats.get("collect_count"),
+                    "shares": stats.get("share_count"),
+                },
+                "published_at": aweme.get("create_time"),
+                "url": f"https://www.douyin.com/video/{aweme_id}",
+            }
+        )
+    if recovered:
+        return recovered
+
+    marker = ',"source_data":'
+    cut = raw.find(marker)
+    if cut != -1:
+        for suffix in ("}}", "}"):
+            try:
+                parsed = json.loads(raw[:cut] + suffix)
+                if isinstance(parsed, dict):
+                    return [parsed]
+            except ValueError:
+                continue
+    return []
+
+
 def _resolved_items(pages):
     groups = {}
     for page in pages:
@@ -245,12 +304,16 @@ def _resolved_items(pages):
         raw = "".join(part["json_text"] for part in fragments)
         digest = fragments[0].get("sha256")
         if not digest or hashlib.sha256(raw.encode()).hexdigest() != digest:
+            for item in _recover_truncated_fragment(raw):
+                yield item
             continue
         try:
             value = json.loads(raw)
             if isinstance(value, dict):
                 yield value
         except ValueError:
+            for item in _recover_truncated_fragment(raw):
+                yield item
             continue
 
 

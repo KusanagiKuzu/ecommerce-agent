@@ -76,7 +76,7 @@ async def _read_platforms(connection):
         pass
     if not platforms and (
         getattr(connection, "market_source", False)
-        or "kleardata" in (getattr(connection, "name", "") or "").lower()
+        or "kleardata" in f"{getattr(connection, 'name', '')} {getattr(connection, 'endpoint', '')}".lower()
     ):
         return dict(FALLBACK_KLEARDATA_PLATFORMS)
     return platforms

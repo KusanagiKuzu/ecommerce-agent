@@ -67,7 +67,7 @@ async function loadDocuments() {
   $("#stat-badge").textContent = `${docs.length} 份资料`;
   $("#chunk-stat").textContent = `共 ${totalChunks} 个知识片段`;
   if (health?.mode) {
-    $("#rag-mode-label").textContent = health.mode === "vector" ? "Qdrant 向量语义库" : "SQLite 混合知识库";
+    $("#rag-mode-label").textContent = health.mode === "vector" ? "语义检索模式" : "混合检索模式";
   }
 
   const listNode = $("#documents");

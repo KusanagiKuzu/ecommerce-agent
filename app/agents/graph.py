@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -171,49 +172,62 @@ def _sync_node(sync_hook: Callable[[OpsGraphState], str]):
     return run
 
 
+PLAIN_DIAGNOSIS_RULES = (
+    "用通俗易懂、自然直接的中文输出，面向普通店铺运营人员，不要堆砌晦涩黑话或生硬术语"
+    "（例如尽量用「商品」或直接写商品名代替生硬的 SKU，用「减少广告投放/暂停推广」代替「控流」，"
+    "用「核对已下单在路上的货」代替「核查在途缺口」）。"
+    "只基于提供的经营数据分析，采用程序给出的统计数值，不自行重算，不编造未出现的数据。"
+    "严禁在正文中输出 [1]、[2]、[日报...] 等孤立的来源编号或引用方括号。"
+)
+_ORPHAN_CITATION_RE = re.compile(r"\s*\[\s*(?:\d+|日报[^\]]*)\s*\]")
+
+
+def _clean_diag_text(text: Any) -> str:
+    return _ORPHAN_CITATION_RE.sub("", str(text or "")).strip()
+
+
 def _system_prompt(agent_name: str) -> str:
     json_contract = (
         "只返回紧凑 JSON，不要 Markdown，不要额外解释。"
-        "字段必须为：summary(最多120字), root_causes(最多3条), "
-        "diagnostic_checks(最多4条), recommended_actions(最多4条), "
+        "字段必须为：summary(最多120字，一句话说清核心问题和涉及商品), root_causes(最多3条，每条写清店铺/商品和可能原因), "
+        "diagnostic_checks(最多4条，写清具体去后台查什么), recommended_actions(最多4条，给出小白也能照着做的具体动作), "
         "priority(1/2/3), immediate_action_required(boolean)。"
-        "用条件语气描述尚未验证的原因，建议动作必须具体到可核查项。"
+        "尚未确认的原因用「可能」「需核实」等严谨语气表达。"
     )
     if agent_name == "sales_agent":
         return (
-            EVIDENCE_RULES
-            + "你是电商销售监控 Agent。"
-            "基于 SKU 的日销量、销售额、近7日/14日均销量及日环比趋势复盘销售表现与下滑原因。"
-            "异常说明必须引用实际销量、均值或环比幅度。"
-            "可能原因优先从流量承接变化、价格与促销活动变更、库存状态、关注商品调价促销中排查。"
+            PLAIN_DIAGNOSIS_RULES
+            + "你是电商销售分析助手。"
+            "基于商品的日销量、销售额、近7日均销量及环比变化，通俗说明销售下滑原因与处理建议。"
+            "异常说明需引用实际销量、均值或变化幅度，原因优先从流量、价格活动、库存和竞品变化中排查。"
             + json_contract
         )
     if agent_name == "traffic_agent":
         return (
-            EVIDENCE_RULES
-            + "你是电商流量与转化诊断 Agent。"
-            "基于访客数、成交订单数、当日转化率与历史基准转化率解释转化异常。"
-            "可能原因优先从进店词/人群精准度变化、主图/详情页调整、优惠机制结束或关注商品变动中排查。"
+            PLAIN_DIAGNOSIS_RULES
+            + "你是电商流量与转化分析助手。"
+            "基于访客数、订单数、当日转化率与历史基准，通俗解释为什么进店人数或下单转化变差。"
+            "原因优先从搜索词/人群精准度、主图详情页改动、优惠结束或竞品降价中排查。"
             + json_contract
         )
     if agent_name == "refund_agent":
         return (
-            EVIDENCE_RULES
-            + "你是电商售后与评价质量诊断 Agent。"
-            "结合退款订单数、退款率基准及近期真实买家评价拆解退款与差评线索，严格区分已知买家反馈与待核查原因。"
+            PLAIN_DIAGNOSIS_RULES
+            + "你是电商售后与评价分析助手。"
+            "结合退款数、退款率基准及近期真实买家评价，通俗拆解退货变多的原因，明确区分买家已反馈的问题和待核查原因。"
             + json_contract
         )
     if agent_name == "inventory_agent":
         return (
-            EVIDENCE_RULES
-            + "你是电商库存管家 Agent。"
-            "依据当前可售库存、可售天数及近7日均销量判断断货与周转风险，指出补货或控流前需核查的仓配与在途信息。"
+            PLAIN_DIAGNOSIS_RULES
+            + "你是电商库存补货助手。"
+            "依据当前可售库存、预计可售天数及近7日日均销量，通俗说明哪些商品快断货、是否需要立刻补货或调货，以及补货前先核对哪些仓库与发货进度。"
             + json_contract
         )
     return (
-        EVIDENCE_RULES
-        + "你是电商推广投放诊断 Agent。"
-        "结合曝光、点击、花费与成交转化效率分析投放异常并给出调优动作。"
+        PLAIN_DIAGNOSIS_RULES
+        + "你是电商广告投放分析助手。"
+        "结合广告花费、销售额和投入产出比，通俗说明哪些商品广告偏贵或正在亏钱，并给出直接可执行的预算调整建议。"
         + json_contract
     )
 
@@ -319,7 +333,7 @@ class OperationsAgent:
             lines.extend(
                 [
                     "",
-                    f"【{headings.get(item['alert_type'], '经营异常')}】{item['summary']}",
+                    f"【{headings.get(item['alert_type'], '经营异常')}】{_clean_diag_text(item['summary'])}",
                 ]
             )
             for key, label in (
@@ -328,5 +342,5 @@ class OperationsAgent:
                 ("recommended_actions", "建议动作"),
             ):
                 if item.get(key):
-                    lines.extend([label, *(f"- {entry}" for entry in item[key])])
+                    lines.extend([label, *(f"- {_clean_diag_text(entry)}" for entry in item[key])])
         return {"report": "\n".join(lines), "diagnoses": diagnoses}

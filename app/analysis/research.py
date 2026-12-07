@@ -9,16 +9,16 @@ from app.integrations.kleardata import DETAIL_OPERATIONS, REVIEW_OPERATIONS, SAL
 from app.metrics.calculator import growth, ratio
 from app.services.competitors import SHANGHAI
 
-def _month_span(start: str | None, end: str | None) -> int:
+def _month_span(start: str | None, end: str | None, default: int = 2) -> int:
     if not start or not end:
-        return 3
+        return default
     sy, sm = map(int, start.split("-"))
     ey, em = map(int, end.split("-"))
     return max(1, min(24, (ey - sy) * 12 + (em - sm) + 1))
 
 
 def build_query(body):
-    """构建默认控制在 100 积分以内的均衡查询规格（保宽时间/样本覆盖面，精简冗余明细条数）。"""
+    """构建默认控制在 20~70 积分以内的低成本均衡查询规格（保核心趋势与代表样本，精简扫描跨度）。"""
     kind, platform = body.kind, body.platform
     if kind in {"monthly", "ranking", "categories"}:
         if platform not in SALES_DATASETS:
@@ -35,15 +35,16 @@ def build_query(body):
         start, end = body.start, body.end
         if bool(start) != bool(end) or (start and start > end):
             raise ValueError("起止月份需成对填写，且结束月份不得早于开始月份")
-        months = _month_span(start, end)
+        months = _month_span(start, end, default=2 if kind == "monthly" else 1)
+        default_time = {"last_complete_months": 2} if kind == "monthly" else {"last_complete_months": 1}
         inputs = {
             "dataset": platform,
             "metrics": ["units", "gmv"],
-            "time": {"start": start, "end": end} if start else {"last_complete_months": 3},
+            "time": {"start": start, "end": end} if start else default_time,
             "filters": [{"field": body.field, "op": "eq", "value": body.scope}],
             "group_by": ["month"] if kind == "monthly" else ["product_id"],
-            # 按实际月份数限制返回行数（原 1000 行会导致预估上限虚高 20 倍），榜单默认取头部 8 款代表商品
-            "limit": months if kind == "monthly" else 8,
+            # 月度默认近 2 个完整月（支持环比，约 67 积分），榜单默认近 1 个完整月 Top 5（约 45 积分）
+            "limit": months if kind == "monthly" else 5,
         }
         if kind == "ranking":
             inputs["order_by"] = [{"field": "units", "dir": "desc"}]
@@ -51,6 +52,16 @@ def build_query(body):
     if kind == "social":
         if platform not in {"xhs", "douyin"}:
             raise ValueError("可以查询小红书和抖音的讨论样本")
+        extra_run = None
+        if body.include_details:
+            extra_run = {
+                "include_details": True,
+                "max_detail_items": 8,
+                "include_comments": True,
+                "max_comment_items": 8,
+            }
+        if platform == "xhs":
+            return "social.xhs.note.search", {"query": body.keyword}, 1, extra_run
         inputs = {
             "platform": platform,
             "query": body.keyword,
@@ -58,17 +69,9 @@ def build_query(body):
             "include_details": body.include_details,
             "include_comments": body.include_details,
         }
-        extra_run = None
         if body.include_details:
-            # 搜索列表仍覆盖整页 20 篇帖子用于月度与话题统计，同时精选前 8 篇拉取完整正文与评论（约 85 积分 <= 100）
             inputs["detail_item_limit"] = 8
             inputs["max_comments"] = 30
-            extra_run = {
-                "include_details": True,
-                "max_detail_items": 8,
-                "include_comments": True,
-                "max_comment_items": 8,
-            }
         return "search_social_content", inputs, 1, extra_run
     if not body.product_id:
         raise ValueError("请填写该平台的商品 ID")
@@ -85,15 +88,20 @@ def compact_fallback_query(body, operation: str, inputs: dict, extra_run: dict |
     if body.start or body.end:
         return None
     if body.kind == "ranking":
-        # 榜单从近 3 个月缩至最近 1 个完整月 Top 6，保留核心竞品与价格带分布
-        return {**inputs, "time": {"last_complete_months": 1}, "limit": 6}, extra_run
-    if body.kind == "monthly":
-        # 月度趋势保留完整 3 个月跨度，仅查核心销量列（省去一半扫描与交付权重）
+        # 大类目下榜单自动精简为近 1 个完整月仅查核心销量 Top 5，大幅降低扫描与交付成本
         if inputs.get("metrics") == ["units", "gmv"]:
-            return {**inputs, "metrics": ["units"], "limit": 3}, extra_run
+            return {**inputs, "metrics": ["units"], "time": {"last_complete_months": 1}, "limit": 5}, extra_run
+    if body.kind == "monthly":
+        # 月度趋势保留 2 个月跨度以支持环比，仅查核心销量列（省去一半扫描与交付权重）
+        if inputs.get("metrics") == ["units", "gmv"]:
+            return {**inputs, "metrics": ["units"], "limit": 2}, extra_run
     if body.kind == "social" and body.include_details:
         # 仍保留 20 篇帖子搜索样本，将详情与评论精选数从 8 篇微调至 5 篇（约 55 积分）
-        next_inputs = {**inputs, "detail_item_limit": 5, "max_comments": 20}
+        next_inputs = (
+            dict(inputs)
+            if operation == "social.xhs.note.search"
+            else {**inputs, "detail_item_limit": 5, "max_comments": 20}
+        )
         next_extra = {
             **(extra_run or {}),
             "include_details": True,
@@ -321,12 +329,35 @@ def native_detail(payload):
     rows = native_records(payload)
     if not rows:
         return {}
-    product = rows[0]
-    model = product.get("model")
-    if isinstance(model, dict) and isinstance(model.get("product"), dict):
-        product = model["product"]
-        if isinstance(product.get("product_base"), dict):
-            product = {**product, **product["product_base"]}
+    product = dict(rows[0])
+    source_data = product.get("source_data") if isinstance(product.get("source_data"), dict) else {}
+    model = product.get("model") if isinstance(product.get("model"), dict) else source_data.get("model")
+    if isinstance(model, dict):
+        if isinstance(model.get("product"), dict):
+            nested = model["product"]
+            product = {**product, **nested}
+            if isinstance(nested.get("product_base"), dict):
+                product = {**product, **nested["product_base"]}
+        if isinstance(model.get("shop"), dict) and not product.get("shop_name"):
+            shop_name = model["shop"].get("shop_name") or model["shop"].get("name")
+            if shop_name:
+                product["shop_name"] = shop_name
+        if isinstance(model.get("comment"), dict) and not product.get("good_ratio"):
+            ratio_val = model["comment"].get("good_ratio")
+            if ratio_val:
+                product["good_ratio"] = ratio_val
+        if isinstance(model.get("price"), dict) and not product.get("price"):
+            p = model["price"].get("min_price") or model["price"].get("price")
+            if p is not None:
+                product["price"] = p
+    if not product.get("selling_points"):
+        raw_sp = product.get("sell_point") or product.get("selling_point") or product.get("sub_title")
+        if isinstance(raw_sp, list):
+            parts = [str(x.get("text") or x.get("content") or x).strip() for x in raw_sp if x]
+            if parts:
+                product["selling_points"] = "；".join(p for p in parts if p)
+        elif isinstance(raw_sp, str) and raw_sp.strip():
+            product["selling_points"] = raw_sp.strip()
     return product
 
 
@@ -354,7 +385,8 @@ def research_summary(evidences):
         elif item.kind == "detail":
             product = native_detail(result)
             keys = ("title", "price", "promotion_price", "desc", "properties", "props", "attributes",
-                    "product_id", "num_iid", "sku", "skus", "selling_points", "highlights")
+                    "product_id", "num_iid", "sku", "skus", "selling_points", "highlights",
+                    "shop_name", "sales", "good_ratio")
             normalized = {key: product[key] for key in keys if product.get(key)}
             for key in ("desc", "selling_points"):
                 if isinstance(normalized.get(key), str):
@@ -365,14 +397,23 @@ def research_summary(evidences):
             normalized = []
             seen = set()
             for row in rows:
-                content = row.get("content") or row.get("commentData") or row.get("review_content")
-                identifier = row.get("reviewId") or row.get("commentId") or content
+                src = row.get("source_data") if isinstance(row.get("source_data"), dict) else {}
+                content = (
+                    row.get("content") or row.get("text") or row.get("feedback")
+                    or row.get("rateContent") or row.get("commentData") or row.get("review_content")
+                    or row.get("review_text") or row.get("comment") or row.get("body")
+                    or src.get("feedback") or src.get("content") or src.get("rateContent")
+                )
+                identifier = (
+                    row.get("reviewId") or row.get("commentId") or row.get("id")
+                    or src.get("id") or src.get("rateId") or content
+                )
                 if not isinstance(content, str) or not content.strip() or str(identifier) in seen:
                     continue
                 seen.add(str(identifier))
                 normalized.append({
-                    "id": str(identifier)[:160], "text": content[:700],
-                    "rating": row.get("commentScore", row.get("rating")),
+                    "id": str(identifier)[:160], "text": content.strip()[:700],
+                    "rating": row.get("commentScore", row.get("rating", src.get("score"))),
                 })
         data.append({
             "ref": f"数据{item.id}", "kind": item.kind, "platform": item.platform,

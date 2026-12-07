@@ -38,7 +38,7 @@ router = APIRouter(tags=["经营监控"])
 OPERATIONS_TEMPLATE_HEADERS = [
     "日期",
     "店铺",
-    "SKU",
+    "商品",
     "平台",
     "销量",
     "销售额",
@@ -57,8 +57,8 @@ OPERATIONS_TEMPLATE_HEADERS = [
 OPERATIONS_TEMPLATE_SAMPLE = [
     "2026-03-01",
     "示例旗舰店",
-    "SKU-DEMO-001",
-    "tmall",
+    "便携降温小风扇-白色",
+    "天猫",
     "20",
     "2000.00",
     "800.00",
@@ -482,7 +482,7 @@ def _build_daily_report_markdown(report: dict[str, Any]) -> str:
     if alerts:
         lines.extend(
             [
-                "| 店铺 | SKU | 级别 | 异常 | 当前 | 基准 | 状态 | 说明 |",
+                "| 店铺 | 商品 | 级别 | 异常 | 当前 | 基准 | 状态 | 说明 |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
@@ -521,7 +521,7 @@ def _build_daily_report_markdown(report: dict[str, Any]) -> str:
     if metrics:
         lines.extend(
             [
-                "| 店铺 | SKU | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |",
+                "| 店铺 | 商品 | 销量 | 销量较前日 | 销售额 | 访客 | 订单 | 转化率 | 退款率 | 库存 | 可售天数 |",
                 "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
             ]
         )

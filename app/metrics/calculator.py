@@ -300,7 +300,7 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
             for field in missing_fields
         )
         missing_notice: str | None = (
-            f"检测到财务字段缺失（{missing_detail}），依赖缺失字段的指标已返回 None（严禁按 0 估算），"
+            f"检测到财务字段缺失（{missing_detail}），依赖缺失字段的指标暂无法核算，页面已留空展示（严禁按 0 估算），"
             "请补齐导入对应成本/费用明细后再核算。"
         )
     else:

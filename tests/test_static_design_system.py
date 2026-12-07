@@ -134,8 +134,8 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=14', self.index_html)
-        self.assertIn('/static/app.js?v=17', self.index_html)
+        self.assertIn('/static/workbench.css?v=15', self.index_html)
+        self.assertIn('/static/app.js?v=18', self.index_html)
 
         for node in inspector.elements:
             for attr_name in node["attrs"]:
@@ -467,6 +467,114 @@ class StaticDesignSystemTests(unittest.TestCase):
             self.assertIn(bp, self.workbench_css)
         media_620 = self.workbench_css.split("@media (max-width: 620px)", 1)[1].split("}", 2)[0]
         self.assertIn("margin-inline: 0", media_620)
+
+    def test_p3_s2_finance_dashboard_grid_colors_readout_import_collapse_and_calculator_copy(self) -> None:
+        # 1. 3x2 均衡 KPI 网格断点与副标题单行不折断
+        kpi_grid_match = re.search(r"(?:^|\n)\.finance-kpi-grid\s*\{([^}]+)\}", self.workbench_css)
+        self.assertIsNotNone(kpi_grid_match, "Missing .finance-kpi-grid rule in workbench.css")
+        kpi_grid_block = kpi_grid_match.group(1)
+        self.assertIn("repeat(3, minmax(0, 1fr))", kpi_grid_block)
+        self.assertNotIn("auto-fit", kpi_grid_block)
+
+        media_960_tail = self.workbench_css.split("@media (max-width: 960px)", 2)[-1]
+        self.assertIn("repeat(2, minmax(0, 1fr))", media_960_tail)
+        media_620_tail = self.workbench_css.split("@media (max-width: 620px)", 2)[-1]
+        self.assertIn("minmax(0, 1fr)", media_620_tail)
+
+        kpi_sub_match = re.search(r"(?:^|\n)\.finance-kpi-sub\s*\{([^}]+)\}", self.workbench_css)
+        self.assertIsNotNone(kpi_sub_match, "Missing .finance-kpi-sub rule in workbench.css")
+        self.assertIn("white-space: nowrap", kpi_sub_match.group(1))
+
+        # 2. 头部单行工具栏高度对齐与响应式折行
+        self.assertIn(".finance-toolbar .finance-filter-field select", self.workbench_css)
+        self.assertIn("min-height: 36px", self.workbench_css)
+
+        # 3. 4 色趋势图图例与 SVG 色值（柔蓝柱 + 翠绿 #10b981 + 靛紫 #7c3aed + 琥珀橙 #f59e0b）
+        css_lower = self.workbench_css.lower()
+        js_lower = self.app_js.lower()
+        for hex_color in ("#10b981", "#7c3aed", "#f59e0b"):
+            self.assertIn(hex_color, css_lower, f"Missing {hex_color} in workbench.css")
+            self.assertIn(hex_color, js_lower, f"Missing {hex_color} in app.js")
+        self.assertIn("--finance-color-sales", self.workbench_css)
+        self.assertIn("--finance-color-sales-fill", self.app_js)
+
+        # 4. 趋势图底部汇总条柔和胶囊样式与安全 DOM 构建
+        for selector in (".finance-chart-readout", ".readout-date", ".readout-pill", ".readout-dot"):
+            self.assertIn(selector, self.workbench_css)
+        self.assertIn("renderDayReadout", self.app_js)
+        for token in ("字段缺失", "数据未录入", "loss_making_ad_warning", "breakeven_roi"):
+            self.assertIn(token, self.app_js)
+
+        # 5. 低频「经营数据导入」折叠为默认收起的 <details>，且保留全部 #page-overview 钩子与打印规则
+        inspector = _parse_html("index.html")
+        import_details = [
+            node for node in inspector.elements
+            if node["tag"] == "details"
+            and "operations-import-details" in node["attrs"].get("class", "").split()
+        ]
+        self.assertEqual(len(import_details), 1, "Expected single .operations-import-details <details> panel")
+        self.assertNotIn("open", import_details[0]["attrs"], "Import <details> must be collapsed by default")
+        self.assertTrue(
+            any(anc.get("id") == "page-overview" for anc in import_details[0]["ancestors"]),
+            ".operations-import-details must live inside #page-overview",
+        )
+        for import_hook in ("operations-upload", "download-template"):
+            hook_node = _find_by_id(inspector, import_hook)
+            self.assertIsNotNone(hook_node, f"Missing #{import_hook}")
+            self.assertTrue(
+                any("operations-import-details" in anc.get("class", "").split() for anc in hook_node["ancestors"]),
+                f"#{import_hook} must reside inside .operations-import-details",
+            )
+
+        for overview_hook in (
+            "finance-platform-filter",
+            "finance-warning-banner",
+            "finance-notice-banner",
+            "finance-kpi-grid",
+            "finance-trend-chart",
+            "finance-export-csv",
+            "finance-print-btn",
+            "finance-export-status",
+            "daily-form",
+            "operations-upload",
+            "download-template",
+            "daily-output",
+            "daily-diagnosis",
+            "daily-reset",
+            "daily-diagnose",
+            "daily-date",
+        ):
+            self.assertIsNotNone(_find_by_id(inspector, overview_hook), f"Missing #{overview_hook}")
+        self.assertTrue(any(node["attrs"].get("data-tile") for node in inspector.elements))
+        print_section = self.workbench_css.split("@media print", 1)[1]
+        self.assertIn(".business-panel:has(#operations-upload)", print_section)
+
+        # 6. calculator.py 反幻觉提示语移除开发术语“返回 None”并保留字段英文括号名
+        from types import SimpleNamespace
+        from decimal import Decimal
+        from app.metrics.calculator import calculate_finance_metrics
+
+        sample_metrics = calculate_finance_metrics([
+            SimpleNamespace(
+                sales=Decimal("1000.00"),
+                product_cost=None,
+                ad_spend=Decimal("200.00"),
+                platform_fee=Decimal("50.00"),
+                logistics_fee=None,
+                refund_amount=Decimal("100.00"),
+            )
+        ])
+        notice = sample_metrics["missing_notice"] or ""
+        self.assertTrue(notice)
+        self.assertNotIn("返回 None", notice)
+        self.assertNotIn("返回None", notice)
+        self.assertIn("严禁按 0 估算", notice)
+        self.assertIn("(product_cost)", notice)
+        self.assertIn("(logistics_fee)", notice)
+
+        calculator_src = (ROOT / "app" / "metrics" / "calculator.py").read_text(encoding="utf-8")
+        for field_token in ("(sales)", "(product_cost)", "(ad_spend)", "(platform_fee)", "(logistics_fee)", "(refund_amount)"):
+            self.assertIn(field_token, calculator_src)
 
 
 if __name__ == "__main__":

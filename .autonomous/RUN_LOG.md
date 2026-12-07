@@ -246,3 +246,15 @@
   - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步 `workbench.css?v=14` 版本校验并新增 `test_p3_s1_login_split_layout_password_toggle_and_xss_hygiene`、`test_p3_s1_global_shell_sidebar_topbar_hooks_and_responsive_grid`
 - **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；97/97 离线单测在 `23.643s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
 - **Next**: `P3-S2`（满足自动续推门禁，继续推进本轮第 2 个切片）
+
+
+## [RUN-015 / Slice 2] 2026-12-07 12:16 (Asia/Shanghai) — Slice P3-S2
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/workbench.css`: `.finance-kpi-grid` 重构为桌面端 3×2（`repeat(3, minmax(0, 1fr))`）、平板 2 列、手机 1 列，`.finance-kpi-sub` 防单字孤立换行；`.finance-toolbar` 单行等高（`36px`）收拢筛选/导出/打印；定义柔蓝柱 + 毛利 `#10b981` + 净利 `#7c3aed` + 广告费 `#f59e0b` 图例变量与 `.finance-chart-readout` 柔和胶囊汇总条（含 `@media print` 适配）；新增 `.operations-import-details` 折叠样式
+  - `app/static/index.html` & `app/static/app.js`: 「经营数据导入」收拢为默认折叠 `<details class="operations-import-details">`；`renderFinanceTrendChart` 应用 4 色区分并新增 `createReadoutPill` / `renderDayReadout` 安全 DOM 胶囊汇总；`renderFinanceNotice` 优化徽章为 `数据完整性提示`；递增 `workbench.css?v=15`、`app.js?v=18`
+  - `app/metrics/calculator.py`: 将 `missing_notice` 中的开发术语 `已返回 None` 替换为商业化表达 `暂无法核算，页面已留空展示（严禁按 0 估算）`，保留 `FINANCE_FIELD_LABELS` 括号英文名
+  - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步版本参数校验并新增 `test_p3_s2_finance_dashboard_grid_colors_readout_import_collapse_and_calculator_copy`
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；98/98 离线单测在 `23.574s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P3-S3`（满足自动续推门禁，继续推进本轮第 3 个切片）

@@ -8,9 +8,9 @@
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/selection-workbench.css" />
     <link rel="stylesheet" href="/static/theme.css" />
-    <link rel="stylesheet" href="/static/workbench.css?v=14" />
+    <link rel="stylesheet" href="/static/workbench.css?v=15" />
     <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
-    <script src="/static/app.js?v=17" type="module"></script>
+    <script src="/static/app.js?v=18" type="module"></script>
   </head>
   <body>
     <div class="app-shell">
@@ -204,15 +204,26 @@
             </div>
           </form>
 
-          <article class="panel business-panel">
-            <div class="section-heading"><h2>经营数据导入</h2></div>
-            <form id="operations-upload" class="workbench-toolbar">
-              <label class="field">经营表 <input type="file" name="file" accept=".csv,.xlsx" required /></label>
-              <button class="primary-button">导入</button>
-              <button type="button" class="ghost-button" id="download-template">下载表头模板</button>
-              <span class="status"></span>
-            </form>
-            <p class="hint">每行填写日期、店铺、SKU 和至少一项指标。可分批导入销售、流量、退款及库存。</p>
+          <article class="panel business-panel operations-import-panel">
+            <details class="operations-import-details">
+              <summary class="operations-import-summary">
+                <span class="operations-import-title">
+                  <svg class="ui-icon" width="16" height="16" aria-hidden="true"><use href="/static/icons.svg#upload"></use></svg>
+                  <strong>经营数据导入</strong>
+                </span>
+                <span class="operations-import-meta">支持 .csv / .xlsx 分批导入销售、流量、退款与库存</span>
+                <svg class="ui-icon operations-import-chevron" width="14" height="14" aria-hidden="true"><use href="/static/icons.svg#chevron"></use></svg>
+              </summary>
+              <div class="operations-import-body">
+                <form id="operations-upload" class="workbench-toolbar">
+                  <label class="field">经营表 <input type="file" name="file" accept=".csv,.xlsx" required /></label>
+                  <button class="primary-button">导入</button>
+                  <button type="button" class="ghost-button" id="download-template">下载表头模板</button>
+                  <span class="status"></span>
+                </form>
+                <p class="hint">每行填写日期、店铺、SKU 和至少一项指标。可分批导入销售、流量、退款及库存。</p>
+              </div>
+            </details>
           </article>
           <article class="panel business-panel">
             <div class="section-heading"><h2>运营日报</h2></div>

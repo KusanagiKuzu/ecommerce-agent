@@ -1442,7 +1442,7 @@ function createFinanceKpiCard({ label, valueText, subText, isMissing = false, to
   const valueNode = el("strong", valueText, {
     class: `finance-kpi-value${isMissing ? " is-missing" : ""}`,
   });
-  const subNode = el("small", subText, { class: "finance-kpi-sub" });
+  const subNode = el("small", subText, { class: "finance-kpi-sub", title: subText });
   card.append(titleNode, valueNode, subNode);
   return card;
 }
@@ -1468,7 +1468,7 @@ function renderFinanceNotice(summary) {
   if (summary?.missing_notice) {
     financeNoticeBanner.hidden = false;
     financeNoticeBanner.replaceChildren(
-      el("span", "反幻觉校验提示", { class: "badge-pill warn" }),
+      el("span", "数据完整性提示", { class: "badge-pill warn" }),
       el("span", summary.missing_notice),
     );
   } else {
@@ -1579,6 +1579,37 @@ function formatDayReadout(day) {
   return `${day.date} | 销售额 ${sales} | 毛利 ${gross} | 净利 ${net} | 广告费 ${ad} | 推广ROI ${roi} / 保本ROI ${beRoi}${warn}`;
 }
 
+function createReadoutPill(label, valueText, dotClass = "") {
+  const pill = el("span", null, { class: "readout-pill" });
+  if (dotClass) {
+    pill.append(el("i", null, { class: `readout-dot ${dotClass}`, "aria-hidden": "true" }));
+  }
+  pill.append(el("span", `${label} `), el("strong", valueText));
+  return pill;
+}
+
+function renderDayReadout(container, day) {
+  if (!container || !day) return;
+  const sales = formatFinanceMoney(day.sales) ?? "字段缺失";
+  const gross = formatFinanceMoney(day.gross_profit) ?? "字段缺失";
+  const net = formatFinanceMoney(day.net_profit) ?? "字段缺失";
+  const ad = formatFinanceMoney(day.ad_spend) ?? "字段缺失";
+  const roi = formatFinanceRoi(day.ad_roi) ?? (day.ad_spend != null && Number(day.ad_spend) === 0 ? "推广费为 0" : "字段缺失");
+  const beRoi = formatFinanceRoi(day.breakeven_roi) ?? "字段缺失";
+  const items = [
+    el("span", day.date, { class: "readout-date" }),
+    createReadoutPill("销售额", sales, "is-sales"),
+    createReadoutPill("毛利", gross, "is-gross"),
+    createReadoutPill("净利", net, "is-net"),
+    createReadoutPill("广告费", ad, "is-ad"),
+    createReadoutPill("推广ROI / 保本ROI", `${roi} / ${beRoi}`),
+  ];
+  if (day.loss_making_ad_warning) {
+    items.push(el("span", "亏本投放预警", { class: "readout-pill is-danger" }));
+  }
+  container.replaceChildren(...items);
+}
+
 function renderFinanceTrendChart(daily) {
   if (!financeTrendChart) return;
   if (!Array.isArray(daily) || !daily.length) {
@@ -1681,19 +1712,17 @@ function renderFinanceTrendChart(daily) {
         width: barW.toFixed(2),
         height: rectH.toFixed(2),
         rx: "3",
-        fill: "var(--app-primary)",
-        "fill-opacity": "0.24",
-        stroke: "var(--app-primary)",
-        "stroke-opacity": "0.55",
+        fill: "var(--finance-color-sales-fill, rgba(96, 165, 250, 0.28))",
+        stroke: "var(--finance-color-sales-stroke, rgba(59, 130, 246, 0.45))",
       }),
     );
   });
   svg.append(barsGroup);
 
   const lineConfigs = [
-    { key: "gross_profit", color: "var(--app-success)", label: "毛利" },
-    { key: "net_profit", color: "var(--app-info)", label: "净利" },
-    { key: "ad_spend", color: "var(--app-warning)", label: "广告费" },
+    { key: "gross_profit", color: "var(--finance-color-gross, #10b981)", label: "毛利" },
+    { key: "net_profit", color: "var(--finance-color-net, #7c3aed)", label: "净利" },
+    { key: "ad_spend", color: "var(--finance-color-ad, #f59e0b)", label: "广告费" },
   ];
 
   const linesGroup = createSvgElement("g", { class: "finance-chart-lines" });
@@ -1764,10 +1793,11 @@ function renderFinanceTrendChart(daily) {
   });
   svg.append(labelsGroup);
 
-  const readout = el("div", formatDayReadout(daily[daily.length - 1]), {
+  const readout = el("div", null, {
     class: "finance-chart-readout",
     "aria-live": "polite",
   });
+  renderDayReadout(readout, daily[daily.length - 1]);
   const hitGroup = createSvgElement("g", { class: "finance-chart-hits" });
   daily.forEach((day, idx) => {
     const summaryLine = formatDayReadout(day);
@@ -1783,7 +1813,7 @@ function renderFinanceTrendChart(daily) {
       class: "finance-chart-hit",
     });
     hit.append(createSvgElement("title", {}, summaryLine));
-    const show = () => { readout.textContent = summaryLine; };
+    const show = () => { renderDayReadout(readout, day); };
     hit.addEventListener("mouseenter", show);
     hit.addEventListener("focus", show);
     hitGroup.append(hit);

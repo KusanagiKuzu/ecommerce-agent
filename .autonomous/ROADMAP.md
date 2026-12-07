@@ -81,7 +81,7 @@
 > 约束：工作分支为 `feat/phase3-ui-redesign`（绝不修改 `main` / `feat/autonomous-dev`）；保持原生 HTML/CSS/JS（`app/static/`，零 Node 构建链）；保留所有既有业务 DOM 钩子与 XSS 防护；每片改动必须通过 `scripts/qa_gate.py` 并在注释/验收中核对 1440×900 & 1280×800 视觉对齐。
 
 ## Epic 12：品牌登录页与全局 SaaS 骨架精修（借鉴 Linear / Stripe）
-- [ ] **P3-S1**：重设计 `app/static/login.html` 与全局侧边栏/顶栏（`app/static/theme.css`、`app/static/styles.css`、`app/static/index.html`）：
+- [x] **P3-S1**：重设计 `app/static/login.html` 与全局侧边栏/顶栏（`app/static/theme.css`、`app/static/styles.css`、`app/static/index.html`）：
   - 登录页升级为左右分栏商用 B2B SaaS 视觉（左侧深邃靛蓝品牌价值展示面板：多平台财务保本 ROI 核算、KlearData 大盘与竞品洞察、多 Agent 协同与知识库 + 玻璃拟态预览卡片；右侧极简纯白登录表单，新增密码显示/隐藏切换与清晰焦点态，移动端自动降级为单栏）；
   - 全局侧边栏与顶栏精修：8px 栅格统一间距、更克制的阴影与 1px 边框层级、优化左下角状态栏（PostgreSQL 状态 + 浅/深色切换 + 用户卡片）对齐与微动效。
 

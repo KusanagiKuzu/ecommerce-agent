@@ -235,3 +235,14 @@
 - **Agents Used**: `qa-verifier` (flash，挂载 240s 看门狗定时器，正常提前返回并自动取消)
 - **Verification**: `C:\workspace\workspace-ec_work\ecommerce-agent\.venv\Scripts\python.exe scripts/qa_gate.py` PASS（`[QA_GATE] compileall PASS`；95/95 离线单测在 `35.080s` 内全部通过，0 失败，0 KlearData 积分消耗）。
 - **Next**: 无（如需开启下一阶段自动化研发，请向 `.autonomous/ROADMAP.md` 追加 Phase 3 `[ ]` 原子切片；若暂不推进，建议将 `.autonomous/budget.json` 的 `mode` 调整为 `paused` 或 `light`）。
+
+
+## [RUN-015 / Slice 1] 2026-12-07 12:09 (Asia/Shanghai) — Slice P3-S1
+- **Status**: SUCCESS
+- **Agents Used**: `codebase-researcher` (flash) -> `feature-developer` (inherit) -> `qa-verifier` (flash) -> `code-reviewer` (flash, APPROVED)
+- **Changes**:
+  - `app/static/login.html`: 升级为左右分栏 B2B SaaS 布局（左侧深邃靛蓝能力面板 + 玻璃拟态架构预览卡，右侧主题化极简登录表单、清晰焦点环及 `#toggle-password` 静态 SVG 密码显隐切换，`<=900px` 单栏降级），引入 `/static/auth-check.js` 同步主题并保留全量既有表单钩子与 JWT 逻辑
+  - `app/static/theme.css` & `app/static/styles.css` & `app/static/workbench.css` & `app/static/index.html`: 增补 `--app-space-7`/`--app-space-8` 完善 8px 栅格，微调浅/深主题 `--app-shadow*` 克制阴影，移除 `styles.css` 末尾冲突 `.dashboard`/`.topbar` 覆盖，统一侧边栏、左下角状态栏（`.workspace-status`、`#theme-toggle`、`#sidebar-user-card`）与顶栏间距/焦点环/微动效，升级 `workbench.css?v=14`
+  - `tests/test_static_design_system.py` & `tests/test_phase2_regression.py`: 同步 `workbench.css?v=14` 版本校验并新增 `test_p3_s1_login_split_layout_password_toggle_and_xss_hygiene`、`test_p3_s1_global_shell_sidebar_topbar_hooks_and_responsive_grid`
+- **Verification**: `scripts/qa_gate.py` PASS（`compileall` PASS；97/97 离线单测在 `23.643s` 内全部通过，0 KlearData 积分消耗）；`code-reviewer` `APPROVED`。
+- **Next**: `P3-S2`（满足自动续推门禁，继续推进本轮第 2 个切片）

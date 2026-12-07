@@ -5667,28 +5667,3 @@ td:first-child {
 .sm-sku-alert-item span { color: var(--text-secondary, #6b7280); font-size: .78rem; }
 .sm-sku-alert-item p { margin: 4px 0 0; color: var(--text-secondary, #6b7280); }
 
-/* 顶部工具栏已移除展示内容，页面主体从顶部并贴齐右侧排列。 */
-.dashboard {
-  padding-left: 0;
-  padding-right: 0;
-}
-
-.topbar {
-  min-height: 0;
-  height: 0;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  backdrop-filter: none;
-}
-
-@media (max-width: 960px) {
-  .topbar .menu-button {
-    position: fixed;
-    top: 8px;
-    left: 8px;
-    z-index: 30;
-  }
-}

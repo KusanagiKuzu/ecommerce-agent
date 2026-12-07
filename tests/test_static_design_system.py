@@ -61,6 +61,7 @@ class StaticDesignSystemTests(unittest.TestCase):
         self.mcp_settings_js = (STATIC_DIR / "mcp-settings.js").read_text(encoding="utf-8")
         self.ui_js = (STATIC_DIR / "ui.js").read_text(encoding="utf-8")
         self.index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        self.login_html = (STATIC_DIR / "login.html").read_text(encoding="utf-8")
 
     def test_html_static_asset_references_exist(self) -> None:
         for html_file in ("index.html", "login.html", "rag.html"):
@@ -133,7 +134,7 @@ class StaticDesignSystemTests(unittest.TestCase):
         )
 
         self.assertIn('<link rel="stylesheet" href="/static/theme.css" />', self.index_html)
-        self.assertIn('/static/workbench.css?v=13', self.index_html)
+        self.assertIn('/static/workbench.css?v=14', self.index_html)
         self.assertIn('/static/app.js?v=17', self.index_html)
 
         for node in inspector.elements:
@@ -348,6 +349,124 @@ class StaticDesignSystemTests(unittest.TestCase):
             "overflow: visible !important",
         ):
             self.assertIn(required, print_section, f"Missing {required} in @media print")
+
+    def test_p3_s1_login_split_layout_password_toggle_and_xss_hygiene(self) -> None:
+        inspector = _parse_html("login.html")
+
+        # 1. <head> 引入 auth-check.js 并跳过 /login 跳转
+        auth_scripts = [
+            node for node in inspector.elements
+            if node["tag"] == "script"
+            and node["attrs"].get("src") == "/static/auth-check.js"
+        ]
+        self.assertTrue(auth_scripts, "login.html must include <script src='/static/auth-check.js'>")
+        head_match = re.search(r"<head\b[^>]*>(.*?)</head>", self.login_html, re.DOTALL | re.IGNORECASE)
+        self.assertIsNotNone(head_match)
+        self.assertIn('/static/auth-check.js', head_match.group(1))
+        self.assertIn('window.location.pathname === "/login"', self.auth_check_js)
+
+        # 2. 左右分栏结构与移动端单栏降级断点
+        self.assertTrue(
+            any("login-shell" in node["attrs"].get("class", "").split() for node in inspector.elements),
+            "Missing .login-shell container in login.html",
+        )
+        self.assertTrue(
+            any("login-showcase" in node["attrs"].get("class", "").split() for node in inspector.elements),
+            "Missing .login-showcase left brand panel in login.html",
+        )
+        self.assertTrue(
+            any("login-pane" in node["attrs"].get("class", "").split() for node in inspector.elements),
+            "Missing .login-pane right form panel in login.html",
+        )
+        self.assertTrue(
+            any("showcase-glass-card" in node["attrs"].get("class", "").split() for node in inspector.elements),
+            "Missing .showcase-glass-card glassmorphism preview card in login.html",
+        )
+        for capability in ("多平台财务保本 ROI 核算", "KlearData 大盘与竞品洞察", "多 Agent 协同与知识库"):
+            self.assertIn(capability, self.login_html)
+
+        self.assertIn("@media (max-width: 900px)", self.login_html)
+        media_900 = self.login_html.split("@media (max-width: 900px)", 1)[1]
+        self.assertIn("grid-template-columns: 1fr", media_900)
+        self.assertIn("var(--app-focus)", self.login_html)
+        self.assertIn("var(--app-focus-ring)", self.login_html)
+
+        # 3. 保留既有表单与登录逻辑钩子
+        for element_id, expected_tag in (
+            ("login-form", "form"),
+            ("username", "input"),
+            ("password", "input"),
+            ("login-btn", "button"),
+            ("err-msg", "p"),
+        ):
+            node = _find_by_id(inspector, element_id)
+            self.assertIsNotNone(node, f"Missing #{element_id} in login.html")
+            self.assertEqual(node["tag"], expected_tag)
+
+        self.assertEqual(_find_by_id(inspector, "username")["attrs"].get("name"), "username")
+        self.assertEqual(_find_by_id(inspector, "password")["attrs"].get("name"), "password")
+        for token in ("safeRedirectTarget", "/api/auth/login", 'localStorage.setItem("access_token"'):
+            self.assertIn(token, self.login_html)
+
+        # 4. 密码显隐按钮、静态内联 SVG 与 XSS / 无内联事件规范
+        toggle_btn = _find_by_id(inspector, "toggle-password")
+        self.assertIsNotNone(toggle_btn, "Missing #toggle-password button in login.html")
+        self.assertEqual(toggle_btn["attrs"].get("type"), "button")
+        self.assertIn("aria-pressed", toggle_btn["attrs"])
+        self.assertIn("aria-label", toggle_btn["attrs"])
+        self.assertIn("addEventListener", self.login_html)
+
+        for node in inspector.elements:
+            for attr_name in node["attrs"]:
+                self.assertFalse(attr_name.startswith("on"), f"Inline event handler forbidden in login.html: {attr_name}")
+        for forbidden in (".innerHTML", "insertAdjacentHTML(", "eval(", "document.write("):
+            self.assertNotIn(forbidden, self.login_html, f"{forbidden} forbidden in login.html")
+
+    def test_p3_s1_global_shell_sidebar_topbar_hooks_and_responsive_grid(self) -> None:
+        inspector = _parse_html("index.html")
+        required_shell_ids = (
+            "sidebar",
+            "sidebar-toggle",
+            "sidebar-dismiss",
+            "page-title",
+            "overview-date-control",
+            "daily-date",
+            "connections",
+            "theme-toggle",
+            "sidebar-user-menu",
+            "sidebar-user-avatar",
+            "sidebar-user-name",
+            "sidebar-user-role",
+            "sidebar-user-popover",
+            "open-password-modal",
+            "open-admin-modal",
+            "logout-btn",
+        )
+        for element_id in required_shell_ids:
+            self.assertIsNotNone(_find_by_id(inspector, element_id), f"Missing preserved shell hook #{element_id}")
+
+        ws_nodes = [
+            node for node in inspector.elements
+            if "workspace-status" in node["attrs"].get("class", "").split()
+        ]
+        self.assertTrue(ws_nodes, "Missing .workspace-status in index.html")
+        self.assertTrue(
+            any("sidebar-footer" in anc.get("class", "").split() for anc in ws_nodes[0]["ancestors"]),
+            ".workspace-status must live inside .sidebar-footer",
+        )
+
+        # 8px 栅格与克制边框/阴影契约
+        for space_token in ("--app-space-1", "--app-space-2", "--app-space-3", "--app-space-4", "--app-space-6", "--app-space-8"):
+            self.assertIn(space_token, self.theme_css)
+        for css_token in ("var(--app-space-", "var(--app-line)", "var(--app-shadow", ".sidebar-footer", ".sidebar-user-card", ".topbar"):
+            self.assertIn(css_token, self.workbench_css)
+
+        # styles.css 不再包含废弃的 topbar height: 0 折叠覆盖
+        self.assertNotIn("顶部工具栏已移除展示内容", self.styles_css)
+        for bp in ("@media (max-width: 960px)", "@media (max-width: 760px)", "@media (max-width: 620px)"):
+            self.assertIn(bp, self.workbench_css)
+        media_620 = self.workbench_css.split("@media (max-width: 620px)", 1)[1].split("}", 2)[0]
+        self.assertIn("margin-inline: 0", media_620)
 
 
 if __name__ == "__main__":

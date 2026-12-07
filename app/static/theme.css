@@ -68,7 +68,7 @@
   --app-scrollbar-thumb: #cbd5e1;
   --app-scrollbar-thumb-hover: #94a3b8;
 
-  /* ── Layout, Radii, Spacing & Elevation ── */
+  /* ── Layout, Radii, Spacing & Elevation (8px Grid) ── */
   --app-radius-xs: 6px;
   --app-radius-sm: 8px;
   --app-radius: 12px;
@@ -79,10 +79,12 @@
   --app-space-4: 16px;
   --app-space-5: 20px;
   --app-space-6: 24px;
-  --app-sidebar: 220px;
-  --app-shadow: 0 1px 3px rgb(15 23 42 / 5%), 0 1px 2px rgb(15 23 42 / 4%);
-  --app-shadow-md: 0 6px 20px rgb(15 23 42 / 8%);
-  --app-shadow-lg: 0 18px 44px rgb(15 23 42 / 14%);
+  --app-space-7: 28px;
+  --app-space-8: 32px;
+  --app-sidebar: 232px;
+  --app-shadow: 0 1px 2px rgb(15 23 42 / 4%), 0 1px 1px rgb(15 23 42 / 3%);
+  --app-shadow-md: 0 6px 18px rgb(15 23 42 / 7%), 0 1px 3px rgb(15 23 42 / 4%);
+  --app-shadow-lg: 0 16px 38px rgb(15 23 42 / 12%), 0 2px 6px rgb(15 23 42 / 5%);
   --app-backdrop: rgb(15 23 42 / 36%);
 }
 
@@ -148,9 +150,9 @@
   --app-scrollbar-thumb-hover: #475f85;
 
   /* ── Elevation ── */
-  --app-shadow: 0 1px 3px rgb(0 0 0 / 28%), 0 1px 2px rgb(0 0 0 / 22%);
-  --app-shadow-md: 0 8px 24px rgb(0 0 0 / 38%);
-  --app-shadow-lg: 0 20px 50px rgb(0 0 0 / 52%);
+  --app-shadow: 0 1px 2px rgb(0 0 0 / 26%), 0 1px 1px rgb(0 0 0 / 18%);
+  --app-shadow-md: 0 8px 22px rgb(0 0 0 / 34%), 0 1px 3px rgb(0 0 0 / 22%);
+  --app-shadow-lg: 0 18px 44px rgb(0 0 0 / 48%), 0 2px 8px rgb(0 0 0 / 28%);
   --app-backdrop: rgb(2 6 23 / 64%);
 }
 

@@ -4,67 +4,338 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>登录 · 电商运营台</title>
+  <script src="/static/auth-check.js"></script>
   <link rel="stylesheet" href="/static/theme.css" />
   <link rel="icon" type="image/svg+xml" href="/static/brand.svg" />
   <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
     body {
       min-height: 100dvh;
-      display: grid;
-      place-items: center;
-      padding: 24px 16px;
-      font-family: -apple-system, BlinkMacSystemFont, "Microsoft YaHei", "PingFang SC", "Helvetica Neue", sans-serif;
-      background:
-        radial-gradient(circle at 18% 16%, rgb(35 87 197 / 7%), transparent 38%),
-        radial-gradient(circle at 84% 82%, rgb(70 117 208 / 8%), transparent 40%),
-        var(--app-canvas);
+      font-family: var(--app-font-sans);
+      background: var(--app-canvas);
       color: var(--app-ink);
+      -webkit-font-smoothing: antialiased;
     }
-    .login-card {
-      width: 100%;
-      max-width: 404px;
-      background: var(--app-surface);
-      border: 1px solid var(--app-line);
-      border-radius: 16px;
-      padding: 36px 34px 30px;
-      box-shadow: 0 10px 30px rgb(24 40 66 / 7%);
+
+    .login-shell {
+      min-height: 100dvh;
+      display: grid;
+      grid-template-columns: minmax(0, 1.12fr) minmax(420px, 0.88fr);
     }
-    .brand-header {
+
+    /* ── 左侧深邃靛蓝品牌价值展示面板 ── */
+    .login-showcase {
+      position: relative;
+      overflow: hidden;
       display: flex;
       flex-direction: column;
+      justify-content: space-between;
+      gap: var(--app-space-6);
+      padding: clamp(32px, 4.5vw, 56px);
+      color: #f8fafc;
+      background:
+        radial-gradient(640px 420px at 14% 12%, rgb(79 134 247 / 28%), transparent 62%),
+        radial-gradient(520px 380px at 88% 86%, rgb(56 189 248 / 18%), transparent 64%),
+        linear-gradient(150deg, #091024 0%, #101d42 52%, #172b63 100%);
+      border-right: 1px solid rgb(148 163 184 / 16%);
+    }
+
+    .login-showcase::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-image:
+        linear-gradient(rgb(255 255 255 / 4%) 1px, transparent 1px),
+        linear-gradient(90deg, rgb(255 255 255 / 4%) 1px, transparent 1px);
+      background-size: 32px 32px;
+      mask-image: radial-gradient(ellipse at 35% 35%, rgb(0 0 0 / 88%), transparent 82%);
+    }
+
+    .showcase-top,
+    .showcase-body,
+    .showcase-glass-card {
+      position: relative;
+      z-index: 1;
+    }
+
+    .showcase-brand {
+      display: inline-flex;
       align-items: center;
-      text-align: center;
-      margin-bottom: 26px;
+      gap: var(--app-space-3);
     }
-    .brand-header img {
-      width: 48px;
-      height: 48px;
-      margin-bottom: 12px;
+
+    .showcase-brand img {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--app-radius-sm);
+      box-shadow: 0 4px 16px rgb(3 7 18 / 40%);
     }
-    .brand-header h1 {
-      font-size: 22px;
-      font-weight: 750;
-      color: var(--app-ink);
+
+    .showcase-brand-text {
+      display: grid;
+      gap: 2px;
+    }
+
+    .showcase-brand-text strong {
+      font-size: 15px;
+      font-weight: 700;
       letter-spacing: -0.01em;
+      color: #ffffff;
     }
-    .brand-header p {
-      margin-top: 5px;
+
+    .showcase-brand-text span {
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: rgb(191 219 254 / 76%);
+    }
+
+    .showcase-body {
+      display: grid;
+      gap: var(--app-space-6);
+      max-width: 560px;
+    }
+
+    .showcase-hero {
+      display: grid;
+      gap: var(--app-space-3);
+    }
+
+    .showcase-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--app-space-2);
+      width: fit-content;
+      padding: 4px 12px;
+      border-radius: 999px;
+      border: 1px solid rgb(147 197 253 / 28%);
+      background: rgb(59 130 246 / 14%);
+      font-size: 12px;
+      font-weight: 600;
+      color: #bfdbfe;
+    }
+
+    .showcase-eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #38bdf8;
+      box-shadow: 0 0 0 3px rgb(56 189 248 / 24%);
+    }
+
+    .showcase-hero h2 {
+      font-size: clamp(24px, 2.5vw, 32px);
+      font-weight: 750;
+      line-height: 1.24;
+      letter-spacing: -0.025em;
+      color: #ffffff;
+    }
+
+    .showcase-hero p {
+      font-size: 14px;
+      line-height: 1.65;
+      color: rgb(226 232 240 / 82%);
+    }
+
+    .capability-list {
+      display: grid;
+      gap: var(--app-space-3);
+      list-style: none;
+    }
+
+    .capability-item {
+      display: grid;
+      grid-template-columns: 36px minmax(0, 1fr);
+      gap: var(--app-space-3);
+      align-items: start;
+      padding: var(--app-space-3) var(--app-space-4);
+      border-radius: var(--app-radius);
+      border: 1px solid rgb(255 255 255 / 10%);
+      background: rgb(255 255 255 / 4%);
+      transition: border-color 160ms ease, background 160ms ease;
+    }
+
+    .capability-item:hover {
+      border-color: rgb(147 197 253 / 28%);
+      background: rgb(255 255 255 / 7%);
+    }
+
+    .capability-icon {
+      display: grid;
+      place-items: center;
+      width: 36px;
+      height: 36px;
+      border-radius: var(--app-radius-sm);
+      background: rgb(79 134 247 / 22%);
+      border: 1px solid rgb(147 197 253 / 26%);
+      color: #93c5fd;
+    }
+
+    .capability-copy {
+      display: grid;
+      gap: 3px;
+    }
+
+    .capability-copy strong {
+      font-size: 14px;
+      font-weight: 650;
+      color: #f8fafc;
+    }
+
+    .capability-copy span {
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: rgb(203 213 225 / 80%);
+    }
+
+    /* ── 玻璃拟态架构能力预览卡（无虚假店铺营收数值） ── */
+    .showcase-glass-card {
+      max-width: 560px;
+      padding: var(--app-space-4);
+      border-radius: 14px;
+      border: 1px solid rgb(255 255 255 / 15%);
+      background: linear-gradient(180deg, rgb(255 255 255 / 9%), rgb(255 255 255 / 4%));
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      box-shadow: 0 16px 40px rgb(2 6 23 / 36%);
+    }
+
+    .glass-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--app-space-3);
+      padding-bottom: var(--app-space-3);
+      margin-bottom: var(--app-space-3);
+      border-bottom: 1px solid rgb(255 255 255 / 12%);
+    }
+
+    .glass-card-head strong {
       font-size: 13px;
+      font-weight: 650;
+      color: #f8fafc;
+    }
+
+    .glass-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: rgb(16 185 129 / 16%);
+      border: 1px solid rgb(52 211 153 / 34%);
+      font-size: 11px;
+      font-weight: 600;
+      color: #6ee7b7;
+      white-space: nowrap;
+    }
+
+    .glass-metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--app-space-3);
+    }
+
+    .glass-metric-cell {
+      display: grid;
+      gap: 4px;
+      padding: var(--app-space-3);
+      border-radius: var(--app-radius-sm);
+      background: rgb(15 23 42 / 36%);
+      border: 1px solid rgb(255 255 255 / 9%);
+    }
+
+    .glass-metric-cell span {
+      font-size: 11px;
+      font-weight: 600;
+      color: rgb(148 163 184 / 92%);
+    }
+
+    .glass-metric-cell strong {
+      font-size: 13px;
+      font-weight: 650;
+      color: #ffffff;
+      line-height: 1.35;
+    }
+
+    .glass-metric-cell small {
+      font-size: 11px;
+      line-height: 1.45;
+      color: rgb(203 213 225 / 72%);
+    }
+
+    /* ── 右侧极简主题化登录表单面板 ── */
+    .login-pane {
+      display: grid;
+      place-items: center;
+      padding: var(--app-space-6) var(--app-space-5);
+      background: var(--app-surface);
+    }
+
+    .login-card {
+      width: 100%;
+      max-width: 392px;
+      display: grid;
+      gap: var(--app-space-5);
+    }
+
+    .brand-header {
+      display: grid;
+      gap: var(--app-space-2);
+    }
+
+    .brand-header-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--app-space-2);
+      margin-bottom: var(--app-space-1);
+    }
+
+    .brand-header-badge img {
+      width: 32px;
+      height: 32px;
+      border-radius: var(--app-radius-sm);
+    }
+
+    .brand-header-badge span {
+      font-size: 13px;
+      font-weight: 650;
       color: var(--app-muted);
     }
+
+    .brand-header h1 {
+      font-size: 24px;
+      font-weight: 750;
+      color: var(--app-ink);
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+
+    .brand-header p {
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--app-muted);
+    }
+
     .login-form {
       display: grid;
-      gap: 16px;
+      gap: var(--app-space-4);
     }
+
     .field {
       display: grid;
       gap: 6px;
     }
+
     .field label {
       font-size: 13px;
       font-weight: 650;
       color: var(--app-text);
     }
+
     .field input {
       width: 100%;
       height: 44px;
@@ -74,77 +345,280 @@
       color: var(--app-ink);
       background: var(--app-soft);
       border: 1px solid var(--app-control);
-      border-radius: 10px;
+      border-radius: var(--app-radius-sm);
       outline: none;
       transition: border-color 150ms ease, box-shadow 150ms ease, background 150ms ease;
     }
+
+    .field input::placeholder {
+      color: var(--app-muted);
+    }
+
+    .field input:hover:not(:focus) {
+      border-color: var(--app-muted);
+    }
+
     .field input:focus {
       background: var(--app-surface);
       border-color: var(--app-focus);
-      box-shadow: 0 0 0 3px var(--app-blue-soft);
+      box-shadow: 0 0 0 3px var(--app-focus-ring);
     }
+
+    .password-field-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .password-field-wrap input {
+      padding-right: 44px;
+    }
+
+    .password-toggle-btn {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: var(--app-radius-xs);
+      background: transparent;
+      color: var(--app-muted);
+      cursor: pointer;
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    }
+
+    .password-toggle-btn:hover {
+      background: var(--app-surface-hover);
+      color: var(--app-ink);
+    }
+
+    .password-toggle-btn:focus-visible {
+      outline: none;
+      border-color: var(--app-focus);
+      box-shadow: 0 0 0 3px var(--app-focus-ring);
+      color: var(--app-primary);
+    }
+
+    .password-toggle-btn .icon-eye-off {
+      display: none;
+    }
+
+    .password-toggle-btn[aria-pressed="true"] .icon-eye {
+      display: none;
+    }
+
+    .password-toggle-btn[aria-pressed="true"] .icon-eye-off {
+      display: block;
+    }
+
     .submit-btn {
       width: 100%;
       height: 44px;
-      margin-top: 4px;
-      border: 1px solid var(--app-blue);
-      border-radius: 10px;
-      background: var(--app-blue);
-      color: #fff;
+      margin-top: var(--app-space-1);
+      border: 1px solid var(--app-primary);
+      border-radius: var(--app-radius-sm);
+      background: var(--app-primary);
+      color: #ffffff;
       font: inherit;
-      font-size: 15px;
+      font-size: 14.5px;
       font-weight: 650;
       cursor: pointer;
-      box-shadow: 0 2px 6px rgb(35 87 197 / 16%);
-      transition: background 150ms ease, border-color 150ms ease;
+      box-shadow: var(--app-shadow);
+      transition: background 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
     }
+
     .submit-btn:hover:not(:disabled) {
-      background: var(--app-blue-dark);
-      border-color: var(--app-blue-dark);
+      background: var(--app-primary-strong);
+      border-color: var(--app-primary-strong);
+      box-shadow: var(--app-shadow-md);
     }
+
+    .submit-btn:focus-visible {
+      outline: none;
+      box-shadow: 0 0 0 3px var(--app-focus-ring);
+    }
+
     .submit-btn:disabled {
       opacity: 0.55;
       cursor: not-allowed;
     }
+
     .error-msg {
       min-height: 20px;
       font-size: 13px;
       color: var(--app-error);
       text-align: center;
     }
+
     .login-foot {
-      margin-top: 16px;
-      padding-top: 14px;
+      padding-top: var(--app-space-4);
       border-top: 1px solid var(--app-line);
       font-size: 12px;
       color: var(--app-muted);
       text-align: center;
-      line-height: 1.5;
+      line-height: 1.55;
+    }
+
+    @media (max-width: 900px) {
+      .login-shell {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto 1fr;
+      }
+
+      .login-showcase {
+        padding: var(--app-space-5) var(--app-space-4);
+        gap: var(--app-space-4);
+        border-right: 0;
+        border-bottom: 1px solid rgb(148 163 184 / 16%);
+      }
+
+      .showcase-hero h2 {
+        font-size: 21px;
+      }
+
+      .capability-list,
+      .showcase-glass-card {
+        display: none;
+      }
+
+      .login-pane {
+        padding: var(--app-space-6) var(--app-space-4);
+        align-items: start;
+      }
     }
   </style>
 </head>
 <body>
-  <main class="login-card">
-    <header class="brand-header">
-      <img src="/static/brand.svg" alt="" width="48" height="48" />
-      <h1>电商运营台</h1>
-      <p>智能经营监控 · 市场洞察 · 知识协作工作台</p>
-    </header>
-
-    <form class="login-form" id="login-form">
-      <div class="field">
-        <label for="username">账号</label>
-        <input id="username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required autofocus />
+  <main class="login-shell">
+    <section class="login-showcase" aria-label="产品核心能力">
+      <div class="showcase-top">
+        <div class="showcase-brand">
+          <img src="/static/brand.svg" alt="" width="36" height="36" />
+          <div class="showcase-brand-text">
+            <strong>电商运营台</strong>
+            <span>Commerce Operations Workspace</span>
+          </div>
+        </div>
       </div>
-      <div class="field">
-        <label for="password">密码</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
-      </div>
-      <button class="submit-btn" id="login-btn" type="submit">登 录</button>
-      <p class="error-msg" id="err-msg" role="alert" aria-live="polite"></p>
-    </form>
 
-    <footer class="login-foot">企业内部工作台 · 如需开通或重置账号请联系管理员</footer>
+      <div class="showcase-body">
+        <div class="showcase-hero">
+          <span class="showcase-eyebrow">
+            <span class="showcase-eyebrow-dot" aria-hidden="true"></span>
+            企业级国内电商经营协同平台
+          </span>
+          <h2>以确定性财务与 AI 协同，驱动精细化电商运营</h2>
+          <p>面向淘宝、天猫、京东、拼多多与抖音经营团队，打通成本利润核算、市场商品洞察与企业知识检索闭环。</p>
+        </div>
+
+        <ul class="capability-list">
+          <li class="capability-item">
+            <span class="capability-icon" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24">
+                <path d="M4 19.5h16M6 16v-4m6 4V7m6 9V4.5" />
+              </svg>
+            </span>
+            <div class="capability-copy">
+              <strong>多平台财务保本 ROI 核算</strong>
+              <span>基于 Python Decimal 确定性计算毛利、净利与保本 ROI，缺失成本或广告字段明确标注且绝不按 0 估算。</span>
+            </div>
+          </li>
+          <li class="capability-item">
+            <span class="capability-icon" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24">
+                <circle cx="10.5" cy="10.5" r="5.75" />
+                <path d="m15 15 4.5 4.5M7.8 11.5l2-2 1.5 1.5 2-2" />
+              </svg>
+            </span>
+            <div class="capability-copy">
+              <strong>KlearData 大盘与竞品洞察</strong>
+              <span>覆盖行业大盘趋势、商品动态监控与选品工作台，快速定位高潜类目结构与价格带机会。</span>
+            </div>
+          </li>
+          <li class="capability-item">
+            <span class="capability-icon" aria-hidden="true">
+              <svg class="ui-icon" width="18" height="18" viewBox="0 0 24 24">
+                <path d="M16.1 3.5H8.4a4.4 4.4 0 0 0-4.4 4.4v5.5a4.1 4.1 0 0 0 3.5 4.1v3l3.9-3h4.7a3.9 3.9 0 0 0 3.9-3.9V7.4a3.9 3.9 0 0 0-3.9-3.9Z" />
+                <path d="M8 10.5h8m-8 3h4" />
+              </svg>
+            </span>
+            <div class="capability-copy">
+              <strong>多 Agent 协同与知识库</strong>
+              <span>协调经营分析、商品文案与混合检索知识库（RAG），每条业务建议均可追溯原始文档出处。</span>
+            </div>
+          </li>
+        </ul>
+      </div>
+
+      <aside class="showcase-glass-card" aria-label="系统架构与安全基线">
+        <div class="glass-card-head">
+          <strong>平台架构与安全指标</strong>
+          <span class="glass-badge">确定性引擎 · 权限隔离</span>
+        </div>
+        <div class="glass-metrics-grid">
+          <div class="glass-metric-cell">
+            <span>财务核算精度</span>
+            <strong>Python Decimal</strong>
+            <small>利润、占比与保本 ROI 确定性输出</small>
+          </div>
+          <div class="glass-metric-cell">
+            <span>访问鉴权体系</span>
+            <strong>JWT + RBAC</strong>
+            <small>令牌校验与管理员/成员权限分级</small>
+          </div>
+          <div class="glass-metric-cell">
+            <span>工具与知识接入</span>
+            <strong>MCP + RAG</strong>
+            <small>标准化工具协议与可溯源文档检索</small>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <section class="login-pane" aria-label="账号登录">
+      <div class="login-card">
+        <header class="brand-header">
+          <div class="brand-header-badge">
+            <img src="/static/brand.svg" alt="" width="32" height="32" />
+            <span>电商运营台</span>
+          </div>
+          <h1>欢迎登录工作台</h1>
+          <p>请使用您的企业账号与密码完成身份验证</p>
+        </header>
+
+        <form class="login-form" id="login-form">
+          <div class="field">
+            <label for="username">账号</label>
+            <input id="username" name="username" type="text" autocomplete="username" placeholder="请输入用户名" required autofocus />
+          </div>
+          <div class="field">
+            <label for="password">密码</label>
+            <div class="password-field-wrap">
+              <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入登录密码" required />
+              <button type="button" class="password-toggle-btn" id="toggle-password" aria-pressed="false" aria-label="显示密码" title="显示密码">
+                <svg class="ui-icon icon-eye" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" />
+                  <circle cx="12" cy="12" r="2.75" />
+                </svg>
+                <svg class="ui-icon icon-eye-off" width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M3 3l18 18M10.6 10.7a2.75 2.75 0 0 0 3.7 3.7M6.8 6.9C4.3 8.6 2.5 12 2.5 12s3.5 6.5 9.5 6.5c1.8 0 3.4-.5 4.8-1.2M9.9 5.7c.7-.1 1.4-.2 2.1-.2 6 0 9.5 6.5 9.5 6.5a15.3 15.3 0 0 1-2.5 3.3" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <button class="submit-btn" id="login-btn" type="submit">登 录</button>
+          <p class="error-msg" id="err-msg" role="alert" aria-live="polite"></p>
+        </form>
+
+        <footer class="login-foot">企业内部工作台 · 如需开通或重置账号请联系管理员</footer>
+      </div>
+    </section>
   </main>
 
   <script>
@@ -152,6 +626,19 @@
       const form = document.getElementById("login-form");
       const btn = document.getElementById("login-btn");
       const errNode = document.getElementById("err-msg");
+      const passwordInput = document.getElementById("password");
+      const togglePasswordBtn = document.getElementById("toggle-password");
+
+      if (togglePasswordBtn && passwordInput) {
+        togglePasswordBtn.addEventListener("click", () => {
+          const showing = passwordInput.type === "text";
+          passwordInput.type = showing ? "password" : "text";
+          togglePasswordBtn.setAttribute("aria-pressed", String(!showing));
+          const label = showing ? "显示密码" : "隐藏密码";
+          togglePasswordBtn.setAttribute("aria-label", label);
+          togglePasswordBtn.title = label;
+        });
+      }
 
       function safeRedirectTarget() {
         const raw = new URLSearchParams(window.location.search).get("redirect") || "/";
@@ -176,7 +663,7 @@
       form.addEventListener("submit", async (event) => {
         event.preventDefault();
         const username = document.getElementById("username").value.trim();
-        const password = document.getElementById("password").value;
+        const password = passwordInput.value;
         if (!username || !password) {
           errNode.textContent = "请输入账号和密码";
           return;

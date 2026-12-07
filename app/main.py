@@ -228,6 +228,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @application.get("/assistant", include_in_schema=False)
     @application.get("/rag-bridge", include_in_schema=False)
     @application.get("/settings", include_in_schema=False)
+    @application.get("/users", include_in_schema=False)
     def spa_routes():
         return _spa_or_legacy("index.html")
 

@@ -3,13 +3,14 @@ import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-route
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { getStoredUser } from "@/api/client";
 import { AssistantPage } from "@/pages/AssistantPage";
-import { ComingSoonBridge } from "@/pages/ComingSoonBridge";
 import { CompetitorsPage } from "@/pages/CompetitorsPage";
 import { CopyPage } from "@/pages/CopyPage";
 import { LoginPage } from "@/pages/LoginPage";
 import { OverviewPage } from "@/pages/OverviewPage";
 import { RagPage } from "@/pages/RagPage";
 import { ResearchWorkbenchPage } from "@/pages/ResearchWorkbenchPage";
+import { SettingsPage } from "@/pages/SettingsPage";
+import { UsersPage } from "@/pages/UsersPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -104,12 +105,15 @@ export function App() {
             path="/settings"
             element={
               <RequireAuth>
-                <ComingSoonBridge
-                  title="MCP 对接"
-                  phase="Phase 5"
-                  description="MCP 连接配置与用户管理将在 Phase 5 迁移至新版设置页，当前可一键进入旧版工作台正常配置。"
-                  legacyHref="/legacy#settings"
-                />
+                <SettingsPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/users"
+            element={
+              <RequireAuth>
+                <UsersPage />
               </RequireAuth>
             }
           />

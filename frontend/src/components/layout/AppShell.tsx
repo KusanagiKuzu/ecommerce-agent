@@ -250,17 +250,34 @@ export function AppShell({
                   );
                 })}
                 {group.title === "系统" && user?.role === "admin" && (
-                  <a
-                    href="/legacy#settings"
+                  <NavLink
+                    to="/users"
                     title="用户管理"
-                    className={cn(
-                      "group flex items-center rounded-lg py-1.5 text-[13px] text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground",
-                      sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
-                    )}
+                    onClick={() => setMobileOpen(false)}
+                    className={({ isActive }) =>
+                      cn(
+                        "group flex items-center rounded-lg py-1.5 text-[13px] transition-colors",
+                        sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
+                        isActive
+                          ? "bg-border/60 font-medium text-foreground"
+                          : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                      )
+                    }
                   >
-                    <Users className="h-[15px] w-[15px] shrink-0 stroke-[1.75] text-muted-foreground/80 group-hover:text-foreground" />
-                    {!sidebarCollapsed && <span className="truncate">用户管理</span>}
-                  </a>
+                    {({ isActive }) => (
+                      <>
+                        <Users
+                          className={cn(
+                            "h-[15px] w-[15px] shrink-0 stroke-[1.75]",
+                            isActive
+                              ? "text-foreground"
+                              : "text-muted-foreground/80 group-hover:text-foreground",
+                          )}
+                        />
+                        {!sidebarCollapsed && <span className="truncate">用户管理</span>}
+                      </>
+                    )}
+                  </NavLink>
                 )}
               </div>
             </div>

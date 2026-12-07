@@ -18,7 +18,7 @@
   },
   "test_command_timeout_seconds": 60,
   "allow_paid_mcp_in_auto": false,
-  "target_branch": "feat/autonomous-dev",
+  "target_branch": "feat/phase3-ui-redesign",
   "auto_push": true,
   "forbidden_branches": ["main", "master"],
   "last_quota_warning": null

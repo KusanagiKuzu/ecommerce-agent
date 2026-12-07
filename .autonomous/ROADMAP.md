@@ -73,3 +73,39 @@
 
 ## Epic 11：Phase 2 全站回归验收与细节打磨
 - [x] **P2-S8**：补齐 Phase 2 前后端契约与安全回归测试（XSS 防护、鉴权隔离、DOM 钩子完整性、响应式布局检查），确保 `scripts/qa_gate.py` 100% 离线通过并输出 Phase 2 交付验收报告。
+
+---
+
+# Phase 3：商用级前端视觉重设计（分支：`feat/phase3-ui-redesign`，基于 1440×900 真实截图体检）
+
+> 约束：工作分支为 `feat/phase3-ui-redesign`（绝不修改 `main` / `feat/autonomous-dev`）；保持原生 HTML/CSS/JS（`app/static/`，零 Node 构建链）；保留所有既有业务 DOM 钩子与 XSS 防护；每片改动必须通过 `scripts/qa_gate.py` 并在注释/验收中核对 1440×900 & 1280×800 视觉对齐。
+
+## Epic 12：品牌登录页与全局 SaaS 骨架精修（借鉴 Linear / Stripe）
+- [ ] **P3-S1**：重设计 `app/static/login.html` 与全局侧边栏/顶栏（`app/static/theme.css`、`app/static/styles.css`、`app/static/index.html`）：
+  - 登录页升级为左右分栏商用 B2B SaaS 视觉（左侧深邃靛蓝品牌价值展示面板：多平台财务保本 ROI 核算、KlearData 大盘与竞品洞察、多 Agent 协同与知识库 + 玻璃拟态预览卡片；右侧极简纯白登录表单，新增密码显示/隐藏切换与清晰焦点态，移动端自动降级为单栏）；
+  - 全局侧边栏与顶栏精修：8px 栅格统一间距、更克制的阴影与 1px 边框层级、优化左下角状态栏（PostgreSQL 状态 + 浅/深色切换 + 用户卡片）对齐与微动效。
+
+## Epic 13：运营总览与财务看板视觉重构（借鉴 Stripe Dashboard / 生意参谋）
+- [ ] **P3-S2**：修复 `运营总览` 截图体检发现的全部布局与视觉硬伤（`app/static/index.html`、`app/static/app.js`、`app/static/workbench.css`）：
+  - 将 6 张财务 KPI 卡片改为 **3×2 均衡网格**（消除 4+2 留白空洞），优化副标题防单字孤立换行（`状态：数据不足（暂不判定）` 完整单行显示）；
+  - 修复「营收-利润-广告费趋势」SVG 图例撞色：`销售额` 柔蓝柱、`毛利` 翠绿（`#10B981`）、`净利` 靛紫（`#7C3AED`）、`广告费` 琥珀橙（`#F59E0B`），并为图表底部汇总条增加充足内边距与柔和胶囊样式；
+  - 将「平台筛选 / 导出财务 CSV / 打印财务看板」收拢为卡片头部单行工具栏，同时将反幻觉提示语中的开发术语（`已返回 None`）改为面向运营人员的商业化中文表达；
+  - 把「经营数据导入」等低频表单优化为更紧凑的折叠/弹窗交互，让首屏聚焦核心 KPI、趋势图与异常诊断。
+
+## Epic 14：AI 运营助手沉浸式工作区重设计（借鉴 Claude / Perplexity）
+- [ ] **P3-S3**：重设计 `#assistant` AI 助手界面与右侧会话栏（`app/static/index.html`、`app/static/app.js`、`app/static/workbench.css`）：
+  - 修复右侧 `会话历史` 严重挤压换行问题：将 `重命名` / `删除` 宽文本按钮改为仅在悬停/当前选中时显示的紧凑 SVG 图标按钮（铅笔 / 垃圾桶），让会话标题、时间戳与消息条数优雅单行对齐；
+  - 优化空状态欢迎区：修正副标题单字孤立换行，将 6 张电商快捷提问卡片升级为带场景图标徽章、悬停微抬升与清晰层级的高质感 2×3 卡片网格；
+  - 去除沉重的双重外框嵌套，采用大留白居中阅读流（最佳阅读宽）+ 底部悬浮圆角输入坞 + 轻盈可折叠工具轨迹胶囊。
+
+## Epic 15：市场商品动态、选品工作台与 MCP 设置页排版统一
+- [ ] **P3-S4**：修复 `市场商品动态`（`#product-dynamics`）与 `市场趋势/开发洞察/文案` 视觉细节（`app/static/index.html`、`app/static/app.js`、`app/static/selection-workbench.css`、`app/static/workbench.css`）：
+  - 修复 `商品变动分析` 表格全部表头双行折行问题：为表头与分类列加 `white-space: nowrap`、合理列宽、数字列右对齐 `tabular-nums` 及横向滚动容器；
+  - 将首屏过重的「添加关注商品」大表单收拢为顶部 `+ 添加关注商品` 按钮展开的抽屉/折叠面板，优先展示关注 KPI 与商品变动明细表；
+  - 统一市场趋势、商品开发洞察与文案评分页面的卡片间距、表头与空状态质感。
+- [ ] **P3-S5**：修复 `设置 → MCP 对接`（`#settings`）与 `业务知识库`（`rag.html` / `rag.css`）排版问题（`app/static/index.html`、`app/static/mcp-settings.js`、`app/static/workbench.css`、`app/static/rag.css`）：
+  - 修复 `本地查询缓存与类目别名` 标题与说明并排导致单字换行（`名` 掉到第二行）的问题，改为标题与说明上下堆叠；
+  - 统一 MCP 服务器卡片状态徽章、缓存统计卡片（4 列均衡网格）与明细表排版；同步升级 `rag.html` / `rag.css` 视觉 Tokens 与主站保持完全一致。
+
+## Epic 16：Phase 3 视觉一致性回归与全量验收
+- [ ] **P3-S6**：补齐 Phase 3 前端布局契约测试（验证 3×2 KPI 网格、4 色图例区分、表头防折行、会话悬停图标按钮、商业化提示文案与深浅色主题对比度），全量通过 `scripts/qa_gate.py` 并输出 Phase 3 视觉升级交付清单。

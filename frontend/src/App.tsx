@@ -94,14 +94,6 @@ export function App() {
             }
           />
           <Route
-            path="/rag-bridge"
-            element={
-              <RequireAuth>
-                <RagPage />
-              </RequireAuth>
-            }
-          />
-          <Route
             path="/settings"
             element={
               <RequireAuth>

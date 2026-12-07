@@ -34,13 +34,52 @@ export interface ResearchListItem {
   created_at?: string | null;
 }
 
+export interface ResearchReportDistribution {
+  group: string;
+  label: string;
+  count: number;
+  sample: number;
+  share: number;
+  refs: string[];
+}
+
+export interface ResearchSourceAck {
+  id: number;
+  cached?: boolean;
+  state?: string | null;
+  has_task?: boolean;
+  can_approve?: boolean;
+  error?: { code?: string; message?: string; upper_bound_credits?: number } | null;
+  completion?: { kind?: string } | null;
+  result?: Record<string, unknown>;
+}
+
+export interface ResearchSourceQueryPayload {
+  kind: "categories" | "monthly" | "ranking" | "social" | "detail" | "reviews";
+  platform: "tmall" | "jd" | "douyin" | "xhs";
+  keyword: string;
+  field?: "category_l1" | "category_l2" | "category_l3";
+  scope?: string;
+  product_id?: string;
+  start?: string;
+  end?: string;
+  page?: number;
+  include_details?: boolean;
+}
+
+export interface ResearchMcpSourcePayload {
+  connection_id: number;
+  tool: string;
+  arguments: Record<string, unknown>;
+}
+
 export interface ResearchDetail {
   id: number;
   topic: string;
   kind: "market" | "consumer";
   report: {
     report: string;
-    distribution?: unknown[];
+    distribution?: ResearchReportDistribution[];
     updated_at?: string | null;
   } | null;
   sources: Array<Record<string, unknown>>;
@@ -52,6 +91,7 @@ export interface ResearchDetail {
     state?: string | null;
     can_approve: boolean;
     has_task: boolean;
+    task_ref?: string | null;
     has_result: boolean;
   }>;
 }
@@ -301,14 +341,32 @@ export const aiWorkspaceApi = {
   deleteResearch: (id: number) =>
     apiFetch<void>(`/api/research/${id}`, { method: "DELETE" }),
   generateResearchReport: (id: number) =>
-    apiFetch<{ report: string }>(`/api/research/${id}/report`, { method: "POST" }),
+    apiFetch<{
+      report: string;
+      distribution?: ResearchReportDistribution[];
+      updated_at?: string | null;
+    }>(`/api/research/${id}/report`, { method: "POST" }),
+  queryResearchSource: (researchId: number, payload: ResearchSourceQueryPayload) =>
+    apiFetch<ResearchSourceAck>(`/api/research/${researchId}/sources`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  queryResearchMcpSource: (researchId: number, payload: ResearchMcpSourcePayload) =>
+    apiFetch<{ id: number }>(`/api/research/${researchId}/sources/mcp`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteResearchSource: (researchId: number, evidenceId: number) =>
+    apiFetch<void>(`/api/research/${researchId}/sources/${evidenceId}`, {
+      method: "DELETE",
+    }),
   approveResearchSource: (researchId: number, evidenceId: number) =>
-    apiFetch<ResearchDetail>(
+    apiFetch<ResearchSourceAck>(
       `/api/research/${researchId}/sources/${evidenceId}/approve`,
       { method: "POST" },
     ),
   refreshResearchSource: (researchId: number, evidenceId: number) =>
-    apiFetch<ResearchDetail>(
+    apiFetch<ResearchSourceAck>(
       `/api/research/${researchId}/sources/${evidenceId}/refresh`,
       { method: "POST" },
     ),

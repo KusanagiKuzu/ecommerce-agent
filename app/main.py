@@ -7,7 +7,7 @@ import os
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
@@ -203,38 +203,27 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         details = [{field: issue[field] for field in ("loc", "msg", "type")} for issue in exc.errors()]
         return JSONResponse({"detail": details}, status_code=422)
 
-    def _spa_or_legacy(legacy_file: str):
+    def _spa_index():
         dist_index = FRONTEND_DIST_DIR / "index.html"
-        if dist_index.is_file():
-            return FileResponse(dist_index, headers={"Cache-Control": "no-cache"})
-        return FileResponse(STATIC_DIR / legacy_file, headers={"Cache-Control": "no-cache"})
-
-    @application.get("/login", include_in_schema=False)
-    def login_page():
-        return _spa_or_legacy("login.html")
+        if not dist_index.is_file():
+            raise HTTPException(
+                503,
+                "前端尚未构建，请先运行 `npm --prefix frontend run build`。",
+            )
+        return FileResponse(dist_index, headers={"Cache-Control": "no-cache"})
 
     @application.get("/", include_in_schema=False)
-    def dashboard():
-        return _spa_or_legacy("index.html")
-
-    @application.get("/legacy", include_in_schema=False)
-    def legacy_dashboard():
-        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
-
+    @application.get("/login", include_in_schema=False)
     @application.get("/competitors", include_in_schema=False)
     @application.get("/market", include_in_schema=False)
     @application.get("/consumer", include_in_schema=False)
     @application.get("/copy", include_in_schema=False)
     @application.get("/assistant", include_in_schema=False)
-    @application.get("/rag-bridge", include_in_schema=False)
+    @application.get("/rag", include_in_schema=False)
     @application.get("/settings", include_in_schema=False)
     @application.get("/users", include_in_schema=False)
     def spa_routes():
-        return _spa_or_legacy("index.html")
-
-    @application.get("/rag", include_in_schema=False)
-    def knowledge_page():
-        return _spa_or_legacy("rag.html")
+        return _spa_index()
 
     @application.get("/api/status")
     def status(

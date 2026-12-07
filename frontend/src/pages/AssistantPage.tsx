@@ -313,11 +313,29 @@ export function AssistantPage() {
 
   const deleteMutation = useMutation({
     mutationFn: (id: string) => aiWorkspaceApi.deleteSession(id),
-    onSuccess: (_, id) => {
+    onMutate: async (id) => {
+      setErrorMsg(null);
+      await qc.cancelQueries({ queryKey: ["chat-sessions"] });
+      const prev = qc.getQueryData<typeof sessions>(["chat-sessions", sessionSearch]);
+      if (prev) {
+        qc.setQueryData(
+          ["chat-sessions", sessionSearch],
+          prev.filter((s) => s.conversation_id !== id),
+        );
+      }
       if (activeId === id) {
         setActiveId(null);
         setMessages([]);
       }
+      return { prev };
+    },
+    onError: (err, _id, ctx) => {
+      if (ctx?.prev) {
+        qc.setQueryData(["chat-sessions", sessionSearch], ctx.prev);
+      }
+      setErrorMsg(err instanceof Error ? err.message : "删除会话失败");
+    },
+    onSettled: () => {
       qc.invalidateQueries({ queryKey: ["chat-sessions"] });
     },
   });
@@ -328,6 +346,9 @@ export function AssistantPage() {
     onSuccess: () => {
       setRenamingId(null);
       qc.invalidateQueries({ queryKey: ["chat-sessions"] });
+    },
+    onError: (err) => {
+      setErrorMsg(err instanceof Error ? err.message : "重命名会话失败");
     },
   });
 

@@ -103,6 +103,9 @@ export async function apiFetch<T>(
     throw new ApiError(detail, res.status);
   }
 
+  if (res.status === 204) {
+    return undefined as T;
+  }
   if (contentType.includes("application/json")) {
     return (await res.json()) as T;
   }

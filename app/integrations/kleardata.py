@@ -460,15 +460,44 @@ async def _call(session, tool, arguments):
     raise ProviderError("市场数据 MCP 返回了无法识别的数据")
 
 
+_MARKET_RUN_CAPABILITY_CACHE: dict[tuple, tuple[float, bool]] = {}
+_MARKET_RUN_CAPABILITY_TTL = 600.0
+
+
 class KlearData:
     def __init__(self, connection):
         self.client = McpClient(connection)
         self.client.headers.setdefault("Accept-Language", "zh-CN")
         self.reference = {"id": connection.id, "revision": connection.revision}
 
+    def _cap_cache_key(self) -> tuple:
+        return (self.reference.get("id"), self.reference.get("revision"))
+
+    def _cached_supports_run(self) -> bool | None:
+        import time
+
+        entry = _MARKET_RUN_CAPABILITY_CACHE.get(self._cap_cache_key())
+        if entry is None:
+            return None
+        ts, supported = entry
+        if time.monotonic() - ts > _MARKET_RUN_CAPABILITY_TTL:
+            _MARKET_RUN_CAPABILITY_CACHE.pop(self._cap_cache_key(), None)
+            return None
+        return supported
+
+    def _set_supports_run(self, supported: bool) -> None:
+        import time
+
+        _MARKET_RUN_CAPABILITY_CACHE[self._cap_cache_key()] = (time.monotonic(), supported)
+
     async def supports_detail_requests(self):
+        cached = self._cached_supports_run()
+        if cached is not None:
+            return cached
         async with self.client.session(25) as session:
-            return supports_market_tools(await listed_tools(session))
+            supported = supports_market_tools(await listed_tools(session))
+        self._set_supports_run(supported)
+        return supported
 
     async def run(
         self,
@@ -482,6 +511,9 @@ class KlearData:
         wait_seconds: int = 12,
         extra_run_args: dict | None = None,
     ):
+        cached_support = self._cached_supports_run()
+        if cached_support is False:
+            raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
         payload = {
             "operation": operation,
             "input": inputs,
@@ -498,6 +530,12 @@ class KlearData:
         if pages is not None:
             payload["pages"] = pages
         async with self.client.session() as session:
+            if cached_support is None:
+                tools = await listed_tools(session)
+                has_run = any(t.name == "run" for t in tools)
+                self._set_supports_run(has_run)
+                if not has_run:
+                    raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
             return await _call(session, "run", payload)
 
     async def task_status(self, task_ref):

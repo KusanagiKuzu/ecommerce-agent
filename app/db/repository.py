@@ -14,6 +14,13 @@ from app.importers.tabular import VALID_PLATFORMS
 from app.reports.director import build_director_report
 
 VALID_ALERT_STATUSES = {"pending", "processing", "done", "reviewed", "ignored"}
+ALERT_TYPE_LABELS = {
+    "stock": "库存不足",
+    "conversion": "转化率下滑",
+    "refund_rate": "退款率上升",
+    "sales_drop": "销量骤降",
+    "sales_declining_3d": "连续销量下滑",
+}
 
 
 def upsert_operating_rows(db: Session, rows: list[dict[str, Any]]) -> None:
@@ -278,6 +285,7 @@ def _alert_dict(row: AlertTask) -> dict[str, Any]:
         "sku": row.sku,
         "code": row.alert_type,
         "alert_type": row.alert_type,
+        "label": ALERT_TYPE_LABELS.get(row.alert_type, row.alert_type),
         "severity": row.severity,
         "reason": row.reason,
         "rule_context": row.rule_context or {},

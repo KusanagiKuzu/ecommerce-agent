@@ -85,6 +85,14 @@ const ALERT_STATUS_OPTIONS: { value: AlertItem["status"]; label: string }[] = [
   { value: "ignored", label: "已忽略" },
 ];
 
+const ALERT_TYPE_LABELS: Record<string, string> = {
+  stock: "库存不足",
+  conversion: "转化率下滑",
+  refund_rate: "退款率上升",
+  sales_drop: "销量骤降",
+  sales_declining_3d: "连续销量下滑",
+};
+
 const EMPTY_DATES: string[] = [];
 const EMPTY_DAILY_POINTS: FinanceDailyPoint[] = [];
 const EMPTY_METRICS: DailyMetricRow[] = [];
@@ -795,7 +803,10 @@ export function OverviewPage() {
                                 : "bg-warning-soft text-warning",
                             )}
                           >
-                            {item.label || item.code}
+                            {item.label ||
+                              ALERT_TYPE_LABELS[item.code || item.alert_type || ""] ||
+                              item.code ||
+                              "经营异常"}
                           </span>
                         </div>
                         {item.reason && (

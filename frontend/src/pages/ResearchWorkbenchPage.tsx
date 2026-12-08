@@ -140,11 +140,16 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const scopeInputRef = React.useRef<HTMLInputElement | null>(null);
   const productIdInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  // Reset default query kind when route switches between market and consumer
+  // Reset state when route switches between market and consumer
   React.useEffect(() => {
     const nextKind: QueryKind = kind === "consumer" ? "categories" : "social";
+    setSelectedId(null);
+    setViewingSourceId(null);
+    setReportDialogOpen(false);
     setQKind(nextKind);
     setQPlatform(QUERY_PLATFORMS[nextKind][0]);
+    setQScope("");
+    setQProductId("");
     setStage("data");
     setNotice(null);
   }, [kind]);
@@ -182,19 +187,24 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
 
   React.useEffect(() => {
     const items = listQuery.data;
-    if (items?.length && !items.some((i) => i.id === selectedId)) {
+    if (!items) return;
+    if (items.length === 0) {
+      if (selectedId !== null) setSelectedId(null);
+      return;
+    }
+    if (!items.some((i) => i.id === selectedId)) {
       setSelectedId(items[0].id);
     }
   }, [listQuery.data, selectedId]);
 
   const detailQuery = useQuery({
-    queryKey: ["research-detail", selectedId],
+    queryKey: ["research-detail", kind, selectedId],
     queryFn: () => aiWorkspaceApi.getResearch(selectedId!),
     enabled: selectedId != null,
   });
 
   const items = listQuery.data ?? [];
-  const detail = detailQuery.data;
+  const detail = detailQuery.data?.kind === kind ? detailQuery.data : undefined;
 
   // Poll async external data task until finished / awaiting_approval / failed
   const waitForTask = React.useCallback(
@@ -222,13 +232,13 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         if (latest?.id) {
           await aiWorkspaceApi.deleteResearchSource(researchId, latest.id).catch(() => {});
         }
-        await qc.invalidateQueries({ queryKey: ["research-detail", researchId] });
+        await qc.invalidateQueries({ queryKey: ["research-detail", kind, researchId] });
         const reason =
           latest?.error?.message || latest?.error?.code || "外部数据采集失败";
         throw new Error(`查询失败：${reason}（可稍后重试或换个条件）`);
       }
 
-      await qc.invalidateQueries({ queryKey: ["research-detail", researchId] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", kind, researchId] });
 
       if (latest?.can_approve) {
         return "当前查询数据量较大，请在下方证据条目中点击「继续查询」确认后开始采集。";
@@ -240,7 +250,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         ? "相同条件的查询结果已在下方（如需重查可先点击该条目右上角「移除」）。"
         : "查询完成，数据已展示在下方。";
     },
-    [qc],
+    [qc, kind],
   );
 
   // Load tools when MCP connection changes
@@ -348,7 +358,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
       setNotice({ type: "ok", text: "研究分析报告已生成并保存，已打开阅读窗口" });
       setStage("report");
       setReportDialogOpen(true);
-      qc.invalidateQueries({ queryKey: ["research-detail", selectedId] });
+      qc.invalidateQueries({ queryKey: ["research-detail", kind, selectedId] });
       qc.invalidateQueries({ queryKey: ["research-list", kind] });
     },
     onError: (err) =>
@@ -458,7 +468,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         tool: selectedMcpTool.name,
         arguments: parsedArgs,
       });
-      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
       setNotice({
         type: "ok",
         text: `已调用「${friendlyToolName(selectedMcpTool.name)}」并加入研究资料`,
@@ -497,7 +507,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setBusySourceId(evidenceId);
     try {
       await aiWorkspaceApi.refreshResearchSource(detail.id, evidenceId);
-      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
     } catch (err) {
       setNotice({
         type: "err",
@@ -514,7 +524,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setBusySourceId(evidenceId);
     try {
       await aiWorkspaceApi.deleteResearchSource(detail.id, evidenceId);
-      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
     } catch (err) {
       setNotice({
         type: "err",

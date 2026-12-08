@@ -57,7 +57,7 @@ export function App() {
             path="/market"
             element={
               <RequireAuth>
-                <ResearchWorkbenchPage kind="market" />
+                <ResearchWorkbenchPage key="market" kind="market" />
               </RequireAuth>
             }
           />
@@ -65,7 +65,7 @@ export function App() {
             path="/consumer"
             element={
               <RequireAuth>
-                <ResearchWorkbenchPage kind="consumer" />
+                <ResearchWorkbenchPage key="consumer" kind="consumer" />
               </RequireAuth>
             }
           />

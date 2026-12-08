@@ -208,6 +208,45 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const items = listQuery.data ?? [];
   const detail = detailQuery.data?.kind === kind ? detailQuery.data : undefined;
 
+  // 汇总当前研究项目中已查出的全部平台候选类目（含准确层级），供月销量趋势/销量排行一键联动选择
+  const discoveredCategories = React.useMemo(() => {
+    if (!detail) return [];
+    const seen = new Set<string>();
+    const list: Array<{
+      platform: PlatformKey;
+      field: "category_l1" | "category_l2" | "category_l3";
+      value: string;
+    }> = [];
+    detail.tasks.forEach((task, idx) => {
+      if (task.kind !== "categories") return;
+      const src = (detail.sources[idx] ?? {}) as Record<string, unknown>;
+      const data = src.data;
+      if (!Array.isArray(data)) return;
+      const reqInput = (task.request?.input ?? src.input ?? {}) as Record<string, unknown>;
+      const rawField = String(reqInput.field ?? "category_l3");
+      const field: "category_l1" | "category_l2" | "category_l3" =
+        rawField === "category_l1" || rawField === "category_l2" || rawField === "category_l3"
+          ? rawField
+          : "category_l3";
+      const plat = String(task.platform ?? src.platform ?? "") as PlatformKey;
+      for (const row of data as Array<Record<string, unknown>>) {
+        const v = row?.value ?? row?.raw_value ?? row?.name ?? row?.label ?? row?.[field];
+        if (typeof v !== "string" || !v.trim()) continue;
+        const val = v.trim();
+        const dedupKey = `${plat}|${field}|${val}`;
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        list.push({ platform: plat, field, value: val });
+      }
+    });
+    return list;
+  }, [detail]);
+
+  const platformCategories = React.useMemo(
+    () => discoveredCategories.filter((c) => c.platform === qPlatform),
+    [discoveredCategories, qPlatform],
+  );
+
   // Poll async external data task until finished / awaiting_approval / failed
   const waitForTask = React.useCallback(
     async (researchId: number, ack: ResearchSourceAck): Promise<string> => {
@@ -430,7 +469,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
       await waitForTask(detail.id, ack);
       setNotice({
         type: "ok",
-        text: "已查出候选类目，请在下方表格中点击「选用此类目」自动填入。",
+        text: "已查出候选类目，可直接在下方「已查出的候选类目」中一键点选（自动切换对应层级）。",
       });
     } catch (err) {
       setNotice({
@@ -546,14 +585,17 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setAcquireTab("platform");
     const targetKind: QueryKind = qKind === "ranking" ? "ranking" : "monthly";
     setQKind(targetKind);
-    setQPlatform(QUERY_PLATFORMS[targetKind].includes(plat) ? plat : "tmall");
-    if (field === "category_l1" || field === "category_l2" || field === "category_l3") {
-      setQField(field);
-    }
+    const nextPlat = QUERY_PLATFORMS[targetKind].includes(plat) ? plat : "tmall";
+    setQPlatform(nextPlat);
+    const nextField: "category_l1" | "category_l2" | "category_l3" =
+      field === "category_l1" || field === "category_l2" || field === "category_l3"
+        ? field
+        : "category_l3";
+    setQField(nextField);
     setQScope(value);
     setNotice({
       type: "ok",
-      text: `已填入类目「${value}」，点击「开始查询数据」即可拉取趋势或榜单。`,
+      text: `已自动切换为「${platformLabel(nextPlat)} · ${ENUM_LABELS[nextField]}：${value}」，点击「开始查询数据」即可查询。`,
     });
     setTimeout(() => scopeInputRef.current?.focus(), 50);
   };
@@ -893,7 +935,16 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                                 <input
                                   ref={scopeInputRef}
                                   value={qScope}
-                                  onChange={(e) => setQScope(e.target.value)}
+                                  onChange={(e) => {
+                                    const nextVal = e.target.value;
+                                    setQScope(nextVal);
+                                    const matched = platformCategories.find(
+                                      (c) => c.value === nextVal.trim(),
+                                    );
+                                    if (matched && matched.field !== qField) {
+                                      setQField(matched.field);
+                                    }
+                                  }}
                                   placeholder="留空或先查候选类目"
                                   className="h-9 min-w-0 flex-1 rounded-lg border border-border bg-surface px-2.5 text-xs outline-none focus:border-foreground"
                                 />
@@ -955,7 +1006,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                             </div>
                           )}
 
-                          {["social", "ranking", "reviews"].includes(qKind) && (
+                          {["social", "reviews"].includes(qKind) && (
                             <div className="space-y-1">
                               <label className="text-xs font-medium text-foreground-secondary">
                                 页码
@@ -971,6 +1022,55 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                             </div>
                           )}
                         </div>
+
+                        {["monthly", "ranking"].includes(qKind) &&
+                          platformCategories.length > 0 && (
+                            <div className="rounded-lg border border-border-subtle bg-surface/70 px-3 py-2.5 space-y-2">
+                              <div className="text-xs text-muted-foreground">
+                                已查出的{platformLabel(qPlatform)}候选类目（点击直接填入并自动切换对应类目层级）：
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {platformCategories.map((cat) => {
+                                  const active =
+                                    qScope.trim() === cat.value && qField === cat.field;
+                                  const shortLevel =
+                                    cat.field === "category_l1"
+                                      ? "一级"
+                                      : cat.field === "category_l2"
+                                        ? "二级"
+                                        : "三级";
+                                  return (
+                                    <button
+                                      key={`${cat.field}-${cat.value}`}
+                                      type="button"
+                                      onClick={() => {
+                                        setQField(cat.field);
+                                        setQScope(cat.value);
+                                      }}
+                                      className={cn(
+                                        "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors cursor-pointer",
+                                        active
+                                          ? "border-foreground bg-foreground text-background font-medium"
+                                          : "border-border bg-surface text-foreground hover:bg-surface-hover",
+                                      )}
+                                    >
+                                      <span
+                                        className={cn(
+                                          "text-[11px]",
+                                          active
+                                            ? "opacity-80"
+                                            : "text-muted-foreground",
+                                        )}
+                                      >
+                                        {shortLevel}
+                                      </span>
+                                      <span>{cat.value}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
 
                         {qKind === "social" && (
                           <label className="inline-flex items-center gap-2 text-xs text-foreground-secondary cursor-pointer">

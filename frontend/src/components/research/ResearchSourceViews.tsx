@@ -763,8 +763,11 @@ export function ResearchSourceDataView({
   }
 
   if (kind === "categories" && Array.isArray(data) && data.length > 0) {
-    const reqInput = (taskRequest?.input ?? {}) as Record<string, unknown>;
+    const reqInput = (
+      (taskRequest?.input ?? source.input ?? {}) as Record<string, unknown>
+    );
     const fieldName = String(reqInput.field ?? "category_l3");
+    const fieldLabel = ENUM_LABELS[fieldName] || "类目";
     const values: string[] = [];
     for (const row of data as Array<Record<string, unknown>>) {
       const v = row.value ?? row.raw_value ?? row.name ?? row.label ?? row[fieldName];
@@ -777,7 +780,7 @@ export function ResearchSourceDataView({
           <thead>
             <tr className="border-b border-border text-muted-foreground">
               <th className="py-2 pr-4 text-left font-medium">
-                平台类目名称（点击右侧按钮自动填入查询表单）
+                {fieldLabel}名称（点击右侧按钮自动填入并切换至「{fieldLabel}」）
               </th>
               <th className="py-2 pl-4 text-right font-medium">操作</th>
             </tr>

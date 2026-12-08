@@ -18,16 +18,20 @@ from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
     QUERY_OPERATIONS,
+    ProviderError,
     approval_digest,
     approval_upper_bound,
     credit_limit_for,
+    has_meaningful_data,
+    is_failover_error,
     market_provider,
     market_providers,
     records,
     run_detail_with_escalation,
     run_with_failover,
+    should_try_next_provider,
 )
-from app.integrations.mcp_client import McpClient, ToolCall
+from app.integrations.mcp_client import McpClient, McpError, ToolCall, listed_tools, market_connections
 
 router = APIRouter(prefix="/api/research", tags=["市场与开发"])
 
@@ -165,20 +169,44 @@ async def query_mcp_source(
     connection = db.get(McpConnection, body.connection_id)
     if connection is None or not connection.enabled:
         raise HTTPException(409, "请先保存并启用该 MCP 连接")
-    source = {"name": connection.name, "tool": body.tool}
-    client = McpClient(connection)
+    candidates = [connection] + [
+        c for c in market_connections(db) if c.id != connection.id
+    ]
     db.rollback()
-    async with client.session() as session:
-        result = await session.call_tool(body.tool, body.arguments)
-    if result.isError:
-        raise HTTPException(502, "MCP 工具返回错误，请核对调用参数和服务权限")
+    winning_conn = None
+    winning_result = None
+    last_error_msg = "MCP 工具返回错误，请核对调用参数和服务权限"
+    for idx, cand in enumerate(candidates):
+        client = McpClient(cand)
+        try:
+            async with client.session() as session:
+                if idx > 0:
+                    tools = await listed_tools(session)
+                    if not any(t.name == body.tool for t in tools):
+                        continue
+                res = await session.call_tool(body.tool, body.arguments)
+        except (McpError, Exception) as exc:
+            if idx == 0:
+                last_error_msg = str(exc)
+            continue
+        if res.isError:
+            continue
+        has_content = bool(getattr(res, "structuredContent", None)) or any(
+            getattr(b, "text", "").strip() for b in (res.content or [])
+        )
+        winning_conn, winning_result = cand, res
+        if has_content:
+            break
+    if winning_result is None or winning_conn is None:
+        raise HTTPException(502, last_error_msg)
+    source = {"name": winning_conn.name, "tool": body.tool}
     item = Evidence(
         research_id=research_id,
         request_key=uuid4().hex,
         kind="mcp",
         platform="mcp",
         request={"input": {}, "source": source},
-        result={"response": result.model_dump(by_alias=True, exclude_none=True, mode="json")},
+        result={"response": winning_result.model_dump(by_alias=True, exclude_none=True, mode="json")},
     )
     db.add(item)
     db.commit()
@@ -214,6 +242,14 @@ def _friendly_source_error(err):
 def _source_ack(item, result=None, *, cached: bool = False):
     payload = result if result is not None else (item.result or {})
     raw_err = payload.get("error") if isinstance(payload, dict) else None
+    comp_kind = (
+        (payload.get("completion") or {}).get("kind")
+        if isinstance(payload, dict) and isinstance(payload.get("completion"), dict)
+        else None
+    )
+    # 若本次已经拿到真实业务数据（例如部分截断但已有有效记录），不再作为失败错误暴露给前端导致误删
+    if isinstance(payload, dict) and has_meaningful_data(payload) and comp_kind != "failed":
+        raw_err = None
     return {
         "id": item.id,
         "cached": cached,
@@ -447,19 +483,40 @@ async def query_source(
                 db.commit()
                 result = fb_result
 
-    # 若精简后仍在 100 积分以内但外部要求审批摘要，自动静默确认（无需打扰用户）
+    # 若精简后仍在 100 积分以内但外部要求审批摘要，自动静默确认（失败则顺延剩余 MCP）
     auto_digest = approval_digest(result)
     auto_credits = approval_upper_bound(result)
     if auto_digest and auto_credits is not None and auto_credits <= credit_limit:
-        result = await provider.run(
-            operation,
-            item.request.get("input") or inputs,
-            run_key,
-            auto_credits,
-            auto_digest,
-            pages=pages,
-            extra_run_args=item.request.get("extra_run") or extra_run,
-        )
+        try:
+            result = await provider.run(
+                operation,
+                item.request.get("input") or inputs,
+                run_key,
+                auto_credits,
+                auto_digest,
+                pages=pages,
+                extra_run_args=item.request.get("extra_run") or extra_run,
+            )
+        except (McpError, ProviderError) as exc:
+            result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if should_try_next_provider(result):
+            remaining_providers = [p for p in providers if p.reference != provider.reference]
+            if remaining_providers:
+                provider, result = await run_with_failover(
+                    remaining_providers,
+                    operation,
+                    item.request.get("input") or inputs,
+                    uuid4().hex,
+                    auto_credits,
+                    pages=pages,
+                    extra_run_args=item.request.get("extra_run") or extra_run,
+                )
+                if provider.reference != params["connection"]:
+                    params = {**params, "connection": provider.reference}
+                    begin_immediate(db)
+                    db.refresh(item)
+                    item.request = params
+                    db.commit()
 
     # 若首次 run 直接返回 finished，外部接口往往只带 1 条预览结果，自动拉全量分页（免费读取）
     if (
@@ -470,7 +527,28 @@ async def query_source(
         and not result.get("error")
         and not approval_digest(result)
     ):
-        result = await provider.refresh(result)
+        try:
+            result = await provider.refresh(result)
+        except (McpError, ProviderError) as exc:
+            result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if should_try_next_provider(result):
+            remaining_providers = [p for p in providers if p.reference != provider.reference]
+            if remaining_providers:
+                provider, result = await run_with_failover(
+                    remaining_providers,
+                    operation,
+                    item.request.get("input") or inputs,
+                    uuid4().hex,
+                    credit_limit,
+                    pages=pages,
+                    extra_run_args=item.request.get("extra_run") or extra_run,
+                )
+                if provider.reference != params["connection"]:
+                    params = {**params, "connection": provider.reference}
+                    begin_immediate(db)
+                    db.refresh(item)
+                    item.request = params
+                    db.commit()
 
     return update_result(db, item, result)
 
@@ -488,24 +566,48 @@ async def approve_source(
         raise HTTPException(409, "该任务无需确认")
 
     hard_ceiling = 10000
-    provider = market_provider(db, params.get("connection"))
+    all_available = market_providers(db)
+    try:
+        provider = market_provider(db, params.get("connection"))
+    except ProviderError:
+        provider = all_available[0]
+    backup_providers = [p for p in all_available if p.reference != provider.reference]
 
-    # 情况 1：用户确认继续执行数据量较大的待审批任务
+    # 情况 1：用户确认继续执行数据量较大的待审批任务（若原节点失败则顺延备用 MCP）
     digest = approval_digest(result)
     if digest:
         credits = approval_upper_bound(result)
         if credits is None or credits > hard_ceiling:
             raise HTTPException(409, "本次查询数据范围过大，请缩小时间或类目范围后重试。")
         db.commit()
-        updated = await provider.run(
-            params["operation"],
-            params["input"],
-            key,
-            credits,
-            digest,
-            pages=params.get("pages"),
-            extra_run_args=params.get("extra_run"),
-        )
+        active_provider = provider
+        try:
+            updated = await provider.run(
+                params["operation"],
+                params["input"],
+                key,
+                credits,
+                digest,
+                pages=params.get("pages"),
+                extra_run_args=params.get("extra_run"),
+            )
+        except (McpError, ProviderError) as exc:
+            updated = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if should_try_next_provider(updated) and backup_providers:
+            active_provider, updated = await run_with_failover(
+                backup_providers,
+                params["operation"],
+                params["input"],
+                uuid4().hex,
+                credits,
+                pages=params.get("pages"),
+                extra_run_args=params.get("extra_run"),
+            )
+        if active_provider.reference != params.get("connection"):
+            begin_immediate(db)
+            db.refresh(item)
+            item.request = {**params, "connection": active_provider.reference}
+            db.commit()
         return update_result(db, item, updated)
 
     # 情况 2：首次查询因数据量超出默认范围被拦截，用户确认后按实际范围继续查询（支持多 MCP 顺延切换）
@@ -515,9 +617,7 @@ async def approve_source(
             raise HTTPException(409, "本次查询数据范围过大，请缩小时间或类目范围后重试。")
         inputs = dict(params.get("input") or {})
         inputs.pop("max_credits", None)
-        all_providers = [provider] + [
-            p for p in market_providers(db) if p.reference != provider.reference
-        ]
+        all_providers = [provider] + backup_providers
         db.commit()
         active_provider, updated = await run_with_failover(
             all_providers,
@@ -549,19 +649,56 @@ async def refresh_source(
     saved = item.result or {}
     if not saved.get("task_ref"):
         raise HTTPException(409, "该查询没有待续查的任务")
-    provider = market_provider(db, item.request.get("connection"))
+    params = item.request or {}
+    all_available = market_providers(db)
+    try:
+        provider = market_provider(db, params.get("connection"))
+    except ProviderError:
+        provider = None
+    backup_providers = [
+        p for p in all_available if provider is None or p.reference != provider.reference
+    ]
     db.commit()
-    result = await provider.refresh(saved)
-    # 若首次 run 直接返回 finished，外部接口往往只带 1 条预览结果，自动拉全量分页（免费读取）
+
+    if provider is not None:
+        try:
+            result = await provider.refresh(saved)
+            if (
+                isinstance(result, dict)
+                and result.get("task_ref")
+                and result.get("state") == "finished"
+                and "result_pages" not in result
+                and not result.get("error")
+                and not approval_digest(result)
+            ):
+                result = await provider.refresh(result)
+        except (McpError, ProviderError) as exc:
+            result = {"error": {"code": "mcp_error", "message": str(exc)}}
+    else:
+        result = {"error": {"code": "connection_unavailable", "message": "原 MCP 连接已停用"}}
+
+    # 若异步任务在原节点最终失败或读不到数据，自动顺延其余已启用 MCP 重试
     if (
-        isinstance(result, dict)
-        and result.get("task_ref")
-        and result.get("state") == "finished"
-        and "result_pages" not in result
-        and not result.get("error")
-        and not approval_digest(result)
+        is_failover_error(result)
+        and backup_providers
+        and params.get("operation")
+        and isinstance(params.get("input"), dict)
     ):
-        result = await provider.refresh(result)
+        fb_provider, fb_result = await run_with_failover(
+            backup_providers,
+            params["operation"],
+            params["input"],
+            uuid4().hex,
+            params.get("credits") or credit_limit_for(item.kind),
+            pages=params.get("pages"),
+            extra_run_args=params.get("extra_run"),
+        )
+        if not is_failover_error(fb_result):
+            result = fb_result
+            begin_immediate(db)
+            db.refresh(item)
+            item.request = {**params, "connection": fb_provider.reference}
+            db.commit()
 
     return update_result(db, item, result)
 

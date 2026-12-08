@@ -84,8 +84,15 @@ async def _read_platforms(connection):
 
 async def load_market_platforms(sessions):
     with sessions() as db:
-        connections = db.scalars(select(McpConnection).where(McpConnection.enabled.is_(True))
-                                 .order_by(McpConnection.priority, McpConnection.id)).all()
+        connections = db.scalars(
+            select(McpConnection)
+            .where(McpConnection.enabled.is_(True))
+            .order_by(
+                McpConnection.market_source.desc(),
+                McpConnection.priority.asc(),
+                McpConnection.id.asc(),
+            )
+        ).all()
     if not connections:
         return {}
     cache_key = tuple((row.id, getattr(row, "revision", 0)) for row in connections)

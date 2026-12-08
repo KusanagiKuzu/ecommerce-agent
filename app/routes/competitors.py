@@ -16,6 +16,7 @@ from app.integrations.kleardata import (
     DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
     KlearData,
+    ProviderError,
     approval_digest,
     approval_requested,
     approval_upper_bound,
@@ -27,7 +28,7 @@ from app.integrations.kleardata import (
     should_try_next_provider,
 )
 from app.integrations.market_platforms import load_market_platforms
-from app.integrations.mcp_client import McpError
+from app.integrations.mcp_client import McpError, market_connections
 from app.services.competitors import (
     WATCH_PRODUCT_URLS,
     detail_snapshot,
@@ -116,13 +117,7 @@ async def watch_search_platforms(request: Request):
 
 
 async def _create_watch_search(db, body, search_id):
-    sources = db.scalars(
-        select(McpConnection)
-        .where(McpConnection.enabled.is_(True))
-        .order_by(
-            McpConnection.market_source.desc(), McpConnection.priority, McpConnection.id
-        )
-    ).all()
+    sources = market_connections(db)
     db.commit()
     if not sources:
         raise HTTPException(409, "请先启用支持商品搜索的 MCP 连接。")
@@ -139,9 +134,9 @@ async def _create_watch_search(db, body, search_id):
                 f"watch-search-{search_id}" if is_task else f"watch-preview-{search_id}",
                 credits=0 if is_task else None,
             )
-        except McpError:
+        except (McpError, ProviderError, Exception):
             continue
-        if is_failover_error(quote):
+        if not isinstance(quote, dict) or is_failover_error(quote):
             continue
         meta = quote.get("meta") or {}
         credits = (
@@ -189,9 +184,14 @@ async def _run_watch_search(db, search, *, read_only=False):
     task_ref = reference.get("task_ref")
     if not task_ref and read_only:
         raise HTTPException(409, "商品搜索尚未启动。")
-    provider = market_provider(db, search.connection)
+    all_available = market_providers(db)
+    try:
+        provider = market_provider(db, search.connection)
+    except ProviderError:
+        provider = all_available[0]
+        task_ref = None
     backup_providers = [
-        p for p in market_providers(db) if p.reference != provider.reference
+        p for p in all_available if p.reference != provider.reference
     ]
     key = (
         f"watch-search-{search.id}"
@@ -203,8 +203,50 @@ async def _run_watch_search(db, search, *, read_only=False):
     if credits > MCP_QUERY_CREDIT_LIMIT:
         raise HTTPException(409, "本次搜索数据范围过大，请缩小搜索关键词后重试。")
     db.commit()
+
+    async def _try_backups(candidates: list[KlearData]):
+        nonlocal provider, key, reference
+        failover_key = uuid4().hex
+        fb_provider, fb_result = await run_with_failover(
+            candidates,
+            operation,
+            inputs,
+            failover_key,
+            credits=credits,
+        )
+        if approval_requested(fb_result):
+            fb_upper = approval_upper_bound(fb_result)
+            fb_digest = approval_digest(fb_result)
+            if fb_upper is not None and 0 < fb_upper <= MCP_QUERY_CREDIT_LIMIT and fb_digest:
+                try:
+                    fb_result = await fb_provider.run(
+                        operation, inputs, failover_key, credits=fb_upper, digest=fb_digest
+                    )
+                except (McpError, ProviderError) as exc:
+                    fb_result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if fb_result.get("task_ref") and fb_result.get("state") == "finished" and "result_pages" not in fb_result:
+            try:
+                fb_result = await fb_provider.refresh(fb_result)
+            except (McpError, ProviderError) as exc:
+                fb_result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        provider = fb_provider
+        key = failover_key
+        reference = {**reference, **provider.reference}
+        reference.pop("task_ref", None)
+        begin_immediate(db)
+        row_search = db.get(WatchProductSearch, search.id)
+        if row_search is not None:
+            row_search.connection = reference
+        db.commit()
+        return fb_result
+
     if task_ref:
-        result = await provider.refresh({"task_ref": task_ref})
+        try:
+            result = await provider.refresh({"task_ref": task_ref})
+        except (McpError, ProviderError) as exc:
+            result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if should_try_next_provider(result) and backup_providers:
+            result = await _try_backups(backup_providers)
     else:
         quote = reference.get("quote")
         try:
@@ -225,33 +267,16 @@ async def _run_watch_search(db, search, *, read_only=False):
                     result = await provider.run(
                         operation, inputs, key, credits=updated, digest=digest
                     )
-        except McpError as exc:
+            if result.get("task_ref") and result.get("state") == "finished" and "result_pages" not in result:
+                result = await provider.refresh(result)
+        except (McpError, ProviderError) as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
-        if should_try_next_provider(result) and backup_providers:
-            failover_key = uuid4().hex
-            provider, result = await run_with_failover(
-                backup_providers,
-                operation,
-                inputs,
-                failover_key,
-                credits=credits,
-            )
-            if approval_requested(result):
-                fb_upper = approval_upper_bound(result)
-                fb_digest = approval_digest(result)
-                if fb_upper is not None and 0 < fb_upper <= MCP_QUERY_CREDIT_LIMIT and fb_digest:
-                    result = await provider.run(
-                        operation, inputs, failover_key, credits=fb_upper, digest=fb_digest
-                    )
-            key = failover_key
-            reference = {**reference, **provider.reference}
-            begin_immediate(db)
-            row_search = db.get(WatchProductSearch, search.id)
-            if row_search is not None:
-                row_search.connection = reference
-            db.commit()
-        if result.get("task_ref") and result.get("state") == "finished":
-            result = await provider.refresh(result)
+        pending_now = result.get("state") in {"queued", "running", "cancel_requested"} and bool(
+            result.get("task_ref")
+        )
+        parsed_empty = (not pending_now) and not watch_search_items(platform, result)
+        if (should_try_next_provider(result) or parsed_empty) and backup_providers:
+            result = await _try_backups(backup_providers)
     meta = result.get("meta")
     meta = meta if isinstance(meta, dict) else {}
     if approval_requested(result) or meta.get("approval_required"):
@@ -396,21 +421,21 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     error = payload.get("error") or payload.get("read_error")
     if approval_requested(payload):
         raise HTTPException(409, "本次采集数据范围过大或需要额外确认。")
-    if isinstance(error, dict):
-        code = str(error.get("code") or "").lower()
-        if code == "insufficient_credits" or error.get("status") == 402:
-            raise HTTPException(502, "所有已启用的外部数据源当前可用额度均不足，请检查账户状态。")
-        raise HTTPException(
-            502,
-            f"外部数据源暂未返回该商品详情（{error.get('message') or code or '上游失败'}），请稍后重试。",
-        )
-    if error:
-        raise HTTPException(502, f"外部数据源暂未返回该商品详情（{error}），请稍后重试。")
     if payload.get("state") in {"queued", "running"}:
         raise HTTPException(202, "数据源仍在采集中，请稍等几秒后再次点击「立即采集」。")
 
     fields = detail_snapshot(payload)
     if not fields:
+        if isinstance(error, dict):
+            code = str(error.get("code") or "").lower()
+            if code == "insufficient_credits" or error.get("status") == 402:
+                raise HTTPException(502, "所有已启用的外部数据源当前可用额度均不足，请检查账户状态。")
+            raise HTTPException(
+                502,
+                f"外部数据源暂未返回该商品详情（{error.get('message') or code or '上游失败'}），请稍后重试。",
+            )
+        if error:
+            raise HTTPException(502, f"外部数据源暂未返回该商品详情（{error}），请稍后重试。")
         comp_kind = (payload.get("completion") or {}).get("kind")
         raise HTTPException(
             502,

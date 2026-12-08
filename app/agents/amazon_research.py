@@ -5,12 +5,15 @@ import re
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
+from uuid import uuid4
+
 from sqlalchemy import select
 
 from app.agents.llm import ModelError, has_tool_markup
 from app.db.models import McpConnection
 from app.integrations.kleardata import (
-    MCP_QUERY_CREDIT_LIMIT, KlearData, approval_digest, approval_requested, approval_upper_bound, native_records,
+    MCP_QUERY_CREDIT_LIMIT, KlearData, approval_digest, approval_requested, approval_upper_bound,
+    is_failover_error, market_providers, native_records, run_with_failover, should_try_next_provider,
     supports_market_tools,
 )
 from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
@@ -115,22 +118,30 @@ class AmazonResearch:
     async def quote(self, state):
         message = state["message"]
         operations = amazon_operations(message)
-        provider, issues = await self._find_source(operations, message)
-        if not provider:
+        matched_sources, issues = await self._find_sources(operations, message)
+        if not matched_sources:
             summary = "未能从启用的 MCP 确认当前账号可用的 Amazon 商品查询能力。"
             return {"summary": "\n".join([summary, *issues]),
                     "context_update": {"amazon_quotes": []}}
-        connection, contracts = provider
         quotes, problems = [], []
         for operation in operations:
-            try:
-                inputs = _inputs(message, operation, contracts[operation])
-                quote = await self._estimate(state, connection, operation, inputs)
-            except McpError as exc:
-                problems.append(f"{_label(operation)}暂时无法获取范围。{exc}")
-                continue
+            quote = None
+            op_err = None
+            for connection, contracts in matched_sources:
+                try:
+                    inputs = _inputs(message, operation, contracts[operation])
+                    quote = await self._estimate(state, connection, operation, inputs)
+                except McpError as exc:
+                    op_err = exc
+                    continue
+                if quote is not None:
+                    break
             if quote is None:
-                problems.append(f"{_label(operation)}当前暂无可用数据。")
+                problems.append(
+                    f"{_label(operation)}暂时无法获取范围。{op_err}"
+                    if op_err is not None
+                    else f"{_label(operation)}当前暂无可用数据。"
+                )
                 continue
             quotes.append(quote)
         if not quotes:
@@ -178,11 +189,11 @@ class AmazonResearch:
             return {"summary": "要查哪个品牌或商品？", "context_update": {"data_clarification": update}}
 
         query = re.sub(r"联想|\blenovo\b", "Lenovo", query.strip(), flags=re.I)
-        matched, issues = await self._find_source([operation], message)
-        if not matched:
+        matched_sources, issues = await self._find_sources([operation], message)
+        if not matched_sources:
             return {"summary": "\n".join([f"当前 MCP 未返回可用的{_label(operation)}能力。", *issues]),
                     "try_generic_search": bool(state.get("assumed_platform"))}
-        connection, contracts = matched
+        connection, contracts = matched_sources[0]
         assumed = False
         update = {}
         if platform == "shopee":
@@ -222,11 +233,19 @@ class AmazonResearch:
         scope = f"{title} · {query} · 1 页商品样本"
         if assumed or state.get("assumed_platform"):
             scope = f"默认按 {scope} 查询"
-        try:
-            quote = await self._estimate(state, connection, operation, inputs)
-        except McpError as exc:
-            return {"summary": f"{scope}。暂时无法查询。{exc}"}
+        quote = None
+        last_exc = None
+        for cand_conn, _cand_contracts in matched_sources:
+            try:
+                quote = await self._estimate(state, cand_conn, operation, inputs)
+            except McpError as exc:
+                last_exc = exc
+                continue
+            if quote:
+                break
         if not quote:
+            if last_exc is not None:
+                return {"summary": f"{scope}。暂时无法查询。{last_exc}"}
             return {"summary": f"{scope}。当前暂无可查询的数据。"}
         if quote["credits"] > 10000:
             return {"summary": "本次查询数据范围过大，请缩小范围后重试。"}
@@ -267,12 +286,61 @@ class AmazonResearch:
         results, submitted, problems = [], [], []
         for quote in pending:
             label = _label(quote["operation"])
+            spent_cap = quote["credits"]
+            provider = None
+            data = None
+            primary_exc: McpError | None = None
             try:
                 provider = self._saved_provider(quote)
                 data, spent_cap = await self._submit_confirmed(provider, quote, quote["credits"] + ceiling)
             except McpError as exc:
-                problems.append(f"{label}：{exc}。")
-                break
+                primary_exc = exc
+                data = {"error": {"code": "mcp_error", "message": str(exc)}}
+
+            if should_try_next_provider(data):
+                with self.sessions() as db:
+                    try:
+                        all_available = market_providers(db)
+                    except McpError:
+                        all_available = []
+                backups = [
+                    p for p in all_available
+                    if provider is None or p.reference != provider.reference
+                ]
+                if backups:
+                    try:
+                        fb_provider, fb_data = await run_with_failover(
+                            backups,
+                            quote["operation"],
+                            quote["input"],
+                            uuid4().hex,
+                            credits=quote["credits"] + ceiling,
+                        )
+                        if approval_requested(fb_data):
+                            fb_upper = approval_upper_bound(fb_data)
+                            fb_digest = approval_digest(fb_data)
+                            if fb_upper is not None and fb_upper <= quote["credits"] + ceiling and fb_digest:
+                                fb_data = await fb_provider.run(
+                                    quote["operation"],
+                                    quote["input"],
+                                    uuid4().hex,
+                                    credits=fb_upper,
+                                    digest=fb_digest,
+                                )
+                                spent_cap = fb_upper
+                        if not is_failover_error(fb_data):
+                            provider, data, primary_exc = fb_provider, fb_data, None
+                            quote = {
+                                **quote,
+                                "connection_id": fb_provider.reference["id"],
+                                "revision": fb_provider.reference["revision"],
+                            }
+                    except McpError:
+                        pass
+
+            if primary_exc is not None and is_failover_error(data):
+                problems.append(f"{label}：{primary_exc}。")
+                continue
             ceiling -= max(0, spent_cap - quote["credits"])
             if data.get("error"):
                 code = _error_code(data)
@@ -360,15 +428,23 @@ class AmazonResearch:
             raise McpError("报价对应的 MCP 连接已修改或停用")
         return KlearData(row)
 
-    async def _find_source(self, operations, message):
+    async def _find_sources(self, operations, message):
         with self.sessions() as db:
-            sources = db.scalars(select(McpConnection).where(McpConnection.enabled.is_(True))
-                                 .order_by(McpConnection.priority, McpConnection.id)).all()
+            sources = db.scalars(
+                select(McpConnection)
+                .where(McpConnection.enabled.is_(True))
+                .order_by(
+                    McpConnection.market_source.desc(),
+                    McpConnection.priority.asc(),
+                    McpConnection.id.asc(),
+                )
+            ).all()
         if "kleardata" in message.lower():
             sources = [row for row in sources if "kleardata" in row.name.lower()
                        or ("." + (urlsplit(row.endpoint).hostname or "")).endswith(".kleardata.ai")]
         if not sources:
-            return None, ["请在 MCP 对接中启用此查询需要的服务器。"]
+            return [], ["请在 MCP 对接中启用此查询需要的服务器。"]
+        matched = []
         issues = []
         for source in sources:
             try:
@@ -386,12 +462,17 @@ class AmazonResearch:
                         if not raw.isError and contract.get("operation_id") == operation and contract.get("billing_unit") == "task":
                             contracts[operation] = contract
                     if len(contracts) == len(operations):
-                        return (source, contracts), []
+                        matched.append((source, contracts))
+                        continue
                     missing = "、".join(_label(operation) for operation in operations if operation not in contracts)
                     issues.append(f"{source.name} 的目录未确认以下任务可用：{missing}。")
             except McpError as exc:
                 issues.append(f"{source.name}：{exc}")
-        return None, issues[:5]
+        return matched, issues[:5]
+
+    async def _find_source(self, operations, message):
+        matched, issues = await self._find_sources(operations, message)
+        return (matched[0] if matched else None), issues
 
     async def _summarize(self, results, problems, update):
         evidence = []

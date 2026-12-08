@@ -33,6 +33,7 @@ from app.integrations.kleardata import (
     native_records,
     normalize_cache_params,
     records,
+    run_detail_with_escalation,
     run_with_failover,
     supports_market_tools,
 )
@@ -738,7 +739,11 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         connections = db.scalars(
             select(McpConnection)
             .where(McpConnection.enabled.is_(True))
-            .order_by(McpConnection.priority, McpConnection.id)
+            .order_by(
+                McpConnection.market_source.desc(),
+                McpConnection.priority.asc(),
+                McpConnection.id.asc(),
+            )
         ).all()
 
     async def read_catalog(connection):
@@ -756,6 +761,7 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
     async with asyncio.TaskGroup() as group:
         catalogs = [group.create_task(read_catalog(connection)) for connection in connections]
 
+    market_suite_registered = False
     for connection, catalog in zip(connections, catalogs):
         remote_tools, problem = catalog.result()
         if problem:
@@ -764,7 +770,23 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         market = supports_market_tools(remote_tools)
         mappings = connection.capabilities or {}
         registered = len(tools)
+        # 多个同类市场数据 MCP 共享一套标准工具入口（执行时会自动按优先级顺序容灾切换），
+        # 避免重复注册几十个同名工具撑爆 64 工具上限并挤掉 Apify 等其他 MCP。
+        if market and market_suite_registered and not mappings:
+            continue
         for index, remote in enumerate(remote_tools):
+            if market and market_suite_registered and remote.name in {
+                "run",
+                "task",
+                "discover",
+                "docs",
+                "connection_status",
+                "get_pricing",
+                "get_usage",
+                "export",
+                "cancel",
+            }:
+                continue
             read_only = remote.annotations.readOnlyHint if remote.annotations else None
             stdio_allowed = False
             if connection.transport == "stdio":
@@ -890,6 +912,8 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
                 )
                 if len(tools) == 64:
                     return tools, notices
+        if market and len(tools) > registered:
+            market_suite_registered = True
         if len(tools) == registered:
             notices.append(f"{connection.name}：暂无可在聊天中调用的只读或适配取数工具。")
     return tools, notices
@@ -937,12 +961,16 @@ async def execute_chat_tool(
 
     with sessions() as db:
         connection = db.get(McpConnection, tool.connection_id)
+        all_enabled = market_connections(db)
         if not connection or not connection.enabled or connection.revision != tool.revision:
-            raise McpError("MCP 连接配置已变更，请重新发送问题")
+            if tool.market_query and all_enabled:
+                connection = all_enabled[0]
+            else:
+                raise McpError("MCP 连接配置已变更，请重新发送问题")
         if connection.transport == "stdio":
             ensure_stdio_tool_allowed(tool.name)
         backup_connections = [
-            conn for conn in market_connections(db) if conn.id != connection.id
+            conn for conn in all_enabled if conn.id != connection.id
         ]
 
     if tool.market_query:
@@ -1120,20 +1148,30 @@ async def execute_chat_tool(
                 klear_providers = [KlearData(connection)] + [
                     KlearData(conn) for conn in backup_connections
                 ]
-                active_klear, data = await run_with_failover(
-                    klear_providers,
-                    operation,
-                    inputs,
-                    key,
-                    credits=0
-                    if zero_budget
-                    else MCP_QUERY_CREDIT_LIMIT
-                    if tool.can_limit_credits
-                    else None,
-                    pages=pages,
-                    wait_seconds=0 if zero_budget else 12,
-                    extra_run_args=extra_run_args,
-                )
+                if tool.operation == "product_detail" and not zero_budget:
+                    active_klear, data, _used_op = await run_detail_with_escalation(
+                        klear_providers,
+                        str(values.get("platform") or ""),
+                        str(values.get("product_id") or ""),
+                        key,
+                        poll_attempts=3,
+                        poll_interval=2.0,
+                    )
+                else:
+                    active_klear, data = await run_with_failover(
+                        klear_providers,
+                        operation,
+                        inputs,
+                        key,
+                        credits=0
+                        if zero_budget
+                        else MCP_QUERY_CREDIT_LIMIT
+                        if tool.can_limit_credits
+                        else None,
+                        pages=pages,
+                        wait_seconds=0 if zero_budget else 12,
+                        extra_run_args=extra_run_args,
+                    )
                 if (
                     tool.operation == "search_values"
                     and not zero_budget
@@ -1314,15 +1352,44 @@ async def execute_chat_tool(
             raise McpError("请先确认查询范围后再继续")
         mapping = tool.mapping or {}
         names = mapping.get("argument_map") or {}
-        async with McpClient(connection).session(mapping.get("timeout") or 30) as session:
-            response = await session.call_tool(
-                tool.name, {names.get(key, key): value for key, value in values.items()}
-            )
-        if response.isError:
+        call_args = {names.get(key, key): value for key, value in values.items()}
+        timeout_sec = mapping.get("timeout") or 30
+        candidates = [connection, *backup_connections]
+        data = None
+        last_exc: Exception | None = None
+        for idx, cand in enumerate(candidates):
+            if cand.transport == "stdio":
+                try:
+                    ensure_stdio_tool_allowed(tool.name)
+                except McpError:
+                    if idx == 0:
+                        raise
+                    continue
+            try:
+                async with McpClient(cand).session(timeout_sec) as session:
+                    if idx > 0:
+                        remote = await listed_tools(session)
+                        if not any(t.name == tool.name for t in remote):
+                            continue
+                    response = await session.call_tool(tool.name, call_args)
+            except McpError as exc:
+                last_exc = exc
+                continue
+            if response.isError:
+                last_exc = McpError("MCP 工具返回错误，请核对参数和服务权限")
+                continue
+            cand_data = tool_object(response) or [
+                block.text for block in response.content if block.type == "text"
+            ]
+            if cand_data:
+                data = cand_data
+                break
+            if data is None:
+                data = cand_data
+        if data is None:
+            if last_exc is not None:
+                raise last_exc
             raise McpError("MCP 工具返回错误，请核对参数和服务权限")
-        data = tool_object(response) or [
-            block.text for block in response.content if block.type == "text"
-        ]
 
     if isinstance(data, dict) and approval_requested(data):
         raise McpError("当前查询数据量较大，请缩小查询范围或换更具体的类目重试")

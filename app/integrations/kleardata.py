@@ -132,21 +132,46 @@ def _is_credit_exhausted(payload: Any) -> bool:
     return code in _CREDIT_EXHAUSTED_CODES or err.get("status") == 402
 
 
+def has_meaningful_data(payload: Any) -> bool:
+    """判断返回载荷中是否已包含实际可用的业务数据记录。"""
+    if not isinstance(payload, dict):
+        return False
+    if records(payload):
+        return True
+    for key in ("data", "values", "items", "rows", "results", "result_pages", "matches"):
+        val = payload.get(key)
+        if isinstance(val, list) and len(val) > 0:
+            # 过滤空壳分页（如 [{"results": []}]）
+            if key == "result_pages":
+                if any(
+                    isinstance(p, dict) and bool(p.get("results") or p.get("data") or p.get("items"))
+                    for p in val
+                ):
+                    return True
+            else:
+                return True
+        elif isinstance(val, dict) and len(val) > 0:
+            return True
+    return False
+
+
 def is_failover_error(payload: Any) -> bool:
-    """判断本次返回是否报错或任务失败（除需用户确认的 cap_exceeded 外，一律自动顺延尝试下一个 MCP 连接）。"""
+    """判断本次返回是否报错或任务失败（已有有效数据时不误判；除 cap_exceeded 外一律自动顺延下一 MCP）。"""
     if not isinstance(payload, dict):
         return True
+    comp = payload.get("completion")
+    comp_kind = comp.get("kind") if isinstance(comp, dict) else None
+    if comp_kind == "failed" or payload.get("state") == "cancelled":
+        return True
+    # 若本次已经拿到真实业务数据（例如 truncated 部分截断），视为有效成功，不再浪费额度顺延重查
+    if has_meaningful_data(payload):
+        return False
     err = payload.get("error") or payload.get("read_error")
     if err:
         if isinstance(err, dict):
             code = str(err.get("code") or "").strip().lower()
             if code == "cap_exceeded":
                 return False
-        return True
-    comp = payload.get("completion")
-    if isinstance(comp, dict) and comp.get("kind") == "failed":
-        return True
-    if payload.get("state") == "cancelled":
         return True
     return False
 
@@ -160,6 +185,10 @@ def should_try_next_provider(payload: Any) -> bool:
     err = payload.get("error")
     if isinstance(err, dict) and str(err.get("code") or "").strip().lower() == "cap_exceeded":
         return False
+    comp = payload.get("completion")
+    comp_kind = comp.get("kind") if isinstance(comp, dict) else None
+    if has_meaningful_data(payload) and comp_kind != "failed":
+        return False
     if is_failover_error(payload):
         return True
     meta = payload.get("meta")
@@ -169,19 +198,10 @@ def should_try_next_provider(payload: Any) -> bool:
     task_ref = payload.get("task_ref")
     if task_ref and state in {"queued", "running", "cancel_requested"}:
         return False
-    comp = payload.get("completion")
-    comp_kind = comp.get("kind") if isinstance(comp, dict) else None
     if task_ref and state == "finished" and "results" not in payload and "result_pages" not in payload:
         return comp_kind == "empty"
     if comp_kind == "empty":
         return True
-    # 同步或已完成返回但未携带任何有效记录时，继续尝试下一个 MCP
-    if records(payload):
-        return False
-    for key in ("data", "values", "items", "rows", "results", "result_pages", "matches"):
-        val = payload.get(key)
-        if isinstance(val, (list, dict)) and len(val) > 0:
-            return False
     return True
 
 
@@ -219,6 +239,18 @@ async def run_with_failover(
                 wait_seconds=wait_seconds,
                 extra_run_args=extra_run_args,
             )
+            # 若异步任务直接返回 finished 但尚未拉取全量结果分页，在此自动免费拉取，
+            # 避免外部返回空结果/read_error 时错过顺延下一个 MCP 的机会
+            if (
+                isinstance(result, dict)
+                and result.get("task_ref")
+                and result.get("state") == "finished"
+                and "result_pages" not in result
+                and not approval_requested(result)
+                and not is_failover_error(result)
+                and not has_meaningful_data(result)
+            ):
+                result = await provider.refresh(result)
         except asyncio.CancelledError:
             raise
         except (McpError, ProviderError, Exception) as exc:
@@ -275,17 +307,20 @@ async def run_with_failover(
 
 
 def _detail_failed_or_empty(payload: Any) -> bool:
-    """判断单品详情任务是否明确失败或无有效返回（可用于触发升级高配接口重试）。"""
+    """判断单品详情任务是否明确失败或无有效返回（可用于触发切换下一 MCP 或升级高配接口）。"""
     if not isinstance(payload, dict):
         return True
+    comp = payload.get("completion")
+    comp_kind = comp.get("kind") if isinstance(comp, dict) else None
+    if comp_kind in {"failed", "empty"} or payload.get("state") == "cancelled":
+        return True
+    if payload.get("state") in {"queued", "running", "cancel_requested"} and payload.get("task_ref"):
+        return False
+    if has_meaningful_data(payload):
+        return False
     if payload.get("error") or payload.get("read_error"):
         return True
-    comp = payload.get("completion")
-    if isinstance(comp, dict) and comp.get("kind") == "failed":
-        return True
-    if payload.get("state") == "cancelled":
-        return True
-    return False
+    return True
 
 
 async def run_detail_with_escalation(
@@ -298,8 +333,9 @@ async def run_detail_with_escalation(
     poll_interval: float = 2.5,
 ) -> tuple["KlearData", dict, str]:
     """
-    先用便宜版单品详情接口采集；若上游抓取失败（不扣费）或无数据，
-    自动按梯队升级至标准版 / 完整版接口重试，并兼容多连接自动切换。
+    先用便宜版单品详情接口按优先级依次尝试全部已启用 MCP 连接；
+    若某连接失败/异常/无有效数据则立即顺延下一个连接；若本档位全部连接均无有效数据，
+    再自动按梯队升级至标准版 / 完整版接口补抓。
     返回 (winning_provider, payload, winning_operation)。
     """
     import asyncio
@@ -311,86 +347,107 @@ async def run_detail_with_escalation(
             raise ProviderError(f"暂不支持采集该平台商品：{platform}")
         chain = [(op, MCP_QUERY_CREDIT_LIMIT)]
 
+    if not providers:
+        raise ProviderError("暂无可用的市场数据源连接")
+
     active_providers = list(providers)
-    last_provider = active_providers[0]
-    last_payload: dict = {}
-    last_op = chain[0][0]
+    first_empty: tuple["KlearData", dict, str] | None = None
+    first_service_error: tuple["KlearData", dict, str] | None = None
+    last_credit_error: tuple["KlearData", dict, str] | None = None
+    last_exc: Exception | None = None
 
     for tier_idx, (operation, tier_credits) in enumerate(chain):
-        tier_key = key if tier_idx == 0 else uuid4().hex
-        try:
-            provider, payload = await run_with_failover(
-                active_providers,
-                operation,
-                {"item_id": product_id},
-                tier_key,
-                credits=max(MCP_QUERY_CREDIT_LIMIT, tier_credits),
-            )
-        except (McpError, ProviderError) as exc:
-            last_payload = {"error": {"code": "mcp_error", "message": str(exc)}}
-            last_op = operation
-            if tier_idx + 1 < len(chain):
+        budget = max(MCP_QUERY_CREDIT_LIMIT, tier_credits)
+        tier_had_non_credit_attempt = False
+
+        for p_idx, provider in enumerate(active_providers):
+            attempt_key = key if (tier_idx == 0 and p_idx == 0) else uuid4().hex
+            try:
+                payload = await provider.run(
+                    operation,
+                    {"item_id": product_id},
+                    attempt_key,
+                    credits=budget,
+                )
+                # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
+                digest = approval_digest(payload)
+                upper = approval_upper_bound(payload)
+                if digest and upper is not None and upper <= budget:
+                    payload = await provider.run(
+                        operation,
+                        {"item_id": product_id},
+                        attempt_key,
+                        credits=upper,
+                        digest=digest,
+                    )
+                for _ in range(poll_attempts):
+                    if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
+                        await asyncio.sleep(poll_interval)
+                        payload = await provider.refresh(payload)
+                    else:
+                        break
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("state") == "finished"
+                    and payload.get("task_ref")
+                    and "results" not in payload
+                    and "result_pages" not in payload
+                    and not approval_requested(payload)
+                    and not is_failover_error(payload)
+                ):
+                    payload = await provider.refresh(payload)
+            except asyncio.CancelledError:
+                raise
+            except (McpError, ProviderError, Exception) as exc:
+                tier_had_non_credit_attempt = True
+                last_exc = exc
                 logger.warning(
-                    "商品 %s/%s 使用 %s 全部连接异常（%s），继续升级至 %s",
+                    "单品详情 %s/%s (%s) 连接 id=%s 异常（%s），自动顺延下一连接",
                     platform,
                     product_id,
                     operation,
+                    provider.reference.get("id"),
                     exc,
-                    chain[tier_idx + 1][0],
                 )
                 continue
-            raise
-        # 若切换到了备用连接，后续档位优先从已验证有额度的连接开始
-        if provider in active_providers and active_providers[0] is not provider:
-            active_providers = [provider] + [p for p in active_providers if p is not provider]
 
-        # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
-        digest = approval_digest(payload)
-        upper = approval_upper_bound(payload)
-        if digest and upper is not None and upper <= max(MCP_QUERY_CREDIT_LIMIT, tier_credits):
-            payload = await provider.run(
-                operation,
-                {"item_id": product_id},
-                tier_key,
-                credits=upper,
-                digest=digest,
-            )
+            if not _detail_failed_or_empty(payload) and not approval_requested(payload):
+                return provider, payload, operation
 
-        for _ in range(poll_attempts):
-            if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
-                await asyncio.sleep(poll_interval)
-                payload = await provider.refresh(payload)
+            if _is_credit_exhausted(payload):
+                last_credit_error = (provider, payload, operation)
+                continue
+
+            tier_had_non_credit_attempt = True
+            if is_failover_error(payload) or approval_requested(payload):
+                if first_service_error is None:
+                    first_service_error = (provider, payload, operation)
             else:
-                break
-        if (
-            payload.get("state") == "finished"
-            and payload.get("task_ref")
-            and "results" not in payload
-            and "result_pages" not in payload
-            and not payload.get("error")
-            and not _detail_failed_or_empty(payload)
-        ):
-            payload = await provider.refresh(payload)
+                if first_empty is None:
+                    first_empty = (provider, payload, operation)
 
-        last_provider, last_payload, last_op = provider, payload, operation
-
-        # 若本档位因额度不足失败（说明所有连接额度都不够），直接结束不再升级更贵接口
-        if _is_credit_exhausted(payload):
+        # 若本档位全部连接均因额度不足失败，无需继续升级更贵接口
+        if not tier_had_non_credit_attempt and last_credit_error is not None:
             break
-        # 若成功拿到数据或仍在排队中，直接返回
-        if not _detail_failed_or_empty(payload) and not approval_requested(payload):
-            return provider, payload, operation
-        # 否则若有下一档更高配接口，记录日志并自动升级补抓
+
         if tier_idx + 1 < len(chain):
             logger.warning(
-                "商品 %s/%s 使用 %s 未抓到有效数据，自动升级至 %s 补抓",
+                "商品 %s/%s 使用 %s 全部连接未抓到有效数据，自动升级至 %s 补抓",
                 platform,
                 product_id,
                 operation,
                 chain[tier_idx + 1][0],
             )
 
-    return last_provider, last_payload, last_op
+    if first_empty is not None:
+        return first_empty
+    if first_service_error is not None:
+        return first_service_error
+    if last_credit_error is not None:
+        return last_credit_error
+    if last_exc is not None:
+        raise last_exc
+    raise ProviderError("所有已启用的市场数据源连接均未能采集该商品详情")
 
 
 async def _call(session, tool, arguments):

@@ -347,18 +347,18 @@ class AutomationScheduler:
         providers = provider if isinstance(provider, list) else [provider]
         if not providers:
             return
-        primary = providers[0]
         for watch in work:
             claim = utc_now()
             with self.sessions.begin() as db:
                 begin_immediate(db)
-                source = db.get(McpConnection, primary.reference["id"])
-                if (
-                    source is None
-                    or not source.enabled
-                    or source.revision != primary.reference["revision"]
-                ):
+                live_providers = []
+                for p in providers:
+                    source = db.get(McpConnection, p.reference["id"])
+                    if source is not None and source.enabled and source.revision == p.reference["revision"]:
+                        live_providers.append(p)
+                if not live_providers:
                     return
+                primary = live_providers[0]
                 poll = db.get(WatchPoll, (day, watch.id))
                 current = db.get(Watch, watch.id)
                 if not current or not current.active:
@@ -380,27 +380,26 @@ class AutomationScheduler:
                         result={},
                     )
                     db.add(task)
-                elif is_failover_error(task.result):
-                    # 若上次因额度不足/限流失败，允许重置并尝试其他备用连接
+                elif is_failover_error(task.result) or task.connection not in [
+                    p.reference for p in live_providers
+                ]:
+                    # 若上次失败或原连接已停用/变更，允许重置并顺延当前可用连接重试
+                    task.connection = primary.reference
                     task.result = {}
-                elif task.connection not in [p.reference for p in providers]:
-                    current.last_error = "该次自动采集仍绑定创建任务时的 MCP 连接"
-                    continue
                 payload = task.result
                 bound_ref = task.connection
                 poll.claimed_at = claim
 
             active_provider = next(
-                (p for p in providers if p.reference == bound_ref), primary
+                (p for p in live_providers if p.reference == bound_ref), primary
             )
             key = sha256(
                 f"{self.engine.url.database}:{active_provider.reference}:watch:{watch.platform}:{watch.product_id}:{day}".encode()
             ).hexdigest()
-            inputs = {"item_id": watch.product_id}
             try:
                 if not payload:
                     active_provider, payload, _used_op = await run_detail_with_escalation(
-                        providers,
+                        live_providers,
                         watch.platform,
                         watch.product_id,
                         key,
@@ -408,17 +407,44 @@ class AutomationScheduler:
                         poll_interval=2.0,
                     )
                 elif payload.get("task_ref"):
-                    payload = await active_provider.refresh(payload)
-                if payload.get("state") == "finished" and "result_pages" not in payload and "results" not in payload:
-                    payload = await active_provider.refresh(payload)
+                    try:
+                        payload = await active_provider.refresh(payload)
+                        if (
+                            payload.get("state") == "finished"
+                            and "result_pages" not in payload
+                            and "results" not in payload
+                        ):
+                            payload = await active_provider.refresh(payload)
+                    except McpError as exc:
+                        payload = {"error": {"code": "mcp_error", "message": str(exc)}}
+                    # 若原异步任务失败或完成但无有效商品字段，自动顺延其余连接重试
+                    refreshed_pending = payload.get("state") in {"queued", "running", "cancel_requested"}
+                    refreshed_fields = (
+                        detail_snapshot(payload)
+                        if not refreshed_pending and not is_failover_error(payload) and not approval_requested(payload)
+                        else {}
+                    )
+                    if not refreshed_pending and not refreshed_fields:
+                        backups = [p for p in live_providers if p.reference != active_provider.reference]
+                        if backups:
+                            active_provider, payload, _used_op = await run_detail_with_escalation(
+                                backups,
+                                watch.platform,
+                                watch.product_id,
+                                sha256(f"{key}:failover".encode()).hexdigest(),
+                                poll_attempts=2,
+                                poll_interval=2.0,
+                            )
                 error = payload.get("error") or payload.get("read_error")
                 pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                 approval_required = approval_requested(payload)
                 fields = (
                     detail_snapshot(payload)
-                    if not pending and not error and not approval_required
+                    if not pending and not approval_required
                     else {}
                 )
+                if fields:
+                    error = None
                 if approval_required:
                     problem = "MCP 需要额外授权后才能采集"
                 elif isinstance(error, dict):

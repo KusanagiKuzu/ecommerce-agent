@@ -35,6 +35,9 @@ export interface AnalysisFieldCounts {
   sales?: number;
   good_ratio?: number;
   shop_name?: number;
+  stock?: number;
+  sku_summary?: number;
+  delivery_from?: number;
 }
 
 export interface AnalysisGroupRow {

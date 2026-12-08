@@ -450,20 +450,27 @@ def native_detail(payload):
             if p is not None:
                 product["price"] = p
 
-    if not product.get("price"):
-        price_info = product.get("price_info") if isinstance(product.get("price_info"), dict) else {}
-        if price_info.get("price") not in (None, ""):
-            product["price"] = price_info["price"]
-        if not product.get("original_price") and price_info.get("origin_price") not in (None, ""):
-            product["original_price"] = price_info["origin_price"]
-        if not product.get("price") and isinstance(product.get("skus"), list) and product["skus"]:
-            first_sku = product["skus"][0]
-            if isinstance(first_sku, dict):
+    # 先统一将 JD 风格的 skus={"sku": [...]} 归一化为列表，便于后续价格、原价与库存提取复用
+    if isinstance(product.get("skus"), dict):
+        sku_list = product["skus"].get("sku")
+        product["skus"] = sku_list if isinstance(sku_list, list) and sku_list else None
+
+    price_info = product.get("price_info") if isinstance(product.get("price_info"), dict) else {}
+    if not product.get("price") and price_info.get("price") not in (None, ""):
+        product["price"] = price_info["price"]
+    if not product.get("original_price") and price_info.get("origin_price") not in (None, ""):
+        product["original_price"] = price_info["origin_price"]
+    if isinstance(product.get("skus"), list) and product["skus"]:
+        first_sku = next((s for s in product["skus"] if isinstance(s, dict)), None)
+        if first_sku:
+            if not product.get("price"):
                 sku_p = first_sku.get("sale_price") or first_sku.get("price")
                 if sku_p not in (None, ""):
                     product["price"] = sku_p
-                if not product.get("original_price") and first_sku.get("origin_price") not in (None, ""):
-                    product["original_price"] = first_sku["origin_price"]
+            if not product.get("original_price"):
+                sku_orig = first_sku.get("origin_price") or first_sku.get("orginal_price")
+                if sku_orig not in (None, ""):
+                    product["original_price"] = sku_orig
 
     if not product.get("shop_name"):
         seller_info = product.get("seller_info") if isinstance(product.get("seller_info"), dict) else {}
@@ -489,11 +496,16 @@ def native_detail(payload):
         if product.get("num") not in (None, ""):
             product["stock"] = product["num"]
         elif isinstance(product.get("skus"), list) and product["skus"]:
-            stocks = [
-                int(s["stock"])
-                for s in product["skus"]
-                if isinstance(s, dict) and isinstance(s.get("stock"), (int, float))
-            ]
+            stocks = []
+            for s in product["skus"]:
+                if not isinstance(s, dict):
+                    continue
+                raw_st = s.get("stock") if s.get("stock") is not None else s.get("quantity")
+                try:
+                    if raw_st not in (None, ""):
+                        stocks.append(int(float(raw_st)))
+                except (TypeError, ValueError):
+                    pass
             if stocks:
                 product["stock"] = sum(stocks)
 
@@ -546,10 +558,6 @@ def native_detail(payload):
         area = " ".join(str(x).strip() for x in delivery["area_from"] if str(x).strip())
         if area:
             product["delivery_from"] = area
-
-    if isinstance(product.get("skus"), dict):
-        sku_list = product["skus"].get("sku")
-        product["skus"] = sku_list if isinstance(sku_list, list) and sku_list else None
 
     if not product.get("selling_points"):
         raw_sp = product.get("sell_point") or product.get("selling_point") or product.get("sub_title")

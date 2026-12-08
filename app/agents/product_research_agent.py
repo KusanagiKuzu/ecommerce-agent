@@ -30,6 +30,9 @@ _FIELD_CN = {
     "sales": "累计销量",
     "good_ratio": "好评率",
     "shop_name": "所属店铺",
+    "stock": "参考库存",
+    "sku_summary": "款式与价格带",
+    "delivery_from": "发货地",
 }
 _ORPHAN_REF_RE = re.compile(r"\s*\[\s*\d+\s*\]")
 

@@ -9,7 +9,19 @@ from sqlalchemy import select
 from app.db.models import Watch, WatchSnapshot, utc_now
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-WATCH_FIELDS = ("price", "promotion", "main_image", "selling_points", "title", "sales", "good_ratio", "shop_name")
+WATCH_FIELDS = (
+    "price",
+    "promotion",
+    "main_image",
+    "selling_points",
+    "title",
+    "sales",
+    "good_ratio",
+    "shop_name",
+    "stock",
+    "sku_summary",
+    "delivery_from",
+)
 
 
 def local_day_bounds(day: date):
@@ -339,9 +351,15 @@ def detail_snapshot(payload: dict) -> dict:
     # 若平台详情未单独返回 selling_points，但有丰富的品牌/规格参数，提取前几项核心卖点摘要
     if not selling_points and isinstance(value.get("props"), list) and value["props"]:
         prop_parts = []
+        has_brand_prop = False
         for p in value["props"][:6]:
             if isinstance(p, dict) and p.get("name") and p.get("value"):
-                prop_parts.append(f"{p['name']}：{p['value']}")
+                name_str = str(p["name"]).strip()
+                if name_str in {"品牌", "Brand", "brand"}:
+                    has_brand_prop = True
+                prop_parts.append(f"{name_str}：{p['value']}")
+        if not has_brand_prop and value.get("brand"):
+            prop_parts.insert(0, f"品牌：{str(value['brand']).strip()}")
         if prop_parts:
             selling_points = "；".join(prop_parts)
 
@@ -349,6 +367,44 @@ def detail_snapshot(payload: dict) -> dict:
                       for key in ("total_sales", "sell_num", "sales", "monthly_sales", "total_sold")
                       if node.get(key) not in (None, "", 0, "0")), None)
     sales = f"已售 {sales_val} 件" if sales_val is not None else None
+
+    # 提取参考库存
+    stock_val = value.get("stock")
+    stock = None
+    if stock_val not in (None, ""):
+        try:
+            stock_num = int(float(str(stock_val).strip()))
+            if stock_num >= 0:
+                stock = str(stock_num)
+        except (TypeError, ValueError):
+            stock = str(stock_val).strip()
+
+    # 提取多款式数量与价格区间摘要（如「12 个款式（¥18.60–¥33.90）」）
+    sku_summary = None
+    skus = value.get("skus")
+    if isinstance(skus, list) and skus:
+        valid_skus = [s for s in skus if isinstance(s, dict)]
+        if valid_skus:
+            sku_prices: list[Decimal] = []
+            for s in valid_skus:
+                raw_p = s.get("sale_price") if s.get("sale_price") not in (None, "") else s.get("price")
+                if raw_p not in (None, ""):
+                    try:
+                        amt = Decimal(str(raw_p).strip())
+                        if amt.is_finite() and amt >= 0:
+                            sku_prices.append(amt.quantize(Decimal(".01")))
+                    except InvalidOperation:
+                        pass
+            if sku_prices:
+                lo, hi = min(sku_prices), max(sku_prices)
+                if hi > lo:
+                    sku_summary = f"{len(valid_skus)} 个款式（¥{lo}–¥{hi}）"
+                else:
+                    sku_summary = f"{len(valid_skus)} 个款式（¥{lo}）"
+            else:
+                sku_summary = f"{len(valid_skus)} 个款式"
+
+    delivery_from = str(value.get("delivery_from") or "").strip() or None
 
     ratio_val = (
         _nested_dict(product_comment, "comment_label").get("good_ratio")
@@ -378,4 +434,7 @@ def detail_snapshot(payload: dict) -> dict:
         "sales": sales,
         "good_ratio": good_ratio,
         "shop_name": shop_name,
+        "stock": stock,
+        "sku_summary": sku_summary,
+        "delivery_from": delivery_from,
     })

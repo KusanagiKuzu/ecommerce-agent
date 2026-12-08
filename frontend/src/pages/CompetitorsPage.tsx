@@ -600,7 +600,7 @@ export function CompetitorsPage() {
                       <th className="py-2.5 px-4 text-left font-medium">商品标题 / 主图</th>
                       <th className="py-2.5 px-4 text-right font-medium">价格</th>
                       <th className="py-2.5 px-4 text-left font-medium">店铺</th>
-                      <th className="py-2.5 px-4 text-left font-medium">促销 / 卖点 / 销量</th>
+                      <th className="py-2.5 px-4 text-left font-medium">促销 / 款式库存 / 卖点属性</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-subtle">
@@ -622,12 +622,21 @@ export function CompetitorsPage() {
                         : "";
                       const salesText = fields.sales ? String(fields.sales) : "";
                       const goodRatio = fields.good_ratio ? `好评 ${String(fields.good_ratio)}` : "";
-                      const detailParts = [
-                        promotion ? `促销：${String(promotion)}` : null,
+                      const skuSummary = fields.sku_summary ? String(fields.sku_summary) : "";
+                      const stockText =
+                        fields.stock != null && String(fields.stock).trim() !== ""
+                          ? `库存 ${formatNumber(Number(fields.stock))} 件`
+                          : "";
+                      const deliveryFrom = fields.delivery_from
+                        ? `发货：${String(fields.delivery_from)}`
+                        : "";
+                      const metricBadges = [
                         salesText || null,
                         goodRatio || null,
-                        sellingPoints || null,
-                      ].filter(Boolean);
+                        skuSummary || null,
+                        stockText || null,
+                        deliveryFrom || null,
+                      ].filter(Boolean) as string[];
                       return (
                         <tr key={i} className="align-top hover:bg-surface-hover/50">
                           <td className="py-3 px-4 whitespace-nowrap tabular-nums text-xs text-muted-foreground">
@@ -654,8 +663,29 @@ export function CompetitorsPage() {
                           <td className="py-3 px-4 whitespace-nowrap text-xs text-foreground-secondary">
                             {shopName || "—"}
                           </td>
-                          <td className="py-3 px-4 text-xs text-foreground-secondary max-w-[420px] leading-relaxed">
-                            {detailParts.length > 0 ? detailParts.join(" · ") : "—"}
+                          <td className="py-3 px-4 text-xs text-foreground-secondary max-w-[460px] leading-relaxed space-y-1.5">
+                            {(promotion || metricBadges.length > 0) && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {Boolean(promotion) && (
+                                  <span className="inline-flex items-center rounded-md border border-warning-border bg-warning-soft px-2 py-0.5 text-[11px] font-medium text-warning">
+                                    促销：{String(promotion)}
+                                  </span>
+                                )}
+                                {metricBadges.map((tag, ti) => (
+                                  <span
+                                    key={ti}
+                                    className="inline-flex items-center rounded-md border border-border-subtle bg-surface-subtle/70 px-2 py-0.5 text-[11px] tabular-nums text-foreground-secondary"
+                                  >
+                                    {tag}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                            {sellingPoints ? (
+                              <div className="text-foreground-secondary">{sellingPoints}</div>
+                            ) : !promotion && metricBadges.length === 0 ? (
+                              <span>—</span>
+                            ) : null}
                           </td>
                         </tr>
                       );

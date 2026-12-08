@@ -98,9 +98,13 @@ def watch_search_items(platform, payload):
         if sku is None:
             continue
         price_val = row.get("price")
+        if price_val is None and isinstance(row.get("price_info"), dict):
+            price_val = row["price_info"].get("price")
         if price_val is None and isinstance(row.get("priceFen"), (int, float)) and row["priceFen"] > 0:
             price_val = round(float(row["priceFen"]) / 100.0, 2)
         shop_val = value(row, ("shopName", "shop_name", "shop", "nick"), 120)
+        if not shop_val and isinstance(row.get("shop_info"), dict):
+            shop_val = value(row["shop_info"], ("shop_name", "wangwang"), 120)
         items.setdefault((actual_platform, sku), {
             "platform": actual_platform,
             "sku": sku,
@@ -114,12 +118,15 @@ def watch_search_items(platform, payload):
 
 
 def _clean_image(value: str) -> str:
+    raw = str(value or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
     try:
-        parsed = urlsplit(value)
+        parsed = urlsplit(raw)
     except ValueError:
         return ""
     if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.username:
-        return value[:1000]
+        return raw[:1000]
     return ""
 
 
@@ -283,8 +290,10 @@ def detail_snapshot(payload: dict) -> dict:
     shop_base = _nested_dict(model, "shop", "shop_base")
 
     images = next((node[key] for node in (value, product_base, product, source_data)
-                   for key in ("item_imgs", "images", "main_images", "image_urls", "big_imgs")
+                   for key in ("main_imgs", "item_imgs", "images", "main_images", "image_urls", "big_imgs")
                    if node.get(key)), [])
+    if isinstance(images, dict) and isinstance(images.get("item_img"), list):
+        images = images["item_img"]
     image = images[0] if isinstance(images, list) and images else ""
     if isinstance(image, dict):
         image = image.get("url")
@@ -300,7 +309,10 @@ def detail_snapshot(payload: dict) -> dict:
                   for key in ("sale_price", "current_price", "price", "min_price", "discount_price", "market_price")
                   if node.get(key) is not None), None)
     if isinstance(price, dict):
-        price = price.get("amount") or price.get("value")
+        price = price.get("amount") or price.get("value") or price.get("price")
+    if price is None:
+        price_info = _nested_dict(source_data, "price_info") or _nested_dict(value, "price_info")
+        price = price_info.get("price")
 
     promotions = value.get("promotion") or value.get("promotions") or value.get("promotion_text")
     if isinstance(promotions, list):
@@ -309,6 +321,12 @@ def detail_snapshot(payload: dict) -> dict:
         promotions = "无活动"
     if not promotions and value.get("promotion_price") not in (None, "", price):
         promotions = f"促销价 ¥{value['promotion_price']}"
+    if not promotions and value.get("original_price") not in (None, "", price):
+        try:
+            if Decimal(str(value["original_price"])) > Decimal(str(price)):
+                promotions = f"原价 ¥{value['original_price']}，现价 ¥{price}"
+        except (InvalidOperation, TypeError):
+            pass
 
     selling_points = (
         value.get("selling_points")
@@ -318,10 +336,18 @@ def detail_snapshot(payload: dict) -> dict:
     )
     if isinstance(selling_points, list):
         selling_points = "、".join(str(x).strip() for x in selling_points if str(x).strip())
+    # 若平台详情未单独返回 selling_points，但有丰富的品牌/规格参数，提取前几项核心卖点摘要
+    if not selling_points and isinstance(value.get("props"), list) and value["props"]:
+        prop_parts = []
+        for p in value["props"][:6]:
+            if isinstance(p, dict) and p.get("name") and p.get("value"):
+                prop_parts.append(f"{p['name']}：{p['value']}")
+        if prop_parts:
+            selling_points = "；".join(prop_parts)
 
     sales_val = next((node[key] for node in (product_sales, value, product)
-                      for key in ("total_sales", "sell_num", "sales", "monthly_sales")
-                      if node.get(key) not in (None, "")), None)
+                      for key in ("total_sales", "sell_num", "sales", "monthly_sales", "total_sold")
+                      if node.get(key) not in (None, "", 0, "0")), None)
     sales = f"已售 {sales_val} 件" if sales_val is not None else None
 
     ratio_val = (
@@ -337,6 +363,8 @@ def detail_snapshot(payload: dict) -> dict:
     shop_name = (
         shop_base.get("shop_name")
         or value.get("shop_name")
+        or _nested_dict(source_data, "shop_info").get("shop_name")
+        or _nested_dict(source_data, "seller_info").get("shop_name")
         or value.get("seller_name")
         or _nested_dict(value, "shop").get("name")
     )

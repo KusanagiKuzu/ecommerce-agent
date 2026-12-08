@@ -148,8 +148,16 @@ def monthly_series(rows):
     for row in rows:
         date = _month(row.get("month"))
         if date:
+            units = _number(row.get("units"))
+            gmv = _number(row.get("gmv"))
+            asp = _number(row.get("asp"))
+            if asp is None and units and units > 0 and gmv is not None:
+                asp = (gmv / units).quantize(Decimal("0.01"))
             grouped[date] = {
-                "month": date, "units": _number(row.get("units")), "gmv": _number(row.get("gmv")),
+                "month": date,
+                "units": units,
+                "gmv": gmv,
+                "asp": asp,
             }
     points = [grouped[month] for month in sorted(grouped)]
     for index, point in enumerate(points):
@@ -186,11 +194,24 @@ def social_posts(payload):
     pending = list(reversed(records(payload)))
     while pending:
         item = pending.pop()
-        for key in ("post", "content", "note", "video", "normalized", "data", "source_data"):
+        for key in (
+            "post",
+            "content",
+            "note",
+            "video",
+            "normalized",
+            "data",
+            "source_data",
+            "aweme_info",
+            "note_card",
+            "model",
+            "item",
+            "result",
+        ):
             child = item.get(key)
             if isinstance(child, dict):
                 pending.append(child)
-        for key in ("items", "notes", "videos", "posts", "data"):
+        for key in ("items", "notes", "videos", "posts", "data", "aweme_list", "list", "results", "records"):
             children = item.get(key)
             if isinstance(children, list):
                 pending.extend(child for child in children if isinstance(child, dict))
@@ -241,9 +262,45 @@ def social_posts(payload):
             ),
             None,
         )
-        raw_comments = item.get("comments") if isinstance(item.get("comments"), list) else []
+        saves = next(
+            (
+                _number(node[key])
+                for node in (engagement, metrics, item)
+                for key in ("saves", "collect_count", "collected_count", "favorites", "favorite_count")
+                if key in node and _number(node[key]) is not None
+            ),
+            None,
+        )
+        shares = next(
+            (
+                _number(node[key])
+                for node in (engagement, metrics, item)
+                for key in ("shares", "share_count", "forwards")
+                if key in node and _number(node[key]) is not None
+            ),
+            None,
+        )
+        raw_author = item.get("author") or item.get("user") or extended.get("author")
+        if isinstance(raw_author, dict):
+            author = str(
+                raw_author.get("nickname")
+                or raw_author.get("name")
+                or raw_author.get("user_name")
+                or ""
+            ).strip()
+        elif isinstance(raw_author, str):
+            author = raw_author.strip()
+        else:
+            author = str(item.get("nickname") or item.get("author_name") or "").strip()
+
+        raw_comments = []
+        for ckey in ("comments", "comment_list", "comments_list", "top_comments", "first_comments"):
+            cand = item.get(ckey) or extended.get(ckey)
+            if isinstance(cand, list) and cand:
+                raw_comments = cand
+                break
         comment_items = []
-        for entry in raw_comments[:10]:
+        for entry in raw_comments[:20]:
             if isinstance(entry, dict):
                 c_text = (
                     entry.get("content")
@@ -251,28 +308,56 @@ def social_posts(payload):
                     or entry.get("comment")
                     or ""
                 )
+                c_user = entry.get("user") if isinstance(entry.get("user"), dict) else (
+                    entry.get("user_info") if isinstance(entry.get("user_info"), dict) else {}
+                )
+                c_author = (
+                    entry.get("author")
+                    or entry.get("user_name")
+                    or entry.get("nickname")
+                    or c_user.get("nickname")
+                    or c_user.get("name")
+                    or ""
+                )
+                c_likes = next(
+                    (
+                        _number(entry[lk])
+                        for lk in ("likes", "like_count", "liked_count", "digg_count")
+                        if lk in entry and _number(entry[lk]) is not None
+                    ),
+                    None,
+                )
                 if isinstance(c_text, str) and c_text.strip():
                     comment_items.append(
                         {
-                            "author": str(entry.get("author") or entry.get("user_name") or "").strip(),
-                            "text": c_text.strip()[:300],
-                            "likes": _number(
-                                entry.get("likes")
-                                if "likes" in entry
-                                else entry.get("like_count")
-                            ),
+                            "author": str(c_author).strip(),
+                            "text": c_text.strip()[:400],
+                            "likes": c_likes,
                         }
                     )
             elif isinstance(entry, str) and entry.strip():
-                comment_items.append({"author": "", "text": entry.strip()[:300], "likes": None})
+                comment_items.append({"author": "", "text": entry.strip()[:400], "likes": None})
+
+        post_url = item.get("url") or item.get("share_url") or extended.get("url")
+        if not post_url:
+            note_id = item.get("note_id") or extended.get("note_id")
+            aweme_id = item.get("aweme_id") or item.get("video_id") or extended.get("video_id")
+            if item.get("platform") == "xhs" and note_id:
+                post_url = f"https://www.xiaohongshu.com/explore/{note_id}"
+            elif item.get("platform") == "douyin" and aweme_id:
+                post_url = f"https://www.douyin.com/video/{aweme_id}"
+
         post = {
             "id": str(identity),
-            "url": item.get("url") or item.get("share_url") or extended.get("url"),
+            "url": post_url,
+            "author": author[:80],
             "title": title[:300],
-            "text": text[:1300] if isinstance(text, str) else "",
+            "text": text[:1500] if isinstance(text, str) else "",
             "month": _month(published),
             "comments": comments,
             "likes": likes,
+            "saves": saves,
+            "shares": shares,
             "comment_items": comment_items,
         }
         existing = found.get(str(identity))
@@ -365,23 +450,103 @@ def native_detail(payload):
             if p is not None:
                 product["price"] = p
 
+    if not product.get("price"):
+        price_info = product.get("price_info") if isinstance(product.get("price_info"), dict) else {}
+        if price_info.get("price") not in (None, ""):
+            product["price"] = price_info["price"]
+        if not product.get("original_price") and price_info.get("origin_price") not in (None, ""):
+            product["original_price"] = price_info["origin_price"]
+        if not product.get("price") and isinstance(product.get("skus"), list) and product["skus"]:
+            first_sku = product["skus"][0]
+            if isinstance(first_sku, dict):
+                sku_p = first_sku.get("sale_price") or first_sku.get("price")
+                if sku_p not in (None, ""):
+                    product["price"] = sku_p
+                if not product.get("original_price") and first_sku.get("origin_price") not in (None, ""):
+                    product["original_price"] = first_sku["origin_price"]
+
     if not product.get("shop_name"):
         seller_info = product.get("seller_info") if isinstance(product.get("seller_info"), dict) else {}
+        shop_info = product.get("shop_info") if isinstance(product.get("shop_info"), dict) else {}
         shop = (
             seller_info.get("shop_name")
             or seller_info.get("nick")
+            or shop_info.get("shop_name")
+            or shop_info.get("wangwang")
             or product.get("nick")
             or product.get("shopName")
         )
         if shop:
             product["shop_name"] = str(shop).strip()
 
+    if not product.get("detail_url") and product.get("product_url"):
+        product["detail_url"] = product["product_url"]
+    if not product.get("product_id") and product.get("item_id"):
+        product["product_id"] = str(product["item_id"])
     if not product.get("original_price") and product.get("orginal_price"):
         product["original_price"] = product["orginal_price"]
-    if not product.get("stock") and product.get("num"):
-        product["stock"] = product["num"]
+    if not product.get("stock"):
+        if product.get("num") not in (None, ""):
+            product["stock"] = product["num"]
+        elif isinstance(product.get("skus"), list) and product["skus"]:
+            stocks = [
+                int(s["stock"])
+                for s in product["skus"]
+                if isinstance(s, dict) and isinstance(s.get("stock"), (int, float))
+            ]
+            if stocks:
+                product["stock"] = sum(stocks)
+
+    # 统一主图提取（兼容 pic_url、main_imgs、item_imgs.item_img）
+    if not product.get("pic_url"):
+        main_imgs = product.get("main_imgs")
+        item_imgs = product.get("item_imgs")
+        if isinstance(main_imgs, list) and main_imgs and isinstance(main_imgs[0], str):
+            product["pic_url"] = main_imgs[0]
+        elif isinstance(item_imgs, dict) and isinstance(item_imgs.get("item_img"), list) and item_imgs["item_img"]:
+            first_img = item_imgs["item_img"][0]
+            if isinstance(first_img, dict) and first_img.get("url"):
+                product["pic_url"] = first_img["url"]
+        elif isinstance(item_imgs, list) and item_imgs:
+            first_img = item_imgs[0]
+            if isinstance(first_img, dict) and first_img.get("url"):
+                product["pic_url"] = first_img["url"]
+            elif isinstance(first_img, str):
+                product["pic_url"] = first_img
     if isinstance(product.get("pic_url"), str) and product["pic_url"].startswith("//"):
         product["pic_url"] = "https:" + product["pic_url"]
+
+    # 统一规格属性提取（兼容 props、product_props、properties、attributes）
+    if not product.get("props") and product.get("product_props"):
+        normalized_props = []
+        raw_pp = product["product_props"]
+        if isinstance(raw_pp, list):
+            for entry in raw_pp:
+                if isinstance(entry, dict):
+                    if "name" in entry and "value" in entry:
+                        normalized_props.append({"name": str(entry["name"]), "value": str(entry["value"])})
+                    else:
+                        for k, v in entry.items():
+                            if v not in (None, ""):
+                                normalized_props.append({"name": str(k), "value": str(v)})
+        if normalized_props:
+            product["props"] = normalized_props
+
+    # 若顶层缺品牌但规格参数里包含「品牌」，自动提取出来
+    if not product.get("brand") and isinstance(product.get("props"), list):
+        for p_item in product["props"]:
+            if isinstance(p_item, dict) and str(p_item.get("name") or "").strip() in {"品牌", "Brand", "brand"}:
+                if p_item.get("value"):
+                    product["brand"] = str(p_item["value"]).strip()
+                    break
+
+    # 提取发货地
+    delivery = product.get("delivery_info")
+    if isinstance(delivery, dict) and isinstance(delivery.get("area_from"), list):
+        area = " ".join(str(x).strip() for x in delivery["area_from"] if str(x).strip())
+        if area:
+            product["delivery_from"] = area
+
     if isinstance(product.get("skus"), dict):
         sku_list = product["skus"].get("sku")
         product["skus"] = sku_list if isinstance(sku_list, list) and sku_list else None
@@ -404,10 +569,34 @@ def research_summary(evidences):
         rows = records(result)
         normalized = rows
         if item.kind == "mcp":
-            response = result.get("response", {})
-            normalized = response.get("structuredContent") or [
-                block["text"] for block in response.get("content", []) if block.get("type") == "text"
-            ]
+            if isinstance(result.get("dataset_items"), list) and result["dataset_items"]:
+                normalized = result["dataset_items"]
+            else:
+                response = result.get("response", {})
+                text_blocks = [
+                    block["text"]
+                    for block in response.get("content", [])
+                    if isinstance(block, dict) and block.get("type") == "text" and block.get("text")
+                ]
+                structured = response.get("structuredContent")
+                if structured and text_blocks:
+                    # 保留结构化结果，若文本块里包含额外非重复数据（如 Apify 预览条目）一并保留
+                    parsed_extras = []
+                    for tb in text_blocks:
+                        try:
+                            obj = json.loads(tb)
+                            if obj != structured:
+                                parsed_extras.append(obj)
+                        except ValueError:
+                            if tb.strip():
+                                parsed_extras.append(tb)
+                    normalized = (
+                        {"summary": structured, "items": parsed_extras}
+                        if parsed_extras
+                        else structured
+                    )
+                else:
+                    normalized = structured or text_blocks
         elif item.kind == "monthly":
             normalized = monthly_series(rows)
         elif item.kind == "ranking":
@@ -416,13 +605,13 @@ def research_summary(evidences):
             posts = social_posts(result)
             normalized = {
                 **discussion_series(posts, item.request["input"]["query"]),
-                "posts": sorted(posts, key=lambda post: post["likes"] or 0, reverse=True)[:35],
+                "posts": sorted(posts, key=lambda post: post["likes"] or 0, reverse=True)[:100],
             }
         elif item.kind == "detail":
             product = native_detail(result)
             keys = (
                 "title", "brand", "price", "promotion_price", "original_price",
-                "shop_name", "sales", "stock", "good_ratio",
+                "shop_name", "sales", "stock", "good_ratio", "comment_count", "delivery_from",
                 "desc", "selling_points", "highlights",
                 "props", "properties", "attributes",
                 "product_id", "num_iid", "sku", "skus",
@@ -437,11 +626,26 @@ def research_summary(evidences):
                 if isinstance(normalized.get(key), str):
                     normalized[key] = re.sub(r"<[^>]+>", " ", normalized[key])[:2000]
         elif item.kind == "reviews":
-            rows = native_records(result)
-            rows = [entry for row in rows for entry in row.get("items", [row]) if isinstance(entry, dict)]
+            raw_rows = native_records(result)
+            expanded_rows = []
+            for row in raw_rows:
+                unwrapped = None
+                src = row.get("source_data") if isinstance(row.get("source_data"), dict) else {}
+                for container in (row, src):
+                    for list_key in ("items", "comments", "rateList", "reviews", "list", "data"):
+                        val = container.get(list_key)
+                        if isinstance(val, list) and val and any(isinstance(x, dict) for x in val):
+                            unwrapped = [x for x in val if isinstance(x, dict)]
+                            break
+                    if unwrapped:
+                        break
+                if unwrapped:
+                    expanded_rows.extend(unwrapped)
+                elif isinstance(row, dict):
+                    expanded_rows.append(row)
             normalized = []
             seen = set()
-            for row in rows:
+            for row in expanded_rows:
                 src = row.get("source_data") if isinstance(row.get("source_data"), dict) else {}
                 content = (
                     row.get("content") or row.get("text") or row.get("feedback")
@@ -456,9 +660,54 @@ def research_summary(evidences):
                 if not isinstance(content, str) or not content.strip() or str(identifier) in seen:
                     continue
                 seen.add(str(identifier))
+                rating = next(
+                    (
+                        node[rk]
+                        for node in (row, src)
+                        for rk in ("commentScore", "rating", "score", "star", "stars", "grade", "rateScore")
+                        if node.get(rk) not in (None, "")
+                    ),
+                    None,
+                )
+                review_date = next(
+                    (
+                        str(node[dk]).strip()
+                        for node in (row, src)
+                        for dk in ("creationTime", "rateDate", "commentTime", "createTime", "date", "created_at", "gmtCreate")
+                        if node.get(dk) not in (None, "")
+                    ),
+                    "",
+                )
+                spec_parts = [
+                    str(node[sk]).strip()
+                    for node in (row, src)
+                    for sk in ("auctionSku", "skuName", "sku", "spec", "productColor", "productSize", "referenceName")
+                    if isinstance(node.get(sk), str) and node[sk].strip()
+                ]
+                spec = " / ".join(dict.fromkeys(spec_parts))[:160]
+                author = next(
+                    (
+                        str(node[ak]).strip()
+                        for node in (row, src)
+                        for ak in ("nickname", "userNick", "displayUserNick", "author", "userName")
+                        if isinstance(node.get(ak), str) and node[ak].strip()
+                    ),
+                    "",
+                )
+                append_raw = row.get("afterUserComment") or row.get("appendComment") or src.get("appendComment")
+                append_text = ""
+                if isinstance(append_raw, dict):
+                    append_text = str(append_raw.get("content") or append_raw.get("text") or "").strip()[:300]
+                elif isinstance(append_raw, str):
+                    append_text = append_raw.strip()[:300]
                 normalized.append({
-                    "id": str(identifier)[:160], "text": content.strip()[:700],
-                    "rating": row.get("commentScore", row.get("rating", src.get("score"))),
+                    "id": str(identifier)[:160],
+                    "text": content.strip()[:800],
+                    "rating": rating,
+                    **({"date": review_date[:32]} if review_date else {}),
+                    **({"spec": spec} if spec else {}),
+                    **({"author": author[:60]} if author else {}),
+                    **({"append": append_text} if append_text else {}),
                 })
         data.append({
             "ref": f"数据{item.id}", "kind": item.kind, "platform": item.platform,

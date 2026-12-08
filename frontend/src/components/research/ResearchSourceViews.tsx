@@ -543,9 +543,103 @@ export function ResearchSourceDataView({
       ? data.length > 0
       : typeof data === "object" && Object.keys(data).length > 0;
     if (!hasContent) return null;
+    // 若返回的是结构化商品/帖子条目数组（如 Apify 自动拉取的 dataset_items），渲染为清晰卡片列表
+    const itemList =
+      Array.isArray(data) && data.every((x) => x && typeof x === "object" && !Array.isArray(x))
+        ? (data as Array<Record<string, unknown>>)
+        : !Array.isArray(data) &&
+            Array.isArray((data as Record<string, unknown>).items) &&
+            ((data as Record<string, unknown>).items as unknown[]).every(
+              (x) => x && typeof x === "object" && !Array.isArray(x),
+            )
+          ? ((data as Record<string, unknown>).items as Array<Record<string, unknown>>)
+          : null;
+    if (itemList && itemList.length > 0) {
+      return (
+        <div className="space-y-2.5">
+          <div className="text-xs text-muted-foreground">共返回 {itemList.length} 条记录</div>
+          <div className="divide-y divide-border-subtle rounded-lg border border-border-subtle">
+            {itemList.slice(0, 50).map((row, idx) => {
+              const rTitle = String(
+                row.title ?? row.name ?? row.desc ?? row.text ?? row.shortTitle ?? `条目 ${idx + 1}`,
+              ).trim();
+              const rPrice = row.price ?? row.salePrice ?? row.cnyPrice ?? row.priceCny;
+              const rShop = row.shopName ?? row.shop ?? row.seller ?? row.author ?? row.nickname;
+              const rUrl = typeof row.url === "string" && /^https?:\/\//i.test(row.url) ? row.url : "";
+              const rBrand = row.brand;
+              const extraEntries = Object.entries(row)
+                .filter(
+                  ([k, v]) =>
+                    ![
+                      "title",
+                      "name",
+                      "desc",
+                      "text",
+                      "shortTitle",
+                      "price",
+                      "salePrice",
+                      "cnyPrice",
+                      "priceCny",
+                      "shopName",
+                      "shop",
+                      "seller",
+                      "author",
+                      "nickname",
+                      "url",
+                      "brand",
+                    ].includes(k) &&
+                    v != null &&
+                    v !== "" &&
+                    typeof v !== "object",
+                )
+                .slice(0, 6);
+              return (
+                <div key={idx} className="space-y-1.5 px-3.5 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="font-medium text-foreground">{rTitle}</div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {rPrice != null && rPrice !== "" && (
+                        <span className="font-semibold tabular-nums text-foreground">
+                          ¥{String(rPrice)}
+                        </span>
+                      )}
+                      {rUrl && (
+                        <a
+                          href={rUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-muted-foreground underline hover:text-foreground"
+                        >
+                          查看原文 ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground">
+                    {rBrand != null && String(rBrand).trim() !== "" && (
+                      <span>品牌：{String(rBrand)}</span>
+                    )}
+                    {rShop != null && String(rShop).trim() !== "" && (
+                      <span>来源/作者：{String(rShop)}</span>
+                    )}
+                    {extraEntries.map(([k, v]) => (
+                      <span key={k}>
+                        {FIELD_LABELS[k] || k}：{String(v).slice(0, 40)}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    }
     return (
       <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-xs leading-relaxed text-foreground">
-        {Array.isArray(data) ? data.join("\n\n") : JSON.stringify(data, null, 2)}
+        {Array.isArray(data)
+          ? data.map((x) => (typeof x === "string" ? x : JSON.stringify(x, null, 2))).join("\n\n")
+          : JSON.stringify(data, null, 2)}
       </pre>
     );
   }
@@ -559,32 +653,44 @@ export function ResearchSourceDataView({
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-xs">
             <thead>
-              <tr className="border-b border-border text-muted-foreground">
+              <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
                 <th className="py-2 pr-4 text-left font-medium">月份</th>
                 <th className="py-2 px-3 text-right font-medium">销量</th>
                 <th className="py-2 px-3 text-right font-medium">销售额</th>
+                <th className="py-2 px-3 text-right font-medium">平均成交价</th>
                 <th className="py-2 px-3 text-right font-medium">销量环比</th>
                 <th className="py-2 pl-3 text-right font-medium">销售额环比</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle">
-              {points.map((row, idx) => (
-                <tr key={idx} className="hover:bg-surface-hover/40">
-                  <td className="py-2 pr-4 font-mono text-foreground">{String(row.month ?? "")}</td>
-                  <td className="py-2 px-3 text-right tabular-nums text-foreground">
-                    {fmtNum(row.units)}
-                  </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-foreground">
-                    {fmtNum(row.gmv)}
-                  </td>
-                  <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
-                    {fmtPct(row.units_mom)}
-                  </td>
-                  <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary">
-                    {fmtPct(row.gmv_mom)}
-                  </td>
-                </tr>
-              ))}
+              {points.map((row, idx) => {
+                const aspVal =
+                  row.asp != null
+                    ? `¥${fmtNum(row.asp)}`
+                    : Number(row.units) > 0 && row.gmv != null
+                      ? `¥${fmtNum(Number(row.gmv) / Number(row.units))}`
+                      : "—";
+                return (
+                  <tr key={idx} className="hover:bg-surface-hover/40">
+                    <td className="py-2 pr-4 font-mono text-foreground whitespace-nowrap">{String(row.month ?? "")}</td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                      {fmtNum(row.units)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                      {fmtNum(row.gmv)}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                      {aspVal}
+                    </td>
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                      {fmtPct(row.units_mom)}
+                    </td>
+                    <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                      {fmtPct(row.gmv_mom)}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -696,17 +802,24 @@ export function ResearchSourceDataView({
               <div className="mt-2.5 overflow-x-auto">
                 <table className="w-full border-collapse text-xs">
                   <thead>
-                    <tr className="border-b border-border text-muted-foreground">
+                    <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
                       <th className="py-2 pr-4 text-left font-medium">帖子内容与对应评论</th>
+                      <th className="py-2 px-3 text-left font-medium">作者</th>
                       <th className="py-2 px-3 text-left font-medium">发布月份</th>
-                      <th className="py-2 px-3 text-right font-medium">点赞数</th>
-                      <th className="py-2 pl-3 text-right font-medium">评论数</th>
+                      <th className="py-2 px-3 text-right font-medium">点赞</th>
+                      <th className="py-2 px-3 text-right font-medium">收藏</th>
+                      <th className="py-2 pl-3 text-right font-medium">评论</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-subtle">
                     {posts.map((post, idx) => {
                       const title = String(post.title ?? "");
                       const text = String(post.text ?? "");
+                      const author = String(post.author ?? "").trim();
+                      const postUrl =
+                        typeof post.url === "string" && /^https?:\/\//i.test(post.url)
+                          ? post.url
+                          : "";
                       const comments = Array.isArray(post.comment_items)
                         ? (post.comment_items as Array<Record<string, unknown>>)
                         : [];
@@ -717,13 +830,24 @@ export function ResearchSourceDataView({
                               <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[12.5px] font-medium text-muted-foreground">
                                 帖子
                               </span>
-                              <span className="font-medium text-foreground">
-                                {title || text || "（无标题帖子）"}
-                              </span>
+                              {postUrl ? (
+                                <a
+                                  href={postUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-medium text-foreground hover:underline"
+                                >
+                                  {title || text || "（无标题帖子）"} ↗
+                                </a>
+                              ) : (
+                                <span className="font-medium text-foreground">
+                                  {title || text || "（无标题帖子）"}
+                                </span>
+                              )}
                             </div>
                             {title && text && text !== title && (
                               <p className="text-foreground-secondary leading-relaxed">
-                                {text.length > 180 ? `${text.slice(0, 180)}…` : text}
+                                {text.length > 220 ? `${text.slice(0, 220)}…` : text}
                               </p>
                             )}
                             {comments.length > 0 && (
@@ -740,13 +864,19 @@ export function ResearchSourceDataView({
                               </div>
                             )}
                           </td>
+                          <td className="py-2.5 px-3 text-muted-foreground whitespace-nowrap">
+                            {author || "—"}
+                          </td>
                           <td className="py-2.5 px-3 font-mono text-muted-foreground whitespace-nowrap">
                             {String(post.month || "—")}
                           </td>
-                          <td className="py-2.5 px-3 text-right tabular-nums text-foreground">
+                          <td className="py-2.5 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
                             {fmtNum(post.likes)}
                           </td>
-                          <td className="py-2.5 pl-3 text-right tabular-nums text-foreground">
+                          <td className="py-2.5 px-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                            {fmtNum(post.saves)}
+                          </td>
+                          <td className="py-2.5 pl-3 text-right tabular-nums text-foreground whitespace-nowrap">
                             {fmtNum(post.comments)}
                           </td>
                         </tr>
@@ -768,32 +898,41 @@ export function ResearchSourceDataView({
     );
     const fieldName = String(reqInput.field ?? "category_l3");
     const fieldLabel = ENUM_LABELS[fieldName] || "类目";
-    const values: string[] = [];
+    const entries: Array<{ value: string; rows?: unknown }> = [];
     for (const row of data as Array<Record<string, unknown>>) {
       const v = row.value ?? row.raw_value ?? row.name ?? row.label ?? row[fieldName];
-      if (typeof v === "string") values.push(v);
+      if (typeof v === "string") entries.push({ value: v, rows: row.rows });
     }
-    if (values.length === 0) return null;
+    if (entries.length === 0) return null;
+    const hasRowCounts = entries.some((e) => e.rows != null && e.rows !== "");
     return (
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-xs">
           <thead>
-            <tr className="border-b border-border text-muted-foreground">
+            <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
               <th className="py-2 pr-4 text-left font-medium">
                 {fieldLabel}名称（点击右侧按钮自动填入并切换至「{fieldLabel}」）
               </th>
+              {hasRowCounts && (
+                <th className="py-2 px-3 text-right font-medium">平台记录规模</th>
+              )}
               <th className="py-2 pl-4 text-right font-medium">操作</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border-subtle">
-            {values.map((val, idx) => (
+            {entries.map((entry, idx) => (
               <tr key={idx} className="hover:bg-surface-hover/40">
-                <td className="py-2 pr-4 text-foreground">{val}</td>
-                <td className="py-2 pl-4 text-right">
+                <td className="py-2 pr-4 text-foreground">{entry.value}</td>
+                {hasRowCounts && (
+                  <td className="py-2 px-3 text-right tabular-nums text-muted-foreground whitespace-nowrap">
+                    {fmtNum(entry.rows)}
+                  </td>
+                )}
+                <td className="py-2 pl-4 text-right whitespace-nowrap">
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => onSelectCategory(plat, fieldName, val)}
+                    onClick={() => onSelectCategory(plat, fieldName, entry.value)}
                   >
                     选用此类目
                   </Button>
@@ -811,13 +950,15 @@ export function ResearchSourceDataView({
     const bands = Array.isArray(data.price_bands)
       ? (data.price_bands as Array<Record<string, unknown>>)
       : [];
+    const hasTitle = items.some((r) => Boolean(r.title || r.brand || r.shop_name));
     return (
       <div className="space-y-4">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-xs">
             <thead>
-              <tr className="border-b border-border text-muted-foreground">
+              <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
                 <th className="py-2 pr-4 text-left font-medium">商品 ID</th>
+                {hasTitle && <th className="py-2 px-3 text-left font-medium">商品名称 / 品牌</th>}
                 <th className="py-2 px-3 text-right font-medium">销量</th>
                 <th className="py-2 px-3 text-right font-medium">销售额</th>
                 <th className="py-2 px-3 text-right font-medium">平均成交价</th>
@@ -831,19 +972,23 @@ export function ResearchSourceDataView({
                     ? `¥${fmtNum(Number(row.gmv) / Number(row.units))}`
                     : "—";
                 const pid = String(row.product_id ?? "");
+                const titleText = String(row.title ?? row.brand ?? row.shop_name ?? "");
                 return (
                   <tr key={idx} className="hover:bg-surface-hover/40">
-                    <td className="py-2 pr-4 font-mono text-foreground">{pid}</td>
-                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                    <td className="py-2 pr-4 font-mono text-foreground whitespace-nowrap">{pid}</td>
+                    {hasTitle && (
+                      <td className="py-2 px-3 text-foreground">{titleText || "—"}</td>
+                    )}
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
                       {fmtNum(row.units)}
                     </td>
-                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
                       {fmtNum(row.gmv)}
                     </td>
-                    <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                    <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
                       {avgPrice}
                     </td>
-                    <td className="py-2 pl-3 text-right">
+                    <td className="py-2 pl-3 text-right whitespace-nowrap">
                       <Button
                         variant="ghost"
                         size="sm"
@@ -931,17 +1076,31 @@ export function ResearchSourceDataView({
     if (d.good_ratio != null && d.good_ratio !== "") {
       metaItems.push({ label: "好评率", value: String(d.good_ratio) });
     }
+    if (d.comment_count != null && d.comment_count !== "") {
+      metaItems.push({ label: "评价数", value: fmtNum(d.comment_count) });
+    }
+    if (d.delivery_from) {
+      metaItems.push({ label: "发货地", value: String(d.delivery_from) });
+    }
 
-    // 归一化规格属性（支持 [{name, value}] 或 {k: v}）
+    // 归一化规格属性（支持 [{name, value}]、[{"品牌": "得力"}] 或 {k: v}）
     const propPairs: Array<{ name: string; value: string }> = [];
     for (const rawProps of [d.props, d.properties, d.attributes]) {
       if (Array.isArray(rawProps)) {
         for (const item of rawProps) {
           if (item && typeof item === "object") {
             const rec = item as Record<string, unknown>;
-            const name = String(rec.name ?? rec.key ?? rec.label ?? "").trim();
-            const val = String(rec.value ?? rec.val ?? "").trim();
-            if (name && val) propPairs.push({ name, value: val });
+            if ("name" in rec || "key" in rec || "label" in rec) {
+              const name = String(rec.name ?? rec.key ?? rec.label ?? "").trim();
+              const val = String(rec.value ?? rec.val ?? "").trim();
+              if (name && val) propPairs.push({ name, value: val });
+            } else {
+              for (const [k, v] of Object.entries(rec)) {
+                if (v != null && String(v).trim()) {
+                  propPairs.push({ name: k, value: String(v).trim() });
+                }
+              }
+            }
           }
         }
       } else if (rawProps && typeof rawProps === "object") {
@@ -952,6 +1111,12 @@ export function ResearchSourceDataView({
         }
       }
     }
+
+    const skuItems = Array.isArray(d.skus)
+      ? (d.skus as Array<Record<string, unknown>>).filter(
+          (s) => s && typeof s === "object",
+        )
+      : [];
 
     const sellingPoints = String(d.selling_points ?? d.highlights ?? "").trim();
     const desc = String(d.desc ?? "").trim();
@@ -1044,6 +1209,45 @@ export function ResearchSourceDataView({
           </div>
         )}
 
+        {skuItems.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              可选款式规格（共 {skuItems.length} 款{skuItems.length > 15 ? "，展示前 15 款" : ""}）
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-border-subtle">
+              <table className="w-full border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-border bg-surface-subtle/40 text-muted-foreground whitespace-nowrap">
+                    <th className="px-3 py-2 text-left font-medium">款式规格</th>
+                    <th className="px-3 py-2 text-right font-medium">售价</th>
+                    <th className="px-3 py-2 text-right font-medium">库存</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border-subtle">
+                  {skuItems.slice(0, 15).map((sku, si) => {
+                    const label = String(
+                      sku.props_names ?? sku.properties_name ?? sku.name ?? sku.skuid ?? sku.sku_id ?? `款式 ${si + 1}`,
+                    );
+                    const sPrice = sku.sale_price ?? sku.price;
+                    const sStock = sku.stock ?? sku.quantity;
+                    return (
+                      <tr key={si} className="hover:bg-surface-hover/30">
+                        <td className="px-3 py-2 text-foreground">{label}</td>
+                        <td className="px-3 py-2 text-right tabular-nums text-foreground whitespace-nowrap">
+                          {sPrice != null && sPrice !== "" ? `¥${String(sPrice)}` : "—"}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-muted-foreground whitespace-nowrap">
+                          {sStock != null && sStock !== "" ? String(sStock) : "—"}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
         {desc && (
           <div className="rounded-lg border border-border-subtle bg-surface px-3.5 py-2.5 space-y-1">
             <div className="text-xs font-medium text-muted-foreground">商品描述</div>
@@ -1055,20 +1259,47 @@ export function ResearchSourceDataView({
   }
 
   if (kind === "reviews" && Array.isArray(data) && data.length > 0) {
+    const reviews = data as Array<Record<string, unknown>>;
+    const hasSpec = reviews.some((r) => Boolean(r.spec));
+    const hasDate = reviews.some((r) => Boolean(r.date));
     return (
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-xs">
           <thead>
-            <tr className="border-b border-border text-muted-foreground">
+            <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
               <th className="py-2 pr-4 text-left font-medium">评价内容</th>
-              <th className="py-2 pl-4 text-right font-medium">评分</th>
+              {hasSpec && <th className="py-2 px-3 text-left font-medium">购买规格</th>}
+              {hasDate && <th className="py-2 px-3 text-left font-medium">评价时间</th>}
+              <th className="py-2 pl-3 text-right font-medium">评分</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border-subtle">
-            {(data as Array<Record<string, unknown>>).map((r, idx) => (
-              <tr key={idx}>
-                <td className="py-2 pr-4 text-foreground">{String(r.text ?? "")}</td>
-                <td className="py-2 pl-4 text-right tabular-nums text-foreground-secondary">
+            {reviews.map((r, idx) => (
+              <tr key={idx} className="align-top">
+                <td className="py-2.5 pr-4 space-y-1 text-foreground">
+                  <div>
+                    {r.author ? (
+                      <span className="mr-1.5 text-muted-foreground">{String(r.author)}：</span>
+                    ) : null}
+                    {String(r.text ?? "")}
+                  </div>
+                  {r.append ? (
+                    <div className="border-l-2 border-border-subtle pl-2 text-foreground-secondary">
+                      追评：{String(r.append)}
+                    </div>
+                  ) : null}
+                </td>
+                {hasSpec && (
+                  <td className="py-2.5 px-3 text-muted-foreground">
+                    {String(r.spec ?? "—")}
+                  </td>
+                )}
+                {hasDate && (
+                  <td className="py-2.5 px-3 font-mono text-muted-foreground whitespace-nowrap">
+                    {String(r.date ?? "—")}
+                  </td>
+                )}
+                <td className="py-2.5 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
                   {fmtNum(r.rating)}
                 </td>
               </tr>

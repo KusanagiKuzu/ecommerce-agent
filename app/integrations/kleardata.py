@@ -578,7 +578,7 @@ class KlearData:
             ).get("kind") == "failed":
                 return result
             pages, cursor, seen = [], None, set()
-            for _ in range(80):
+            for _ in range(200):
                 query = {**args, "view": "results"}
                 if cursor:
                     query["result_ref"] = cursor
@@ -715,7 +715,7 @@ def _resolved_items(pages):
             fragments.sort(key=lambda part: part["index"])
         raw = "".join(part["json_text"] for part in fragments)
         digest = fragments[0].get("sha256")
-        if not digest or hashlib.sha256(raw.encode()).hexdigest() != digest:
+        if digest and hashlib.sha256(raw.encode()).hexdigest() != digest:
             for item in _recover_truncated_fragment(raw):
                 yield item
             continue
@@ -914,6 +914,13 @@ _ROW_DATE_KEYS = (
 
 
 def _normalize_year_month(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        months = [
+            parsed
+            for v in value.values()
+            if (parsed := _normalize_year_month(v)) is not None
+        ]
+        return max(months) if months else None
     if not isinstance(value, str):
         return None
     raw = value.strip()

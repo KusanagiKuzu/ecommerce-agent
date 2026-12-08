@@ -31,7 +31,7 @@ from app.integrations.kleardata import (
     run_with_failover,
     should_try_next_provider,
 )
-from app.integrations.mcp_client import McpClient, McpError, ToolCall, listed_tools, market_connections
+from app.integrations.mcp_client import McpClient, McpError, ToolCall, listed_tools, market_connections, tool_object
 
 router = APIRouter(prefix="/api/research", tags=["市场与开发"])
 
@@ -175,23 +175,62 @@ async def query_mcp_source(
     db.rollback()
     winning_conn = None
     winning_result = None
+    dataset_items = None
     last_error_msg = "MCP 工具返回错误，请核对调用参数和服务权限"
     for idx, cand in enumerate(candidates):
         client = McpClient(cand)
         try:
             async with client.session() as session:
-                if idx > 0:
-                    tools = await listed_tools(session)
-                    if not any(t.name == body.tool for t in tools):
-                        continue
+                tools = await listed_tools(session) if idx > 0 else None
+                if idx > 0 and not any(t.name == body.tool for t in (tools or [])):
+                    continue
                 res = await session.call_tool(body.tool, body.arguments)
+                if res.isError:
+                    continue
+                # 若是 Apify Actor 返回了已完成的 datasetId（且有数据条目），在同一会话内自动拉取真实条目明细，避免只存空壳 runId
+                parsed_obj = tool_object(res)
+                if isinstance(parsed_obj, dict):
+                    ds = (
+                        ((parsed_obj.get("storages") or {}).get("datasets") or {}).get("default")
+                        if isinstance(parsed_obj.get("storages"), dict)
+                        else None
+                    )
+                    ds_id = ds.get("id") if isinstance(ds, dict) else parsed_obj.get("defaultDatasetId")
+                    ds_count = ds.get("itemCount") if isinstance(ds, dict) else None
+                    if ds_id and (ds_count is None or ds_count > 0) and body.tool != "get-dataset-items":
+                        try:
+                            if tools is None:
+                                tools = await listed_tools(session)
+                            if any(t.name == "get-dataset-items" for t in tools):
+                                ds_res = await session.call_tool(
+                                    "get-dataset-items", {"datasetId": str(ds_id), "limit": 50}
+                                )
+                                if not ds_res.isError:
+                                    ds_obj = tool_object(ds_res)
+                                    if isinstance(ds_obj, dict) and isinstance(ds_obj.get("items"), list):
+                                        dataset_items = ds_obj["items"]
+                                    elif isinstance(ds_obj, list):
+                                        dataset_items = ds_obj
+                                    else:
+                                        for blk in ds_res.content or []:
+                                            if getattr(blk, "type", "") == "text" and getattr(blk, "text", "").strip():
+                                                try:
+                                                    loaded = json.loads(blk.text)
+                                                    if isinstance(loaded, list) and loaded:
+                                                        dataset_items = loaded
+                                                        break
+                                                    if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
+                                                        dataset_items = loaded["items"]
+                                                        break
+                                                except ValueError:
+                                                    continue
+                        except Exception:
+                            pass
         except (McpError, Exception) as exc:
             if idx == 0:
                 last_error_msg = str(exc)
             continue
-        if res.isError:
-            continue
-        has_content = bool(getattr(res, "structuredContent", None)) or any(
+        has_content = bool(dataset_items) or bool(getattr(res, "structuredContent", None)) or any(
             getattr(b, "text", "").strip() for b in (res.content or [])
         )
         winning_conn, winning_result = cand, res
@@ -200,13 +239,18 @@ async def query_mcp_source(
     if winning_result is None or winning_conn is None:
         raise HTTPException(502, last_error_msg)
     source = {"name": winning_conn.name, "tool": body.tool}
+    stored_result = {
+        "response": winning_result.model_dump(by_alias=True, exclude_none=True, mode="json")
+    }
+    if dataset_items:
+        stored_result["dataset_items"] = dataset_items
     item = Evidence(
         research_id=research_id,
         request_key=uuid4().hex,
         kind="mcp",
         platform="mcp",
         request={"input": body.arguments or {}, "source": source},
-        result={"response": winning_result.model_dump(by_alias=True, exclude_none=True, mode="json")},
+        result=stored_result,
     )
     db.add(item)
     db.commit()

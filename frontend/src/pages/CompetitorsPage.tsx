@@ -583,11 +583,12 @@ export function CompetitorsPage() {
               ) : (
                 <table className="w-full border-collapse text-sm">
                   <thead>
-                    <tr className="border-b border-border bg-surface-subtle/50 text-xs font-medium text-muted-foreground">
+                    <tr className="border-b border-border bg-surface-subtle/50 text-xs font-medium text-muted-foreground whitespace-nowrap">
                       <th className="py-2.5 px-4 text-left font-medium">采集时间</th>
-                      <th className="py-2.5 px-4 text-left font-medium">商品标题</th>
+                      <th className="py-2.5 px-4 text-left font-medium">商品标题 / 主图</th>
                       <th className="py-2.5 px-4 text-right font-medium">价格</th>
-                      <th className="py-2.5 px-4 text-left font-medium">促销 / 卖点摘要</th>
+                      <th className="py-2.5 px-4 text-left font-medium">店铺</th>
+                      <th className="py-2.5 px-4 text-left font-medium">促销 / 卖点 / 销量</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border-subtle">
@@ -598,24 +599,51 @@ export function CompetitorsPage() {
                           : {};
                       const title = String(snap.title ?? fields.title ?? "快照记录");
                       const price = snap.price ?? fields.price;
-                      const promo =
-                        snap.promo ??
-                        fields.promo ??
-                        fields.selling_points ??
-                        fields.shop_name;
+                      const mainImage =
+                        typeof fields.main_image === "string" && fields.main_image.trim()
+                          ? fields.main_image.trim()
+                          : "";
+                      const shopName = fields.shop_name ? String(fields.shop_name) : "";
+                      const promotion = snap.promo ?? fields.promotion ?? fields.promo;
+                      const sellingPoints = fields.selling_points
+                        ? String(fields.selling_points)
+                        : "";
+                      const salesText = fields.sales ? String(fields.sales) : "";
+                      const goodRatio = fields.good_ratio ? `好评 ${String(fields.good_ratio)}` : "";
+                      const detailParts = [
+                        promotion ? `促销：${String(promotion)}` : null,
+                        salesText || null,
+                        goodRatio || null,
+                        sellingPoints || null,
+                      ].filter(Boolean);
                       return (
-                        <tr key={i} className="hover:bg-surface-hover/50">
+                        <tr key={i} className="align-top hover:bg-surface-hover/50">
                           <td className="py-3 px-4 whitespace-nowrap tabular-nums text-xs text-muted-foreground">
                             {new Date(snap.captured_at).toLocaleString("zh-CN")}
                           </td>
-                          <td className="py-3 px-4 font-medium text-foreground">
-                            {title}
+                          <td className="py-3 px-4">
+                            <div className="flex items-start gap-2.5">
+                              {mainImage && (
+                                <img
+                                  src={mainImage}
+                                  alt={title}
+                                  className="h-10 w-10 shrink-0 rounded-md border border-border-subtle object-cover"
+                                  referrerPolicy="no-referrer"
+                                />
+                              )}
+                              <span className="font-medium text-foreground leading-snug">
+                                {title}
+                              </span>
+                            </div>
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap font-semibold tabular-nums text-foreground">
                             {price != null && price !== "" ? `¥${price}` : "—"}
                           </td>
-                          <td className="py-3 px-4 text-xs text-foreground-secondary max-w-[360px] truncate">
-                            {promo ? String(promo) : "—"}
+                          <td className="py-3 px-4 whitespace-nowrap text-xs text-foreground-secondary">
+                            {shopName || "—"}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-foreground-secondary max-w-[420px] leading-relaxed">
+                            {detailParts.length > 0 ? detailParts.join(" · ") : "—"}
                           </td>
                         </tr>
                       );

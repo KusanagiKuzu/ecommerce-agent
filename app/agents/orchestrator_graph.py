@@ -597,6 +597,10 @@ class OrchestratorGraph:
         _check_cancelled(effective_cancel)
 
         state = self._new_state(context)
+        if context.get("skill"):
+            # Dedicated role turns must not fall through to an unrestricted executor.
+            state.update(route="chat_graph", local_only=True, use_local_tools=True)
+            return await self._chat(state, cancel_event=effective_cancel)
         state = await self._llm_refine_route(state)
         _check_cancelled(effective_cancel)
         self.last_state = state

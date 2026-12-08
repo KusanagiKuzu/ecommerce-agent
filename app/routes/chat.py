@@ -18,6 +18,8 @@ from app.db.models import ConversationMessage, ConversationSession, DailyReport,
 from app.deps import get_db
 from app.memory.service import MARKDOWN, _has_tool_markup, reference
 from app.services.chat_tasks import ChatTaskManager, get_chat_task_manager
+from app.skills.registry import Registry
+from app.skills.runtime import resolve, summary
 
 router = APIRouter(tags=["AI 助手与文案"])
 logger = logging.getLogger(__name__)
@@ -33,6 +35,8 @@ class ChatRequest(BaseModel):
     watch_id: int | None = Field(default=None, gt=0)
     quote_id: int | None = Field(default=None, gt=0)
     data_choice_id: int | None = Field(default=None, gt=0)
+    skill_mode: Literal["off", "auto", "manual"] = "off"
+    skill_id: str | None = Field(default=None, max_length=80)
 
 
 class CopyRequest(BaseModel):
@@ -393,6 +397,8 @@ async def chat(
     if body.data_choice_id is not None and body.data_choice_id != turn_ctx["active_data_choice"]:
         raise HTTPException(409, "该选项已失效，请刷新当前会话后选择。")
     prior_id = turn_ctx.pop("prior_id")
+    skill = resolve(Registry(db, user_id), body.skill_mode, body.skill_id, body.message, turn_ctx)
+    selected = summary(skill)
     db.commit()
 
     def build_invoke_context(
@@ -404,6 +410,7 @@ async def chat(
     ) -> dict:
         return {
             **turn_ctx,
+            "skill": skill,
             "user_id": user_id,
             "memory_context": memory_context,
             "conversation_id": target_conversation_id,
@@ -429,12 +436,15 @@ async def chat(
             prompt=body.message,
             materials=body.materials,
             raw_user_message=body.message,
+            skill=selected,
             prior_id=prior_id,
             check_prior=existing,
             db=db,
         )
 
         async def runner(emit, cancel_event: asyncio.Event):
+            if selected:
+                emit({"type": "skill", "skill": selected})
             return await app.chat.ainvoke(
                 build_invoke_context(
                     conversation_id,
@@ -464,6 +474,8 @@ async def chat(
         )
 
     result = await app.chat.ainvoke(build_invoke_context(conversation_id))
+    if selected:
+        result["skill"] = selected
     with app.sessions() as session:
         app.memory.record_turn(
             session,
@@ -479,6 +491,7 @@ async def chat(
         "conversation_id": conversation_id,
         "answer": result["answer"],
         "rendered": MARKDOWN.render(result["answer"]),
+        "skill": selected,
         "sources": [reference(source) for source in result["sources"]],
     }
     tool_results = [source for source in result["sources"] if source.get("raw")]

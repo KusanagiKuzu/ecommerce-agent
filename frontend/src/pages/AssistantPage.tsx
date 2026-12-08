@@ -24,6 +24,9 @@ import { aiWorkspaceApi, type ChatMessage } from "@/api/aiWorkspace";
 import { competitorsApi } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { useSkills } from "@/components/skills/useSkills";
+import { skillsApi } from "@/api/skills";
+import { SkillCenter } from "@/components/skills/SkillCenter";
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import {
@@ -50,6 +53,7 @@ export function AssistantPage() {
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
   const [sessionSearch, setSessionSearch] = React.useState("");
   const [input, setInput] = React.useState("");
+  const skills = useSkills(input, setInput, activeId);
   const [showContext, setShowContext] = React.useState(false);
   const [materials, setMaterials] = React.useState("");
   const [reportDate, setReportDate] = React.useState("__none__");
@@ -155,9 +159,16 @@ export function AssistantPage() {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages.length, streaming]);
 
-  const sendMessage = async (text: string, overrideConvId?: string | null) => {
+  const sendMessage = async (text: string, overrideConvId?: string | null, previous?: ChatMessage) => {
     const trimmed = text.trim();
     if (!trimmed || streaming) return;
+    const create = /^(?:\/创建技能|(?:帮我)?创建(?:一个)?(?:专门)?(.*?)(?:技能|skill))[\s：:]*(.*)$/is.exec(trimmed);
+    if (!previous && create) {
+      skills.setCenter({ create: true, brief: [create[1], create[2]].filter(Boolean).join(" ") });
+      setInput("");
+      return;
+    }
+    const skillId = previous ? previous.skill?.id : skills.selected?.id;
 
     const targetConvId = overrideConvId !== undefined ? overrideConvId : activeId;
     setErrorMsg(null);
@@ -174,14 +185,18 @@ export function AssistantPage() {
 
     const controller = new AbortController();
     abortRef.current = controller;
+    activeConvRef.current = targetConvId;
 
     let resolvedConvId = targetConvId;
     let receivedTokens = false;
+    let accepted = false;
 
     try {
       await aiWorkspaceApi.streamChat(
         {
           message: trimmed,
+          skill_id: skillId,
+          skill_mode: skillId ? "manual" : previous ? "off" : skills.mode,
           conversation_id: targetConvId,
           materials: materials.trim() || undefined,
           report_date: reportDate === "__none__" ? null : reportDate,
@@ -189,9 +204,15 @@ export function AssistantPage() {
         },
         {
           onMeta: (convId) => {
+            if (controller.signal.aborted || accepted) return;
+            accepted = true;
+            if (!previous) skills.sent();
             resolvedConvId = convId;
             activeConvRef.current = convId;
             setActiveId(convId);
+          },
+          onSkill: (skill) => {
+            setMessages(prev => prev.map((m, i) => i === prev.length - 2 ? { ...m, skill } : m));
           },
           onStatus: (statusText) => {
             if (statusText) setStreamStatus(statusText);
@@ -232,12 +253,18 @@ export function AssistantPage() {
       );
     } catch (err) {
       if ((err as { name?: string })?.name !== "AbortError") {
+        if (!accepted) {
+          setInput(current => current || trimmed);
+          setMessages(prev => prev.slice(0, -2));
+        }
         setErrorMsg(err instanceof Error ? err.message : "发送失败，请检查模型配置");
       }
     } finally {
-      setStreaming(false);
-      setStreamStatus(null);
-      abortRef.current = null;
+      if (abortRef.current === controller) {
+        setStreaming(false);
+        setStreamStatus(null);
+        abortRef.current = null;
+      }
       qc.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (resolvedConvId) {
         qc.invalidateQueries({ queryKey: ["chat-history", resolvedConvId] });
@@ -247,6 +274,7 @@ export function AssistantPage() {
 
   const handleStop = async () => {
     const convId = activeConvRef.current;
+    const stopping = abortRef.current;
     abortRef.current?.abort();
     if (convId) {
       try {
@@ -255,16 +283,31 @@ export function AssistantPage() {
         // ignore
       }
     }
-    setStreaming(false);
-    setStreamStatus(null);
+    if (abortRef.current === stopping) {
+      setStreaming(false);
+      setStreamStatus(null);
+    }
     if (convId) {
       qc.invalidateQueries({ queryKey: ["chat-history", convId] });
     }
   };
 
+  // Validate the old role before truncating any saved messages.
+  const canReplay = async (msg: ChatMessage) => {
+    if (!msg.skill) return true;
+    try {
+      const current = await skillsApi.detail(msg.skill.id);
+      if (current.enabled && current.revision === msg.skill.revision) return true;
+    } catch {
+      // Deleted, inaccessible, or offline. Preserve the original conversation.
+    }
+    setErrorMsg("原技能已变化或不可用，已保留历史。请重新选择技能并发送新消息。");
+    return false;
+  };
+
   const handleEditAndResend = async (msg: ChatMessage, idx: number) => {
     const newText = editingText.trim();
-    if (!newText || streaming) return;
+    if (!newText || streaming || !(await canReplay(msg))) return;
     setEditingMsgIdx(null);
     if (activeId && msg.id) {
       try {
@@ -275,7 +318,7 @@ export function AssistantPage() {
       }
     }
     setMessages((prev) => prev.slice(0, idx));
-    await sendMessage(newText, activeId);
+    await sendMessage(newText, activeId, msg);
   };
 
   const handleWithdraw = async (msg: ChatMessage, idx: number) => {
@@ -298,7 +341,7 @@ export function AssistantPage() {
   const handleRegenerate = async (assistantIdx: number) => {
     if (streaming) return;
     const prevUser = messages[assistantIdx - 1];
-    if (!prevUser || prevUser.role !== "user") return;
+    if (!prevUser || prevUser.role !== "user" || !(await canReplay(prevUser))) return;
     if (activeId && prevUser.id) {
       try {
         await aiWorkspaceApi.truncateSession(activeId, prevUser.id, true);
@@ -308,7 +351,7 @@ export function AssistantPage() {
       }
     }
     setMessages((prev) => prev.slice(0, assistantIdx - 1));
-    await sendMessage(prevUser.content, activeId);
+    await sendMessage(prevUser.content, activeId, prevUser);
   };
 
   const deleteMutation = useMutation({
@@ -324,6 +367,7 @@ export function AssistantPage() {
         );
       }
       if (activeId === id) {
+        skills.reset();
         setActiveId(null);
         setMessages([]);
       }
@@ -407,6 +451,7 @@ export function AssistantPage() {
               size="sm"
               onClick={() => {
                 if (streaming) handleStop();
+                skills.switchSession(null);
                 setActiveId(null);
                 setMessages([]);
                 setErrorMsg(null);
@@ -433,6 +478,7 @@ export function AssistantPage() {
                 className="mb-2.5 w-full justify-start gap-2"
                 onClick={() => {
                   if (streaming) handleStop();
+                  skills.switchSession(null);
                   setActiveId(null);
                   setMessages([]);
                   setErrorMsg(null);
@@ -473,6 +519,7 @@ export function AssistantPage() {
                         if (streaming) handleStop();
                         setEditingMsgIdx(null);
                         setErrorMsg(null);
+                        skills.switchSession(s.conversation_id);
                         setActiveId(s.conversation_id);
                       }}
                     >
@@ -607,6 +654,9 @@ export function AssistantPage() {
                       m.role === "user" ? "items-end" : "items-start",
                     )}
                   >
+                    {m.skill && <div className="mb-1.5 text-xs text-muted-foreground" title={m.skill.role}>
+                      {m.skill.selection === "auto" ? "自动匹配" : "指定技能"} · {m.skill.display_name}
+                    </div>}
                     {m.role === "user" ? (
                       editingMsgIdx === idx ? (
                         <div className="w-full max-w-[85%] rounded-xl border border-border-strong bg-surface p-3 space-y-2.5">
@@ -678,7 +728,7 @@ export function AssistantPage() {
                     ) : (
                       <div className="w-full">
                         {m.content ? (
-                          <MarkdownContent content={m.content} />
+                          <MarkdownContent content={m.content} blockRemoteImages={!!messages[idx - 1]?.skill} />
                         ) : (
                           streaming &&
                           idx === messages.length - 1 && (
@@ -711,6 +761,12 @@ export function AssistantPage() {
                               <RotateCcw className="h-3 w-3" />
                               重新生成
                             </button>
+                            <button type="button" className="rounded px-2 py-1 text-xs text-muted-foreground hover:bg-surface-hover"
+                              onClick={() => skills.setCenter({ create: true, brief: messages.slice(Math.max(0, idx - 5), idx + 1)
+                                .filter(item => item.role === "user" || item.role === "assistant")
+                                .map(item => (item.role === "user" ? "用户" : "助手") + "：" + item.content).join("\n").slice(-12000) })}>
+                              保存为技能
+                            </button>
                           </div>
                         )}
                       </div>
@@ -740,15 +796,20 @@ export function AssistantPage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                sendMessage(input);
+                if (!skills.consume()) sendMessage(input);
               }}
-              className="rounded-2xl border border-border bg-surface shadow-[0_2px_12px_rgba(0,0,0,0.04)] focus-within:border-border-strong"
+              className="relative rounded-2xl border border-border bg-surface shadow-[0_2px_12px_rgba(0,0,0,0.04)] focus-within:border-border-strong"
             >
+              {skills.panel}
               <textarea
+                ref={skills.textarea}
+                aria-controls={skills.open ? "skill-menu" : undefined}
+                aria-label="向 AI 助手提问"
                 rows={2}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => skills.onInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (skills.onKey(e)) return;
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
                     sendMessage(input);
@@ -813,6 +874,7 @@ export function AssistantPage() {
                     <Paperclip className="h-3.5 w-3.5" />
                     附加上下文
                   </button>
+                  {skills.controls}
                   {streaming && streamStatus && (
                     <span className="text-[11.5px] text-muted-foreground">
                       {streamStatus}
@@ -847,6 +909,9 @@ export function AssistantPage() {
           </div>
         </section>
       </div>
+      {skills.center && <SkillCenter items={skills.data} initial={skills.center}
+        onChoose={skills.choose} onClose={() => skills.setCenter(undefined)}
+        onUnavailable={id => { if (skills.selected?.id === id) skills.reset(); }} />}
     </AppShell>
   );
 }

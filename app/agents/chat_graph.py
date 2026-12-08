@@ -27,6 +27,7 @@ from app.db.models import DailyReport, Evidence, Research, Watch
 from app.integrations.mcp_client import McpError
 from app.rag.retriever import retrieve
 from app.services.competitors import history_items
+from app.skills.runtime import ROLE_POLICY
 
 CHAT_PROMPT = (
     "你是用户的资深电商运营搭档，像靠谱的同事面对面沟通一样回答问题：直接、清晰、说人话、有结论、给建议。\n\n"
@@ -169,6 +170,7 @@ def _taobao_sales_question(question: str) -> bool:
 
 
 class ChatState(TypedDict, total=False):
+    skill: dict | None
     message: str
     conversation_id: str
     user_id: str
@@ -429,10 +431,12 @@ class ChatGraph:
         if state.get("data_source") == "external" or self.sessions is None:
             return {"sources": []}
         with self.sessions() as db:
-            sources = retrieve(db, state["message"])
+            sources = [] if state.get("skill") else retrieve(db, state["message"])
             day = state.get("date")
             query = select(DailyReport).order_by(DailyReport.day.desc()).limit(1)
-            report = db.scalar(query.where(DailyReport.day == day) if day else query)
+            report = None if state.get("skill") and not day else db.scalar(
+                query.where(DailyReport.day == day) if day else query
+            )
             if report and report.data:
                 sources.append(
                     {
@@ -482,7 +486,11 @@ class ChatGraph:
             "sources": state.get("sources", []),
             "preferences": state.get("preferences", []),
         }
-        if state.get("memory_context"):
+        skill = state.get("skill")
+        if skill:
+            payload["skill"] = {key: skill[key] for key in ("role", "instructions")}
+            payload.pop("preferences", None)
+        if not skill and state.get("memory_context"):
             payload["memory_context"] = state["memory_context"]
         if state.get("data_source"):
             payload["data_source"] = (
@@ -494,7 +502,7 @@ class ChatGraph:
         complete = getattr(self.llm, "complete", None)
         tools, notices = (
             await load_chat_tools(self.sessions)
-            if complete and self.sessions is not None and not state.get("local_only")
+            if complete and self.sessions is not None and not state.get("local_only") and not skill
             else ({}, [])
         )
         _check_cancelled(state.get("cancel_event"))
@@ -507,7 +515,10 @@ class ChatGraph:
                     for name, description in LOCAL_TOOLS.items()
                 }
             )
-        if complete and self.sessions is not None and tools:
+        if skill:
+            tools = {name: tool for name, tool in tools.items()
+                     if name in skill["tools"] and name in LOCAL_TOOLS and tool.connection_id == 0}
+        elif complete and self.sessions is not None and tools:
             tools.update(
                 {
                     name: ChatTool(
@@ -561,6 +572,8 @@ class ChatGraph:
         ]
         addon = _build_mcp_system_addon(mcp_labels, notices)
         system_prompt = f"{CHAT_PROMPT}\n\n{addon}" if addon else CHAT_PROMPT
+        if skill:
+            system_prompt += ROLE_POLICY
 
         functions = [
             {
@@ -641,6 +654,10 @@ class ChatGraph:
             name = call["function"].get("name")
             raw_args = call["function"].get("arguments")
             tool = state["tool_bindings"].get(name) if isinstance(name, str) else None
+            if tool and state.get("skill") and (
+                tool.connection_id or name not in LOCAL_TOOLS or name not in state["skill"]["tools"]
+            ):
+                tool = None
             result_key = None
             parsed_args: dict[str, Any] = {}
             if tool and isinstance(raw_args, str):
@@ -759,6 +776,7 @@ class ChatGraph:
         }
         prompt = (
             CHAT_PROMPT
+            + (ROLE_POLICY if state.get("skill") else "")
             + "\n现在直接用自然、简洁的中文回复用户，先说结论，再给关键数据和最省心的下一步建议，不要输出任何工具标记或审计套话。"
         )
         messages = [

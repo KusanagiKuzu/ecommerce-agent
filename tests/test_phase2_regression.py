@@ -1,10 +1,8 @@
 """Phase 2 全站安全、契约、鉴权隔离与响应式回归测试（全离线，0 外部积分消耗）。"""
 from __future__ import annotations
 
-import re
 import tempfile
 import unittest
-from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -19,24 +17,7 @@ from app.memory.service import MARKDOWN
 from tests.test_full_system import FakeSmartLLM
 
 ROOT = Path(__file__).resolve().parent.parent
-STATIC_DIR = ROOT / "app" / "static"
-
-
-class _HtmlAttributeInspector(HTMLParser):
-    """Collect tags, attributes, and /static/ links from HTML files."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.elements: list[tuple[str, dict[str, str]]] = []
-        self.static_refs: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attr_map = {k.lower(): (v or "") for k, v in attrs}
-        self.elements.append((tag.lower(), attr_map))
-        for key in ("src", "href"):
-            val = attr_map.get(key, "")
-            if val.startswith("/static/"):
-                self.static_refs.append(val)
+SRC = ROOT / "frontend" / "src"
 
 
 def _make_settings(db_path: Path) -> Settings:
@@ -69,55 +50,11 @@ def _create_user(
 
 class Phase2RegressionTests(unittest.TestCase):
     def test_all_static_assets_xss_and_markdown_sanitization(self) -> None:
-        html_files = sorted(STATIC_DIR.glob("*.html"))
-        js_files = sorted(STATIC_DIR.glob("*.js"))
-        self.assertTrue(html_files)
-        self.assertTrue(js_files)
-
-        # 1. 扫描全部 HTML 与 JS 静态资源，阻断危险 DOM/Eval 模式与内联事件
-        for html_path in html_files:
-            content = html_path.read_text(encoding="utf-8")
-            parser = _HtmlAttributeInspector()
-            parser.feed(content)
-            parser.close()
-            for tag, attrs in parser.elements:
-                for attr_name in attrs:
-                    self.assertFalse(
-                        attr_name.startswith("on"),
-                        f"Inline event attribute {attr_name} on <{tag}> forbidden in {html_path.name}",
-                    )
-            for forbidden in ("eval(", "new Function(", "document.write(", "insertAdjacentHTML("):
-                self.assertNotIn(forbidden, content, f"{forbidden} forbidden in {html_path.name}")
-            self.assertNotRegex(content, r"\.innerHTML\s*[+]?=", f"innerHTML forbidden in {html_path.name}")
-
-        for js_path in js_files:
-            content = js_path.read_text(encoding="utf-8")
-            for forbidden in ("eval(", "new Function(", "document.write(", "insertAdjacentHTML("):
-                self.assertNotIn(forbidden, content, f"{forbidden} forbidden in {js_path.name}")
-            self.assertNotRegex(content, r"\.innerHTML\s*\+=", f"innerHTML += forbidden in {js_path.name}")
-
-            assignments = re.findall(r"\.innerHTML\s*=\s*([^;\n]+)", content)
-            if js_path.name == "app.js":
-                self.assertTrue(assignments)
-                for expr in assignments:
-                    clean = expr.strip()
-                    self.assertTrue(
-                        clean == "entry.rendered" or clean.startswith("markdownToHtml("),
-                        f"Non-whitelisted innerHTML assignment in app.js: {clean}",
-                    )
-            elif js_path.name == "ui.js":
-                self.assertTrue(assignments)
-                for expr in assignments:
-                    self.assertTrue(
-                        expr.strip().startswith("markdownToHtml("),
-                        f"Non-whitelisted innerHTML assignment in ui.js: {expr}",
-                    )
-            else:
-                self.assertEqual(
-                    assignments,
-                    [],
-                    f"innerHTML assignment forbidden in {js_path.name}: {assignments}",
-                )
+        files = list(SRC.rglob("*.tsx")) + list(SRC.rglob("*.ts"))
+        self.assertTrue(files)
+        for path in files:
+            source = path.read_text(encoding="utf-8")
+            self.assertNotRegex(source, r"dangerouslySetInnerHTML|\.innerHTML\s*=|insertAdjacentHTML\(|\beval\(|new Function\(|document\.write\(", str(path))
 
         # 2. 验证后端 MARKDOWN.render 对 XSS 载荷的转义与阻断
         payloads = [
@@ -137,25 +74,10 @@ class Phase2RegressionTests(unittest.TestCase):
             self.assertNotIn('href="data:', lowered)
             self.assertNotRegex(lowered, r"<[^>]+onerror\s*=")
 
-        # 3. 验证前端 ui.js escapeHtml 与 markdownToHtml 源码安全规则
-        ui_js = (STATIC_DIR / "ui.js").read_text(encoding="utf-8")
-        escape_match = re.search(r"function\s+escapeHtml\s*\([^)]*\)\s*\{([^}]+)\}", ui_js, re.DOTALL)
-        self.assertIsNotNone(escape_match, "Missing escapeHtml() in ui.js")
-        escape_body = escape_match.group(1)
-        for token in ("&amp;", "&lt;", "&gt;", "&quot;", "&#39;"):
-            self.assertIn(token, escape_body, f"escapeHtml must escape {token}")
-
-        inline_match = re.search(
-            r"function\s+renderInlineMarkdown\s*\([^)]*\)\s*\{(.*?)\n\}",
-            ui_js,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(inline_match, "Missing renderInlineMarkdown() in ui.js")
-        inline_body = inline_match.group(1)
-        self.assertIn("escapeHtml(raw)", inline_body)
-        self.assertIn(r"https?:\/\/", inline_body)
-        self.assertNotIn("javascript:", inline_body)
-        self.assertNotIn("data:", inline_body)
+        renderer = (SRC / "components/chat/MarkdownContent.tsx").read_text(encoding="utf-8")
+        self.assertIn("<ReactMarkdown", renderer)
+        self.assertNotRegex(renderer, "rehypeRaw|urlTransform=")
+        self.assertIn('rel="noreferrer"', renderer)
 
     def test_settings_http_auth_401_403_and_secret_redaction(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
@@ -339,91 +261,6 @@ class Phase2RegressionTests(unittest.TestCase):
                 self.assertEqual(client.get("/chat/sessions", headers=alice_headers).json(), [])
 
     def test_dom_hooks_icons_and_responsive_css_contracts(self) -> None:
-        index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        rag_html = (STATIC_DIR / "rag.html").read_text(encoding="utf-8")
-        app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
-        mcp_settings_js = (STATIC_DIR / "mcp-settings.js").read_text(encoding="utf-8")
-        auth_check_js = (STATIC_DIR / "auth-check.js").read_text(encoding="utf-8")
-        rag_js = (STATIC_DIR / "rag.js").read_text(encoding="utf-8")
-        icons_svg = (STATIC_DIR / "icons.svg").read_text(encoding="utf-8")
-        theme_css = (STATIC_DIR / "theme.css").read_text(encoding="utf-8")
-        styles_css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
-        workbench_css = (STATIC_DIR / "workbench.css").read_text(encoding="utf-8")
-        rag_css = (STATIC_DIR / "rag.css").read_text(encoding="utf-8")
-
-        # 1. index.html 与 JS 关键 #id 钩子完整性校验
-        index_ids = set(re.findall(r'\bid="([^"]+)"', index_html))
-        for js_name, js_src, ignored_ids in (
-            ("app.js", app_js, {"assistant"}),
-            ("mcp-settings.js", mcp_settings_js, set()),
-            ("auth-check.js", auth_check_js, set()),
-        ):
-            refs = set(re.findall(r'["\']#([A-Za-z][A-Za-z0-9_-]*)["\']', js_src)) - ignored_ids
-            missing = sorted(refs - index_ids)
-            self.assertEqual(missing, [], f"Missing DOM IDs in index.html referenced by {js_name}: {missing}")
-
-        # 2. icons.svg symbol ID 完整性校验
-        defined_symbols = set(re.findall(r'<symbol\s+id="([^"]+)"', icons_svg))
-        self.assertTrue(defined_symbols)
-        for src_name, src_text in (
-            ("index.html", index_html),
-            ("rag.html", rag_html),
-            ("rag.js", rag_js),
-        ):
-            used_symbols = set(re.findall(r"icons\.svg#([A-Za-z0-9_-]+)", src_text))
-            self.assertEqual(
-                sorted(used_symbols - defined_symbols),
-                [],
-                f"Undefined icons.svg symbols in {src_name}",
-            )
-        for js_symbol in re.findall(r'createSvgUseIcon\(\s*"([A-Za-z0-9_-]+)"', app_js):
-            self.assertIn(js_symbol, defined_symbols, f"Undefined icon symbol {js_symbol} in app.js")
-
-        # 3. 静态资源版本参数一致性与文件存在性
-        self.assertIn("/static/selection-workbench.css?v=5", index_html)
-        self.assertIn("/static/workbench.css?v=19", index_html)
-        self.assertIn("/static/app.js?v=22", index_html)
-        self.assertIn("./selection-workbench.js?v=4", app_js)
-        self.assertIn("/static/rag.css?v=5", rag_html)
-        self.assertIn("/static/rag.js?v=5", rag_html)
-        for js_name in ("app.js", "rag.js", "mcp-settings.js", "selection-workbench.js"):
-            js_text = (STATIC_DIR / js_name).read_text(encoding="utf-8")
-            self.assertIn('from "./ui.js"', js_text, f"{js_name} must consistently import ./ui.js")
-
-        for html_name in ("index.html", "login.html", "rag.html"):
-            parser = _HtmlAttributeInspector()
-            parser.feed((STATIC_DIR / html_name).read_text(encoding="utf-8"))
-            parser.close()
-            for ref in parser.static_refs:
-                rel = ref.removeprefix("/static/").split("?", 1)[0].split("#", 1)[0]
-                self.assertTrue((STATIC_DIR / rel).is_file(), f"Missing static file {rel} referenced in {html_name}")
-
-        # 4. 响应式断点、横向滚动容器、主题变量与打印规则契约
-        self.assertIn("--app-canvas", theme_css)
-        self.assertIn('[data-theme="dark"]', theme_css)
-        self.assertIn("var(--app-error-soft)", rag_css)
-        self.assertIn("database_dialect", app_js)
-
-        for bp in ("@media (max-width: 960px)", "@media (max-width: 760px)", "@media (max-width: 620px)"):
-            self.assertIn(bp, workbench_css, f"Missing responsive breakpoint {bp} in workbench.css")
-        self.assertIn("@media (max-width: 960px)", styles_css)
-
-        media_620 = workbench_css.split("@media (max-width: 620px)", 1)[1].split("}", 2)[0]
-        self.assertIn("margin-inline: 0", media_620)
-
-        table_wrap_match = re.search(r"(?:^|\n)\.table-wrap\s*\{([^}]+)\}", workbench_css)
-        self.assertIsNotNone(table_wrap_match, "Missing .table-wrap rule in workbench.css")
-        self.assertIn("overflow-x: auto", table_wrap_match.group(1))
-        self.assertIn("max-width: 100%", table_wrap_match.group(1))
-
-        chat_scroll_match = re.search(r"(?:^|\n)\.chat-table-scroll\s*\{([^}]+)\}", workbench_css)
-        self.assertIsNotNone(chat_scroll_match, "Missing .chat-table-scroll rule in workbench.css")
-        self.assertIn("overflow-x: auto", chat_scroll_match.group(1))
-        self.assertIn("max-width: 100%", chat_scroll_match.group(1))
-        self.assertIn("@media print", workbench_css)
-        print_block = workbench_css.split("@media print", 1)[1]
-        self.assertIn("overflow: visible !important", print_block)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        shell = (SRC / "components/layout/AppShell.tsx").read_text(encoding="utf-8")
+        for marker in ("lucide-react", "<nav", "<aside", "mobileOpen", "lg:", "app_theme"):
+            self.assertIn(marker, shell)

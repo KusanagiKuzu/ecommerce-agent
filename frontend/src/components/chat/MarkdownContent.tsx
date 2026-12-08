@@ -3,14 +3,16 @@ import remarkGfm from "remark-gfm";
 
 interface MarkdownContentProps {
   content: string;
+  blockRemoteImages?: boolean;
 }
 
-export function MarkdownContent({ content }: MarkdownContentProps) {
+export function MarkdownContent({ content, blockRemoteImages }: MarkdownContentProps) {
   return (
     <div className="markdown-body text-[14px] leading-[1.75] text-foreground break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          img: blockRemoteImages ? ({ alt }) => <span>{alt || "外部图片"}</span> : undefined,
           h1: ({ children }) => (
             <h1 className="mt-5 mb-2.5 text-lg font-semibold tracking-tight text-foreground first:mt-0">
               {children}

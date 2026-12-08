@@ -1,4 +1,5 @@
 import { apiFetch, downloadWithAuth, getToken } from "./client";
+import type { SkillTrace } from "./skills";
 
 export interface ChatSession {
   conversation_id: string;
@@ -8,6 +9,7 @@ export interface ChatSession {
 }
 
 export interface ChatMessage {
+  skill?: SkillTrace;
   id?: number;
   role: "user" | "assistant" | "system";
   content: string;
@@ -160,6 +162,7 @@ export const aiWorkspaceApi = {
       id: typeof m.id === "number" ? m.id : undefined,
       role: (m.role === "user" || m.role === "assistant" || m.role === "system" ? m.role : "assistant") as ChatMessage["role"],
       content: String(m.content ?? m.answer ?? m.text ?? ""),
+      skill: m.skill as SkillTrace | undefined,
       created_at: m.created_at ? String(m.created_at) : undefined,
     }));
   },
@@ -208,6 +211,8 @@ export const aiWorkspaceApi = {
     }),
   streamChat: async (
     payload: {
+      skill_mode?: "manual" | "auto" | "off";
+      skill_id?: string;
       message: string;
       conversation_id?: string | null;
       materials?: string;
@@ -216,6 +221,7 @@ export const aiWorkspaceApi = {
     },
     handlers: {
       onMeta?: (convId: string) => void;
+      onSkill?: (skill: SkillTrace) => void;
       onStatus?: (text: string) => void;
       onToken?: (delta: string) => void;
       onResult?: (data: Record<string, unknown>) => void;
@@ -264,6 +270,7 @@ export const aiWorkspaceApi = {
     let buffer = "";
 
     const dispatchBlock = (block: string) => {
+      if (signal?.aborted) return;
       let eventType = "message";
       const dataLines: string[] = [];
       for (const rawLine of block.split(/\r?\n/)) {
@@ -284,7 +291,9 @@ export const aiWorkspaceApi = {
       if (typeof parsed.conversation_id === "string") {
         handlers.onMeta?.(parsed.conversation_id);
       }
-      if (kind === "token" && typeof parsed.content === "string") {
+      if (kind === "skill" && parsed.skill) {
+        handlers.onSkill?.(parsed.skill as SkillTrace);
+      } else if (kind === "token" && typeof parsed.content === "string") {
         handlers.onToken?.(parsed.content);
       } else if (kind === "result") {
         handlers.onResult?.(parsed);

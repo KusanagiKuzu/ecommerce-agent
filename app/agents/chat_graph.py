@@ -8,6 +8,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, TypedDict
+from uuid import uuid4
 
 from langgraph.errors import NodeCancelledError
 from langgraph.graph import END, START, StateGraph
@@ -367,7 +368,7 @@ class ChatGraph:
                 {
                     "message": message,
                     "conversation_id": conversation_id,
-                    "request_key": f"{conversation_id}:{message}",
+                    "request_key": f"{conversation_id}:{uuid4().hex}",
                     "memory_context": memory_context,
                     "use_local_tools": True,
                     "stream_tokens": True,

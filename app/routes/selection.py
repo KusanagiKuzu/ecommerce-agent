@@ -236,6 +236,8 @@ def _friendly_source_error(err):
         return {"code": "rate_limited", "message": "外部数据源请求较频繁，请稍后再试"}
     if code == "data_executor_execution_failed" or status == 503:
         return {"code": "service_unavailable", "message": "该平台的数据查询节点当前维护中，建议先切换「天猫」或「抖音」查询"}
+    if "idempotency" in code or "幂等" in str(err.get("message") or ""):
+        return {"code": code or "idempotency_in_progress", "message": "相同条件的查询正在处理中，请稍候几秒再试"}
     return err
 
 
@@ -341,7 +343,13 @@ async def query_source(
     db.commit()
     if item.result is not None and not item.result.get("error"):
         return _source_ack(item, item.result, cached=True)
-    run_key = uuid4().hex if item.result and item.result.get("error") else key
+    # 每次真正发起外部查询均使用新的外部执行键，避免移除/重试同一条件时与上游旧幂等锁冲突
+    run_key = uuid4().hex
+    params = {**params, "run_key": run_key}
+    begin_immediate(db)
+    db.refresh(item)
+    item.request = params
+    db.commit()
     if body.kind == "detail":
         provider, result, used_op = await run_detail_with_escalation(
             providers,
@@ -585,7 +593,7 @@ async def approve_source(
             updated = await provider.run(
                 params["operation"],
                 params["input"],
-                key,
+                params.get("run_key") or key,
                 credits,
                 digest,
                 pages=params.get("pages"),

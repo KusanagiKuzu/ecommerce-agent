@@ -139,6 +139,88 @@ export function platformLabel(key: string): string {
   return PLATFORM_LABELS[key] || key;
 }
 
+export function summarizeSourceResult(source: Record<string, unknown>): {
+  hasData: boolean;
+  summaryText: string | null;
+} {
+  const kind = String(source.kind ?? "");
+  const data = source.data as Record<string, unknown> | unknown[] | undefined;
+  if (!data) return { hasData: false, summaryText: null };
+
+  if (kind === "social" && !Array.isArray(data)) {
+    const posts = Array.isArray(data.posts) ? (data.posts as Array<Record<string, unknown>>) : [];
+    const sampleCount = Number(data.sample_posts) || posts.length;
+    if (sampleCount > 0) {
+      const commentCount = posts.reduce((acc, p) => {
+        return acc + (Array.isArray(p.comment_items) ? p.comment_items.length : 0);
+      }, 0);
+      return {
+        hasData: true,
+        summaryText:
+          commentCount > 0
+            ? `返回 ${sampleCount} 条讨论样本（含 ${commentCount} 条评论）`
+            : `返回 ${sampleCount} 条讨论样本`,
+      };
+    }
+    return { hasData: false, summaryText: null };
+  }
+
+  if (kind === "categories" && Array.isArray(data)) {
+    return data.length > 0
+      ? { hasData: true, summaryText: `返回 ${data.length} 个候选类目` }
+      : { hasData: false, summaryText: null };
+  }
+
+  if (kind === "monthly" && !Array.isArray(data)) {
+    const points = Array.isArray(data.points) ? data.points : [];
+    return points.length > 0
+      ? { hasData: true, summaryText: `返回 ${points.length} 个月销量趋势` }
+      : { hasData: false, summaryText: null };
+  }
+
+  if (kind === "ranking" && !Array.isArray(data)) {
+    const items = Array.isArray(data.items) ? data.items : [];
+    return items.length > 0
+      ? { hasData: true, summaryText: `返回 ${items.length} 条热销商品` }
+      : { hasData: false, summaryText: null };
+  }
+
+  if (kind === "detail" && !Array.isArray(data)) {
+    const keys = Object.keys(data);
+    return keys.length > 0
+      ? { hasData: true, summaryText: `已获取商品详情（${keys.length} 项信息）` }
+      : { hasData: false, summaryText: null };
+  }
+
+  if (kind === "reviews" && Array.isArray(data)) {
+    return data.length > 0
+      ? { hasData: true, summaryText: `返回 ${data.length} 条买家评价` }
+      : { hasData: false, summaryText: null };
+  }
+
+  if (kind === "mcp") {
+    if (Array.isArray(data)) {
+      return data.length > 0
+        ? { hasData: true, summaryText: `返回 ${data.length} 条内容` }
+        : { hasData: false, summaryText: null };
+    }
+    if (typeof data === "object") {
+      for (const k of ["items", "rows", "results", "list", "data"]) {
+        const arr = (data as Record<string, unknown>)[k];
+        if (Array.isArray(arr) && arr.length > 0) {
+          return { hasData: true, summaryText: `返回 ${arr.length} 条内容` };
+        }
+      }
+      const keys = Object.keys(data);
+      return keys.length > 0
+        ? { hasData: true, summaryText: `返回 ${keys.length} 项结果字段` }
+        : { hasData: false, summaryText: null };
+    }
+  }
+
+  return { hasData: false, summaryText: null };
+}
+
 export function friendlyToolName(name: string, description = ""): string {
   const exact = TOOL_LABELS[name];
   if (exact) return exact[0];

@@ -39,6 +39,7 @@ import {
   friendlyToolDescription,
   friendlyToolName,
   platformLabel,
+  summarizeSourceResult,
   type PlatformKey,
   type QueryKind,
 } from "@/components/research/ResearchSourceViews";
@@ -1290,26 +1291,30 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                         const srcErr = source.error as
                           | { code?: string; message?: string }
                           | undefined;
-                        const srcCompletion = source.completion as
-                          | { kind?: string }
-                          | undefined;
+                        const { hasData, summaryText } = summarizeSourceResult(source);
 
                         const cardTitle =
                           source.kind === "mcp"
                             ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
                             : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`;
-                        const refText = source.ref ? ` · ${String(source.ref)}` : "";
-                        const metaParts = [
-                          task.state ? PHASE_LABELS[task.state] || task.state : null,
-                          srcMeta.data_through
-                            ? `数据截至 ${String(srcMeta.data_through)}`
-                            : null,
-                          srcCompletion?.kind ? `结果 ${srcCompletion.kind}` : null,
-                        ].filter(Boolean);
-
                         const isPendingTask =
                           task.has_task &&
                           !["finished", "cancelled"].includes(String(task.state ?? ""));
+
+                        const metaParts = [
+                          task.state ? PHASE_LABELS[task.state] || task.state : null,
+                          summaryText ||
+                            (!isPendingTask && !srcErr && task.state === "finished"
+                              ? "暂无匹配数据"
+                              : null),
+                          srcMeta.data_through
+                            ? `数据截至 ${String(srcMeta.data_through)}`
+                            : null,
+                        ].filter(Boolean);
+
+                        const showError =
+                          Boolean(srcErr) &&
+                          (!hasData || (srcErr?.code === "cap_exceeded" && task.can_approve));
 
                         return (
                           <article
@@ -1320,9 +1325,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                               <div className="min-w-0">
                                 <h3 className="text-sm font-semibold text-foreground">
                                   {cardTitle}
-                                  <span className="font-mono font-normal text-muted-foreground">
-                                    {refText}
-                                  </span>
                                 </h3>
                                 {metaParts.length > 0 && (
                                   <p className="mt-0.5 text-xs text-muted-foreground">
@@ -1380,7 +1382,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                               </div>
                             </div>
 
-                            {srcErr && (
+                            {showError && srcErr && (
                               <p
                                 className={cn(
                                   "text-xs",
@@ -1479,10 +1481,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
               <DialogHeader>
                 <div className="flex items-center justify-between gap-3 pr-6">
                   <div>
-                    <DialogTitle>
-                      {dialogTitle}
-                      {source.ref ? ` · ${String(source.ref)}` : ""}
-                    </DialogTitle>
+                    <DialogTitle>{dialogTitle}</DialogTitle>
                     <DialogDescription>
                       采集结果明细（点击下方操作可直接联动回填到查询条件）
                     </DialogDescription>

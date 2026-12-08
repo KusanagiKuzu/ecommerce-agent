@@ -251,7 +251,7 @@ export function CrossPlatformCompareTable({
 
   return (
     <div className="border-b border-border-subtle pb-6">
-      <h3 className="mb-3 text-[13px] font-semibold text-foreground">跨平台月度对比</h3>
+      <h3 className="mb-3 text-sm font-semibold text-foreground">跨平台月度对比</h3>
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-xs">
           <thead>
@@ -316,7 +316,7 @@ export function ResearchSourceDataView({
       : typeof data === "object" && Object.keys(data).length > 0;
     if (!hasContent) return null;
     return (
-      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-xs leading-relaxed text-foreground">
         {Array.isArray(data) ? data.join("\n\n") : JSON.stringify(data, null, 2)}
       </pre>
     );
@@ -486,7 +486,7 @@ export function ResearchSourceDataView({
                         <tr key={idx} className="align-top">
                           <td className="py-2.5 pr-4 space-y-1.5">
                             <div className="flex items-start gap-1.5">
-                              <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+                              <span className="shrink-0 rounded bg-surface-subtle px-1.5 py-0.5 text-[12.5px] font-medium text-muted-foreground">
                                 帖子
                               </span>
                               <span className="font-medium text-foreground">
@@ -501,8 +501,8 @@ export function ResearchSourceDataView({
                             {comments.length > 0 && (
                               <div className="space-y-1 border-l-2 border-border-subtle pl-2.5">
                                 {comments.map((c, ci) => (
-                                  <div key={ci} className="text-[11.5px] text-foreground-secondary">
-                                    <span className="mr-1.5 rounded bg-surface-subtle px-1 py-0.5 text-[10px] text-muted-foreground">
+                                  <div key={ci} className="text-xs text-foreground-secondary">
+                                    <span className="mr-1.5 rounded bg-surface-subtle px-1 py-0.5 text-[12.5px] text-muted-foreground">
                                       评论
                                     </span>
                                     {c.author ? `${String(c.author)}：` : ""}
@@ -665,7 +665,7 @@ export function ResearchSourceDataView({
 
   if (kind === "detail" && !Array.isArray(data) && Object.keys(data).length > 0) {
     return (
-      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-xs leading-relaxed text-foreground">
         {JSON.stringify(data, null, 2)}
       </pre>
     );

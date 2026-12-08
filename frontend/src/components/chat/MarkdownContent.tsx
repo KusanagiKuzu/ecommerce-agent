@@ -7,22 +7,22 @@ interface MarkdownContentProps {
 
 export function MarkdownContent({ content }: MarkdownContentProps) {
   return (
-    <div className="markdown-body text-[14px] leading-[1.75] text-foreground break-words">
+    <div className="markdown-body text-[15px] leading-[1.8] text-foreground break-words">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
           h1: ({ children }) => (
-            <h1 className="mt-5 mb-2.5 text-lg font-semibold tracking-tight text-foreground first:mt-0">
+            <h1 className="mt-5 mb-2.5 text-xl font-semibold tracking-tight text-foreground first:mt-0">
               {children}
             </h1>
           ),
           h2: ({ children }) => (
-            <h2 className="mt-5 mb-2 text-[15.5px] font-semibold tracking-tight text-foreground first:mt-0">
+            <h2 className="mt-5 mb-2 text-[17px] font-semibold tracking-tight text-foreground first:mt-0">
               {children}
             </h2>
           ),
           h3: ({ children }) => (
-            <h3 className="mt-4 mb-1.5 text-[14.5px] font-semibold text-foreground first:mt-0">
+            <h3 className="mt-4 mb-1.5 text-[15.5px] font-semibold text-foreground first:mt-0">
               {children}
             </h3>
           ),
@@ -60,7 +60,7 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
             if (isBlock) {
               return (
                 <code
-                  className="block overflow-x-auto rounded-lg border border-border-subtle bg-surface-subtle p-3.5 font-mono text-[12.5px] leading-relaxed text-foreground"
+                  className="block overflow-x-auto rounded-lg border border-border-subtle bg-surface-subtle p-3.5 font-mono text-sm leading-relaxed text-foreground"
                   {...props}
                 >
                   {children}
@@ -69,7 +69,7 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
             }
             return (
               <code
-                className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-[12.5px] text-foreground"
+                className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono text-sm text-foreground"
                 {...props}
               >
                 {children}
@@ -79,7 +79,7 @@ export function MarkdownContent({ content }: MarkdownContentProps) {
           pre: ({ children }) => <pre className="my-3 overflow-x-auto">{children}</pre>,
           table: ({ children }) => (
             <div className="my-3.5 overflow-x-auto rounded-lg border border-border">
-              <table className="w-full border-collapse text-[13px] tabular-nums">
+              <table className="w-full border-collapse text-sm tabular-nums">
                 {children}
               </table>
             </div>

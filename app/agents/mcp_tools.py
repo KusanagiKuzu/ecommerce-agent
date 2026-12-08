@@ -33,6 +33,7 @@ from app.integrations.kleardata import (
     native_records,
     normalize_cache_params,
     records,
+    run_with_failover,
     supports_market_tools,
 )
 from app.integrations.mcp_client import (
@@ -42,6 +43,7 @@ from app.integrations.mcp_client import (
     ensure_stdio_tool_allowed,
     is_stdio_tool_allowed,
     listed_tools,
+    market_connections,
     tool_object,
 )
 
@@ -939,6 +941,9 @@ async def execute_chat_tool(
             raise McpError("MCP 连接配置已变更，请重新发送问题")
         if connection.transport == "stdio":
             ensure_stdio_tool_allowed(tool.name)
+        backup_connections = [
+            conn for conn in market_connections(db) if conn.id != connection.id
+        ]
 
     if tool.market_query:
         zero_budget = quote_only or inferred_scope
@@ -1112,7 +1117,11 @@ async def execute_chat_tool(
                     sort_keys=True,
                 )
                 key = hashlib.sha256(identity.encode()).hexdigest()
-                data = await KlearData(connection).run(
+                klear_providers = [KlearData(connection)] + [
+                    KlearData(conn) for conn in backup_connections
+                ]
+                active_klear, data = await run_with_failover(
+                    klear_providers,
                     operation,
                     inputs,
                     key,
@@ -1173,7 +1182,7 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
-                        fallback_data = await KlearData(connection).run(
+                        fallback_data = await active_klear.run(
                             operation,
                             fallback_inputs,
                             fallback_key,
@@ -1228,7 +1237,7 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
-                        klear = KlearData(connection)
+                        klear = active_klear
                         product_data = await klear.run(
                             "search_products",
                             product_inputs,

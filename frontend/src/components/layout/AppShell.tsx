@@ -171,17 +171,17 @@ export function AppShell({
       <aside
         className={cn(
           "no-print fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col border-r border-border-subtle bg-sidebar transition-all duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0",
-          sidebarCollapsed ? "lg:w-[58px]" : "w-[220px]",
-          mobileOpen ? "translate-x-0 w-[220px]" : "-translate-x-full",
+          sidebarCollapsed ? "lg:w-[64px]" : "w-[252px]",
+          mobileOpen ? "translate-x-0 w-[252px]" : "-translate-x-full",
         )}
       >
-        <div className={cn("flex h-14 items-center px-3", sidebarCollapsed ? "justify-center" : "justify-between px-4")}>
+        <div className={cn("flex h-15 items-center px-3", sidebarCollapsed ? "justify-center" : "justify-between px-4")}>
           <NavLink
             to="/"
-            className="flex items-center gap-2.5 text-[14px] font-semibold tracking-tight text-foreground"
+            className="flex items-center gap-2.5 text-[15.5px] font-semibold tracking-tight text-foreground"
             title="电商运营台"
           >
-            <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary text-[11px] font-bold text-primary-foreground">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md bg-primary text-xs font-bold text-primary-foreground">
               E
             </span>
             {!sidebarCollapsed && <span>电商运营台</span>}
@@ -209,11 +209,11 @@ export function AppShell({
           {NAV_GROUPS.map((group, gi) => (
             <div key={gi}>
               {group.title && !sidebarCollapsed && (
-                <div className="mb-1 px-2.5 text-[11px] font-medium text-muted-foreground/80">
+                <div className="mb-1.5 px-2.5 text-xs font-medium text-muted-foreground/80">
                   {group.title}
                 </div>
               )}
-              <div className="space-y-0.5">
+              <div className="space-y-1">
                 {group.items.map((item) => {
                   const Icon = item.icon;
                   return (
@@ -225,8 +225,8 @@ export function AppShell({
                       onClick={() => setMobileOpen(false)}
                       className={({ isActive }) =>
                         cn(
-                          "group flex items-center rounded-lg py-1.5 text-[13px] transition-colors",
-                          sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
+                          "group flex items-center rounded-lg py-2 text-base transition-colors",
+                          sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-3",
                           isActive
                             ? "bg-border/60 font-medium text-foreground"
                             : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -237,7 +237,7 @@ export function AppShell({
                         <>
                           <Icon
                             className={cn(
-                              "h-[15px] w-[15px] shrink-0 stroke-[1.75]",
+                              "h-4 w-4 shrink-0 stroke-[1.75]",
                               isActive
                                 ? "text-foreground"
                                 : "text-muted-foreground/80 group-hover:text-foreground",
@@ -256,8 +256,8 @@ export function AppShell({
                     onClick={() => setMobileOpen(false)}
                     className={({ isActive }) =>
                       cn(
-                        "group flex items-center rounded-lg py-1.5 text-[13px] transition-colors",
-                        sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-2.5",
+                        "group flex items-center rounded-lg py-2 text-base transition-colors",
+                        sidebarCollapsed ? "justify-center px-0" : "gap-2.5 px-3",
                         isActive
                           ? "bg-border/60 font-medium text-foreground"
                           : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
@@ -268,7 +268,7 @@ export function AppShell({
                       <>
                         <Users
                           className={cn(
-                            "h-[15px] w-[15px] shrink-0 stroke-[1.75]",
+                            "h-4 w-4 shrink-0 stroke-[1.75]",
                             isActive
                               ? "text-foreground"
                               : "text-muted-foreground/80 group-hover:text-foreground",
@@ -306,7 +306,7 @@ export function AppShell({
             </div>
           ) : (
             <div className="flex items-center justify-between px-1.5">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
                 <span
                   className={cn(
                     "h-1.5 w-1.5 rounded-full",
@@ -336,12 +336,12 @@ export function AppShell({
                   sidebarCollapsed ? "justify-center px-0" : "gap-2 px-1.5",
                 )}
               >
-                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-border text-[11px] font-semibold text-foreground">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-border text-xs font-semibold text-foreground">
                   {avatarChar}
                 </span>
                 {!sidebarCollapsed && (
                   <>
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-foreground-secondary">
+                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground-secondary">
                       {user?.display_name || "系统管理员"}
                     </span>
                     <ChevronDown className="h-3 w-3 text-muted-foreground" />
@@ -361,7 +361,7 @@ export function AppShell({
                     setPwdMsg(null);
                     setPwdOpen(true);
                   }}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] text-foreground-secondary outline-none hover:bg-surface-hover hover:text-foreground"
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-sm text-foreground-secondary outline-none hover:bg-surface-hover hover:text-foreground"
                 >
                   <KeyRound className="h-3.5 w-3.5" />
                   修改密码
@@ -369,7 +369,7 @@ export function AppShell({
                 <DropdownMenu.Separator className="my-1 h-px bg-border-subtle" />
                 <DropdownMenu.Item
                   onSelect={handleLogout}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-[12.5px] text-danger outline-none hover:bg-danger-soft"
+                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-sm text-danger outline-none hover:bg-danger-soft"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   退出登录
@@ -382,7 +382,7 @@ export function AppShell({
 
       {/* Pure open white main canvas */}
       <div className="flex min-w-0 flex-1 flex-col bg-canvas">
-        <header className="no-print sticky top-0 z-20 flex h-14 items-center justify-between gap-4 border-b border-border-subtle bg-canvas/90 px-7 backdrop-blur-md">
+        <header className="no-print sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-border-subtle bg-canvas/90 px-6 xl:px-8 backdrop-blur-md">
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
@@ -390,21 +390,21 @@ export function AppShell({
               className="rounded-md p-1.5 text-muted-foreground hover:bg-surface-hover lg:hidden"
               aria-label="打开菜单"
             >
-              <Menu className="h-4 w-4" />
+              <Menu className="h-5 w-5" />
             </button>
-            <h1 className="truncate text-[16px] font-semibold tracking-tight text-foreground">
+            <h1 className="truncate text-[20px] font-semibold tracking-tight text-foreground">
               {title}
             </h1>
           </div>
           {headerRight && (
-            <div className="flex shrink-0 items-center gap-2">{headerRight}</div>
+            <div className="flex shrink-0 flex-wrap items-center gap-2.5">{headerRight}</div>
           )}
         </header>
 
         <main
           className={cn(
             "w-full flex-1",
-            fullBleed ? "min-h-0 p-0" : "mx-auto max-w-[1360px] px-7 py-6",
+            fullBleed ? "min-h-0 p-0" : "mx-auto max-w-[1680px] px-6 py-6 xl:px-8",
           )}
         >
           {children}

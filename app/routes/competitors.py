@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
@@ -19,7 +19,11 @@ from app.integrations.kleardata import (
     approval_digest,
     approval_requested,
     approval_upper_bound,
+    is_failover_error,
     market_provider,
+    market_providers,
+    run_detail_with_escalation,
+    run_with_failover,
 )
 from app.integrations.market_platforms import load_market_platforms
 from app.integrations.mcp_client import McpError
@@ -66,6 +70,8 @@ def watch_payload(row):
     last_error = row.last_error
     if last_error == "服务未提供可保存的竞品字段":
         last_error = "服务未提供可保存的商品字段"
+    elif last_error == "insufficient_credits":
+        last_error = "外部数据源可用额度不足（已支持自动切换备用连接，请点击立即采集）"
     return {
         "id": row.id,
         "name": row.name,
@@ -134,6 +140,8 @@ async def _create_watch_search(db, body, search_id):
             )
         except McpError:
             continue
+        if is_failover_error(quote):
+            continue
         meta = quote.get("meta") or {}
         credits = (
             approval_upper_bound(quote)
@@ -181,6 +189,9 @@ async def _run_watch_search(db, search, *, read_only=False):
     if not task_ref and read_only:
         raise HTTPException(409, "商品搜索尚未启动。")
     provider = market_provider(db, search.connection)
+    backup_providers = [
+        p for p in market_providers(db) if p.reference != provider.reference
+    ]
     key = (
         f"watch-search-{search.id}"
         if "platform" in reference
@@ -198,6 +209,14 @@ async def _run_watch_search(db, search, *, read_only=False):
         result = await provider.run(
             operation, inputs, key, credits=credits, digest=approval_digest(quote)
         )
+        if is_failover_error(result) and backup_providers:
+            provider, result = await run_with_failover(
+                backup_providers,
+                operation,
+                inputs,
+                uuid4().hex,
+                credits=credits,
+            )
         if quote and approval_requested(result):
             ref = result.get("task_ref") or quote.get("task_ref")
             renewed = await (
@@ -318,6 +337,15 @@ def update_watch(watch_id: int, body: WatchUpdate, db=Depends(get_db)):
     return watch_payload(row)
 
 
+@router.delete("/{watch_id}", status_code=204)
+def delete_watch(watch_id: int, db=Depends(get_db)):
+    begin_immediate(db)
+    row = _get_watch(db, watch_id)
+    db.execute(delete(WatchSnapshot).where(WatchSnapshot.watch_id == row.id))
+    db.delete(row)
+    db.commit()
+
+
 @router.get("/{watch_id}/history")
 def watch_history(watch_id: int, db=Depends(get_db)):
     row = _get_watch(db, watch_id)
@@ -333,25 +361,18 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     operation = DETAIL_OPERATIONS.get(row.platform)
     if not operation:
         raise HTTPException(422, f"暂不支持手动采集该平台商品：{row.platform}")
-    provider = market_provider(db)
+    providers = market_providers(db)
     product_id = row.product_id
+    platform = row.platform
     db.commit()
 
     key = uuid4().hex
-    payload = await provider.run(
-        operation,
-        {"item_id": product_id},
+    provider, payload, _used_op = await run_detail_with_escalation(
+        providers,
+        platform,
+        product_id,
         key,
-        credits=MCP_QUERY_CREDIT_LIMIT,
     )
-    for _ in range(5):
-        if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
-            await asyncio.sleep(2.5)
-            payload = await provider.refresh(payload)
-        else:
-            break
-    if payload.get("state") == "finished" and payload.get("task_ref") and "results" not in payload and "result_pages" not in payload:
-        payload = await provider.refresh(payload)
 
     error = payload.get("error") or payload.get("read_error")
     if approval_requested(payload):
@@ -359,16 +380,23 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     if isinstance(error, dict):
         code = str(error.get("code") or "").lower()
         if code == "insufficient_credits" or error.get("status") == 402:
-            raise HTTPException(502, "外部数据源当前可用额度不足，请检查账户状态。")
-        raise HTTPException(502, "外部数据源暂未返回该商品详情，请稍后重试。")
+            raise HTTPException(502, "所有已启用的外部数据源当前可用额度均不足，请检查账户状态。")
+        raise HTTPException(
+            502,
+            f"外部数据源暂未返回该商品详情（{error.get('message') or code or '上游失败'}），请稍后重试。",
+        )
     if error:
-        raise HTTPException(502, "外部数据源暂未返回该商品详情，请稍后重试。")
+        raise HTTPException(502, f"外部数据源暂未返回该商品详情（{error}），请稍后重试。")
     if payload.get("state") in {"queued", "running"}:
         raise HTTPException(202, "数据源仍在采集中，请稍等几秒后再次点击「立即采集」。")
 
     fields = detail_snapshot(payload)
     if not fields:
-        raise HTTPException(502, "数据源未返回可保存的商品字段，请稍后重试。")
+        comp_kind = (payload.get("completion") or {}).get("kind")
+        raise HTTPException(
+            502,
+            f"数据源未返回可保存的商品字段（状态：{payload.get('state')}/{comp_kind or 'empty'}），请稍后重试。",
+        )
 
     begin_immediate(db)
     target = _get_watch(db, watch_id)

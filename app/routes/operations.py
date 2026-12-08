@@ -390,6 +390,7 @@ def report_dates(
 def daily_run(
     day: date,
     request: Request,
+    auto_diagnose: bool = True,
     _: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ):
@@ -400,7 +401,7 @@ def daily_run(
     if not result["metrics"]:
         raise HTTPException(404, "这天还没有经营数据")
     db.commit()
-    if result["alerts"] and getattr(request.app.state.llm, "api_key", False):
+    if auto_diagnose and result["alerts"] and getattr(request.app.state.llm, "api_key", False):
         try:
             return diagnose_daily_report(
                 db, day, result, request.app.state.operations_agent

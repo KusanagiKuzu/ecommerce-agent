@@ -134,9 +134,10 @@ export const operationsApi = {
   getAlerts: (day: string) =>
     apiFetch<AlertItem[]>(`/alerts?day=${encodeURIComponent(day)}`),
   runDailyJob: (day: string) =>
-    apiFetch<DailyReportResponse>(`/jobs/daily-run?day=${encodeURIComponent(day)}`, {
-      method: "POST",
-    }),
+    apiFetch<DailyReportResponse>(
+      `/jobs/daily-run?day=${encodeURIComponent(day)}&auto_diagnose=false`,
+      { method: "POST" },
+    ),
   resetDailyJob: (day: string) =>
     apiFetch<{ ok: boolean }>(`/jobs/daily-run?day=${encodeURIComponent(day)}`, {
       method: "DELETE",

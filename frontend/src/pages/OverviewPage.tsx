@@ -1,6 +1,5 @@
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   type ColumnDef,
   flexRender,
@@ -11,12 +10,12 @@ import {
 } from "@tanstack/react-table";
 import {
   AlertCircle,
+  ArrowLeft,
   ArrowRight,
   ArrowUpDown,
-  Calendar,
+  ClipboardList,
   Download,
   FileText,
-  MoreHorizontal,
   Plus,
   Printer,
   RotateCcw,
@@ -29,13 +28,14 @@ import {
   type FinanceSummary,
   operationsApi,
 } from "@/api/operations";
-import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import {
   type ChartFocusSeries,
   FinanceTrendChart,
 } from "@/components/finance/FinanceTrendChart";
 import { AppShell } from "@/components/layout/AppShell";
+import { StructuredDiagnosisView } from "@/components/operations/StructuredDiagnosisView";
 import { Button } from "@/components/ui/button";
+import { DateCalendarPicker } from "@/components/ui/date-calendar-picker";
 import {
   Dialog,
   DialogContent,
@@ -98,8 +98,9 @@ export function OverviewPage() {
   const [activePointIdx, setActivePointIdx] = React.useState<number | null>(null);
   const [importOpen, setImportOpen] = React.useState(false);
   const [importFile, setImportFile] = React.useState<File | null>(null);
-  const [alertsDialogOpen, setAlertsDialogOpen] = React.useState(false);
-  const [diagnosisDialogOpen, setDiagnosisDialogOpen] = React.useState(false);
+  const [activeSubPage, setActiveSubPage] = React.useState<
+    "overview" | "daily" | "alerts" | "diagnosis"
+  >("overview");
   const [statusMsg, setStatusMsg] = React.useState<{
     type: "ok" | "err";
     text: string;
@@ -146,10 +147,13 @@ export function OverviewPage() {
 
   const runDailyMutation = useMutation({
     mutationFn: () => operationsApi.runDailyJob(selectedDay),
-    onSuccess: () => {
-      setStatusMsg({ type: "ok", text: `已生成 ${selectedDay} 运营日报` });
-      qc.invalidateQueries({ queryKey: ["daily-report", selectedDay] });
-      qc.invalidateQueries({ queryKey: ["daily-alerts", selectedDay] });
+    onSuccess: (data) => {
+      qc.setQueryData(["daily-report", selectedDay], data);
+      qc.setQueryData(["daily-alerts", selectedDay], data.alerts ?? []);
+      setStatusMsg({
+        type: "ok",
+        text: `已快速生成 ${selectedDay} 运营日报（共 ${data.metrics?.length ?? 0} 款商品，${data.alerts?.length ?? 0} 项异常；如需深度归因可点击「AI 排查异常」）`,
+      });
       qc.invalidateQueries({ queryKey: ["finance-overview"] });
     },
     onError: (err) =>
@@ -162,8 +166,10 @@ export function OverviewPage() {
   const resetDailyMutation = useMutation({
     mutationFn: () => operationsApi.resetDailyJob(selectedDay),
     onSuccess: () => {
-      setStatusMsg({ type: "ok", text: `已清空 ${selectedDay} 日报结果` });
-      qc.invalidateQueries({ queryKey: ["daily-report", selectedDay] });
+      qc.removeQueries({ queryKey: ["daily-report", selectedDay] });
+      qc.setQueryData(["daily-alerts", selectedDay], []);
+      setActiveSubPage("overview");
+      setStatusMsg({ type: "ok", text: `已清空 ${selectedDay} 日报与异常结果` });
       qc.invalidateQueries({ queryKey: ["daily-alerts", selectedDay] });
     },
     onError: (err) =>
@@ -176,8 +182,8 @@ export function OverviewPage() {
   const diagnoseMutation = useMutation({
     mutationFn: () => operationsApi.diagnoseDaily(selectedDay),
     onSuccess: () => {
-      setStatusMsg({ type: "ok", text: "AI 异常排查已完成，已打开诊断报告窗口" });
-      setDiagnosisDialogOpen(true);
+      setStatusMsg({ type: "ok", text: "AI 异常排查已完成，已进入分类诊断报告页" });
+      setActiveSubPage("diagnosis");
       qc.invalidateQueries({ queryKey: ["daily-report", selectedDay] });
       qc.invalidateQueries({ queryKey: ["daily-alerts", selectedDay] });
     },
@@ -220,7 +226,7 @@ export function OverviewPage() {
 
   const summary = financeQuery.data?.summary;
   const dailyPoints = financeQuery.data?.daily ?? [];
-  const report = dailyQuery.data;
+  const report = dailyQuery.isError ? undefined : dailyQuery.data;
   const alerts = alertsQuery.data ?? report?.alerts ?? [];
   const stockAlertCount = alerts.filter(
     (a) => (a.code || a.alert_type) === "stock",
@@ -273,9 +279,9 @@ export function OverviewPage() {
       },
       {
         accessorKey: "sku",
-        header: "SKU",
+        header: "商品",
         cell: ({ getValue }) => (
-          <span className="font-mono text-xs text-foreground-secondary">
+          <span className="font-medium text-foreground-secondary">
             {String(getValue() ?? "—")}
           </span>
         ),
@@ -405,6 +411,20 @@ export function OverviewPage() {
     }
   };
 
+  const handleExportDiagnosis = () => {
+    const text = report?.agent_analysis?.report;
+    if (!text) return;
+    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `AI异常诊断-${selectedDay || "当日"}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <AppShell
       title="运营总览"
@@ -412,7 +432,7 @@ export function OverviewPage() {
       headerRight={
         <>
           <Select value={platform} onValueChange={setPlatform}>
-            <SelectTrigger className="h-8 w-[112px] border-border-subtle bg-surface-subtle/60 text-xs font-medium" aria-label="平台筛选">
+            <SelectTrigger className="h-9 w-[138px] border-border-subtle bg-surface-subtle/60 text-xs font-medium" aria-label="平台筛选">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -424,21 +444,11 @@ export function OverviewPage() {
             </SelectContent>
           </Select>
 
-          <Select value={selectedDay} onValueChange={setSelectedDay}>
-            <SelectTrigger className="h-8 w-[132px] border-border-subtle bg-surface-subtle/60 text-xs font-medium tabular-nums" aria-label="选择经营日期">
-              <span className="inline-flex items-center gap-1.5">
-                <Calendar className="h-3.5 w-3.5 text-muted-foreground" />
-                <SelectValue placeholder="经营日期" />
-              </span>
-            </SelectTrigger>
-            <SelectContent>
-              {(datesQuery.data ?? []).map((d) => (
-                <SelectItem key={d} value={d} className="tabular-nums">
-                  {d}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          <DateCalendarPicker
+            value={selectedDay}
+            onChange={setSelectedDay}
+            availableDates={datesQuery.data ?? []}
+          />
 
           <Button variant="outline" size="default" onClick={() => setImportOpen(true)}>
             <Plus className="h-3.5 w-3.5" />
@@ -453,52 +463,15 @@ export function OverviewPage() {
             {runDailyMutation.isPending ? "生成中…" : "生成日报"}
           </Button>
 
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <Button variant="ghost" size="icon" aria-label="更多操作">
-                <MoreHorizontal className="h-4 w-4" />
-              </Button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                align="end"
-                sideOffset={6}
-                className="z-50 w-44 rounded-lg border border-border bg-surface p-1 shadow-lg"
-              >
-                <DropdownMenu.Item
-                  disabled={!report || diagnoseMutation.isPending}
-                  onSelect={() => diagnoseMutation.mutate()}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground-secondary outline-none hover:bg-surface-hover hover:text-foreground data-[disabled]:opacity-40"
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  AI 排查异常
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  onSelect={handleExportFinance}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground-secondary outline-none hover:bg-surface-hover hover:text-foreground"
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  导出财务 CSV
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  onSelect={() => window.print()}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-foreground-secondary outline-none hover:bg-surface-hover hover:text-foreground"
-                >
-                  <Printer className="h-3.5 w-3.5" />
-                  打印看板
-                </DropdownMenu.Item>
-                <DropdownMenu.Separator className="my-1 h-px bg-border-subtle" />
-                <DropdownMenu.Item
-                  disabled={!report || resetDailyMutation.isPending}
-                  onSelect={() => resetDailyMutation.mutate()}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-xs text-danger outline-none hover:bg-danger-soft data-[disabled]:opacity-40"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  清空当日结果
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+          <Button
+            variant="outline"
+            size="default"
+            disabled={!report || diagnoseMutation.isPending}
+            onClick={() => diagnoseMutation.mutate()}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {diagnoseMutation.isPending ? "排查中…" : "AI 排查异常"}
+          </Button>
         </>
       }
     >
@@ -556,8 +529,304 @@ export function OverviewPage() {
         </div>
       )}
 
-      {/* MERCURY-STYLE OPEN TWO-COLUMN CANVAS (No nested cards, pure typography + 1px hairline) */}
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_316px] lg:gap-10">
+      {/* Dedicated Full-Width Sub-Pages (keeping left sidebar visible) */}
+      {activeSubPage !== "overview" ? (
+        <section className="space-y-6">
+          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle pb-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setActiveSubPage("overview")}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回运营总览
+              </Button>
+              <div className="min-w-0">
+                <h2 className="text-[16px] font-semibold text-foreground truncate">
+                  {activeSubPage === "daily" &&
+                    `${selectedDay || "当日"} 运营日报（商品经营明细）`}
+                  {activeSubPage === "alerts" &&
+                    `${selectedDay || "当日"} 异常提醒与闭环跟进`}
+                  {activeSubPage === "diagnosis" &&
+                    `${selectedDay || "当日"} AI 异常深度诊断报告`}
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                  {activeSubPage === "daily" &&
+                    `共 ${report?.metrics?.length ?? 0} 款商品${report?.baseline_start ? ` · 对比基准期 ${report.baseline_start} 起七日` : ""}`}
+                  {activeSubPage === "alerts" &&
+                    `共 ${alerts.length} 项异常提醒（其中库存预警 ${stockAlertCount} 项）`}
+                  {activeSubPage === "diagnosis" &&
+                    `异常 ${alerts.length} 条 · 覆盖 ${report?.metrics?.length ?? 0} 款商品 · 按「原因线索 / 排查项 / 建议动作」分类呈现`}
+                </p>
+              </div>
+            </div>
+
+            <div className="no-print flex flex-wrap items-center gap-2">
+              {activeSubPage === "daily" && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!report}
+                    onClick={() => handleExportDaily("csv")}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    导出 CSV
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!report}
+                    onClick={() => handleExportDaily("markdown")}
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    导出 Markdown
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-danger hover:bg-danger-soft hover:text-danger"
+                    disabled={!report || resetDailyMutation.isPending}
+                    onClick={() => resetDailyMutation.mutate()}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    {resetDailyMutation.isPending ? "清空中…" : "清空当日结果"}
+                  </Button>
+                </>
+              )}
+
+              {activeSubPage === "alerts" && (
+                <Button
+                  size="sm"
+                  disabled={!report || diagnoseMutation.isPending}
+                  onClick={() => diagnoseMutation.mutate()}
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {diagnoseMutation.isPending ? "排查中…" : "AI 排查异常"}
+                </Button>
+              )}
+
+              {activeSubPage === "diagnosis" && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!report || diagnoseMutation.isPending}
+                    onClick={() => diagnoseMutation.mutate()}
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {diagnoseMutation.isPending ? "排查中…" : "重新 AI 排查"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!report?.agent_analysis?.report}
+                    onClick={handleExportDiagnosis}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    导出诊断 (.md)
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => window.print()}>
+                    <Printer className="h-3.5 w-3.5" />
+                    打印报告
+                  </Button>
+                </>
+              )}
+            </div>
+          </header>
+
+          {/* Sub-page 1: Full-width Daily Operations Table */}
+          {activeSubPage === "daily" && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-2 gap-4 rounded-xl border border-border-subtle bg-surface-subtle/35 p-4 sm:grid-cols-5">
+                <div>
+                  <div className="text-xs text-muted-foreground">当日销售额</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                    {formatCompactMoney(report?.summary?.sales)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">当日销量</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                    {formatNumber(report?.summary?.units)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">总访客</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                    {formatNumber(report?.summary?.visitors)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">平均转化率</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                    {formatPct(report?.summary?.conversion)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs text-muted-foreground">平均退款率</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-foreground">
+                    {formatPct(report?.summary?.refund_rate)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-sm">
+                  <thead>
+                    {table.getHeaderGroups().map((hg) => (
+                      <tr
+                        key={hg.id}
+                        className="border-b border-border text-xs font-medium text-muted-foreground"
+                      >
+                        {hg.headers.map((header) => {
+                          const align = (
+                            header.column.columnDef.meta as { align?: string } | undefined
+                          )?.align;
+                          return (
+                            <th
+                              key={header.id}
+                              className={cn(
+                                "py-2.5 pr-4 font-medium whitespace-nowrap first:pl-0 last:pr-0",
+                                align === "right" ? "text-right" : "text-left",
+                              )}
+                            >
+                              {flexRender(
+                                header.column.columnDef.header,
+                                header.getContext(),
+                              )}
+                            </th>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle">
+                    {table.getRowModel().rows.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={columns.length}
+                          className="py-12 text-center text-xs text-muted-foreground"
+                        >
+                          {dailyQuery.isLoading
+                            ? "正在加载运营日报…"
+                            : "当前经营日暂无明细数据，请先点击右上角「生成日报」或「导入数据」。"}
+                        </td>
+                      </tr>
+                    ) : (
+                      table.getRowModel().rows.map((row) => (
+                        <tr
+                          key={row.id}
+                          className="transition-colors hover:bg-surface-hover/50"
+                        >
+                          {row.getVisibleCells().map((cell) => {
+                            const align = (
+                              cell.column.columnDef.meta as { align?: string } | undefined
+                            )?.align;
+                            return (
+                              <td
+                                key={cell.id}
+                                className={cn(
+                                  "py-3 pr-4 whitespace-nowrap tabular-nums text-foreground-secondary first:pl-0 last:pr-0",
+                                  align === "right" ? "text-right" : "text-left",
+                                )}
+                              >
+                                {flexRender(
+                                  cell.column.columnDef.cell,
+                                  cell.getContext(),
+                                )}
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* Sub-page 2: Full-width Alerts & Follow-up */}
+          {activeSubPage === "alerts" && (
+            <div className="divide-y divide-border-subtle rounded-xl border border-border-subtle bg-surface">
+              {alerts.length === 0 ? (
+                <div className="py-14 text-center text-xs text-muted-foreground">
+                  当日暂无经营或库存异常提醒。
+                </div>
+              ) : (
+                alerts.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 text-sm"
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <span
+                        className={cn(
+                          "mt-1.5 h-2 w-2 shrink-0 rounded-full",
+                          item.severity === "high" ? "bg-danger" : "bg-warning",
+                        )}
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2 font-medium text-foreground">
+                          <span>{item.store}</span>
+                          <span className="text-muted-foreground">·</span>
+                          <span>{item.sku}</span>
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-xs font-medium",
+                              item.severity === "high"
+                                ? "bg-danger-soft text-danger"
+                                : "bg-warning-soft text-warning",
+                            )}
+                          >
+                            {item.label || item.code}
+                          </span>
+                        </div>
+                        {item.reason && (
+                          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                            {item.reason}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <Select
+                      value={item.status}
+                      onValueChange={(val) =>
+                        patchAlertMutation.mutate({
+                          id: item.id,
+                          status: val as AlertItem["status"],
+                        })
+                      }
+                    >
+                      <SelectTrigger className="h-9 w-[128px] text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {ALERT_STATUS_OPTIONS.map((opt) => (
+                          <SelectItem key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* Sub-page 3: Full-width Structured AI Diagnosis Report */}
+          {activeSubPage === "diagnosis" && (
+            <StructuredDiagnosisView content={report?.agent_analysis?.report} />
+          )}
+        </section>
+      ) : (
+        <>
+          {/* MERCURY-STYLE OPEN TWO-COLUMN CANVAS (No nested cards, pure typography + 1px hairline) */}
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_372px] lg:gap-10">
         {/* LEFT: Primary Financial Canvas */}
         <section className="min-w-0 space-y-6">
           {/* Headline KPI + Series Switcher */}
@@ -567,7 +836,7 @@ export function OverviewPage() {
                 30 天销售额
               </div>
               <div className="mt-1 flex flex-wrap items-baseline gap-3">
-                <span className="text-[34px] font-semibold tracking-[-0.03em] leading-none tabular-nums text-foreground">
+                <span className="text-[38px] font-semibold tracking-[-0.03em] leading-none tabular-nums text-foreground">
                   {salesText ?? missingLabel(summary, ["sales"])}
                 </span>
                 <span className="text-xs text-muted-foreground tabular-nums">
@@ -579,24 +848,34 @@ export function OverviewPage() {
               </div>
             </div>
 
-            {/* Clean segmented series switcher */}
-            <div className="no-print inline-flex items-center rounded-lg bg-surface-subtle p-0.5 text-xs">
-              {SERIES_TABS.map((tab) => (
-                <button
-                  key={tab.key}
-                  type="button"
-                  onClick={() => setFocusSeries(tab.key)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer",
-                    focusSeries === tab.key
-                      ? "bg-surface text-foreground shadow-2xs"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {tab.dot && <i className={cn("h-1.5 w-1.5 rounded-full", tab.dot)} />}
-                  {tab.label}
-                </button>
-              ))}
+            {/* Clean segmented series switcher + finance export & print actions */}
+            <div className="no-print flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center rounded-lg bg-surface-subtle p-0.5 text-xs">
+                {SERIES_TABS.map((tab) => (
+                  <button
+                    key={tab.key}
+                    type="button"
+                    onClick={() => setFocusSeries(tab.key)}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition-colors cursor-pointer",
+                      focusSeries === tab.key
+                        ? "bg-surface text-foreground shadow-2xs"
+                        : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {tab.dot && <i className={cn("h-1.5 w-1.5 rounded-full", tab.dot)} />}
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <Button variant="ghost" size="sm" onClick={handleExportFinance}>
+                <Download className="h-3.5 w-3.5" />
+                导出财务 CSV
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => window.print()}>
+                <Printer className="h-3.5 w-3.5" />
+                打印看板
+              </Button>
             </div>
           </div>
 
@@ -619,7 +898,7 @@ export function OverviewPage() {
               >
                 {grossText ?? grossMissing}
               </div>
-              <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {summary?.gross_margin != null
                   ? formatPct(summary.gross_margin)
                   : "待补齐商品成本"}
@@ -640,7 +919,7 @@ export function OverviewPage() {
               >
                 {netText ?? netMissing}
               </div>
-              <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {summary?.net_margin != null
                   ? formatPct(summary.net_margin)
                   : "待补齐成本与推广"}
@@ -661,7 +940,7 @@ export function OverviewPage() {
               >
                 {adRoiText ?? adRoiMissing}
               </div>
-              <div className="mt-0.5 text-[11.5px] text-muted-foreground tabular-nums">
+              <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                 {adSpendText ? `推广费 ${adSpendText}` : "待补齐推广费"}
               </div>
             </div>
@@ -682,7 +961,7 @@ export function OverviewPage() {
               >
                 {breakevenText ?? breakevenMissing}
               </div>
-              <div className="mt-0.5 text-[11.5px] text-muted-foreground">
+              <div className="mt-0.5 text-xs text-muted-foreground">
                 {roiStatusText}
               </div>
             </div>
@@ -694,7 +973,7 @@ export function OverviewPage() {
           {/* Block 1: Single-day Operations Summary */}
           <div>
             <div className="flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold text-foreground">
+              <h2 className="text-sm font-semibold text-foreground">
                 当日经营摘要
               </h2>
               <span className="text-xs text-muted-foreground tabular-nums">
@@ -728,7 +1007,7 @@ export function OverviewPage() {
           {activePoint && (
             <div className="border-t border-border-subtle pt-5">
               <div className="flex items-center justify-between">
-                <h2 className="text-[13px] font-semibold text-foreground">
+                <h2 className="text-sm font-semibold text-foreground">
                   单日财务快照
                 </h2>
                 <span className="text-xs text-muted-foreground tabular-nums">
@@ -781,7 +1060,7 @@ export function OverviewPage() {
           {/* Block 3: Anomaly & Inventory Status */}
           <div className="border-t border-border-subtle pt-5">
             <div className="flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold text-foreground">
+              <h2 className="text-sm font-semibold text-foreground">
                 异常与库存状态
               </h2>
               <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -820,251 +1099,140 @@ export function OverviewPage() {
         </aside>
       </div>
 
-      {/* BOTTOM FULL-WIDTH: Borderless Ledger Table */}
+      {/* BOTTOM FULL-WIDTH: 3 Clickable Report Entry Cards (open dedicated full-width pages) */}
       <section className="mt-9 border-t border-border-subtle pt-7">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-baseline gap-2.5">
-            <h2 className="text-[14px] font-semibold text-foreground">
-              商品经营明细
+            <h2 className="text-[15.5px] font-semibold text-foreground">
+              运营日报与报告列表
             </h2>
             <span className="text-xs text-muted-foreground tabular-nums">
-              {selectedDay || "—"} · {report?.metrics?.length ?? 0} 条商品
+              {selectedDay || "—"} · 点击任一报告进入独立页面查看
             </span>
           </div>
           <div className="no-print flex items-center gap-1.5">
             <Button
               variant="ghost"
               size="sm"
-              disabled={!report}
-              onClick={() => handleExportDaily("csv")}
+              className="text-danger hover:bg-danger-soft hover:text-danger"
+              disabled={!report || resetDailyMutation.isPending}
+              onClick={() => resetDailyMutation.mutate()}
             >
-              <Download className="h-3.5 w-3.5" />
-              导出 CSV
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!report}
-              onClick={() => handleExportDaily("markdown")}
-            >
-              <FileText className="h-3.5 w-3.5" />
-              导出 Markdown
+              <RotateCcw className="h-3.5 w-3.5" />
+              {resetDailyMutation.isPending ? "清空中…" : "清空当日结果"}
             </Button>
           </div>
         </div>
 
-        {(alerts.length > 0 || Boolean(report?.agent_analysis?.report)) && (
-          <div className="mb-5 grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {alerts.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setAlertsDialogOpen(true)}
-                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
-              >
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-danger/10 text-danger">
-                    <AlertCircle className="h-4 w-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-foreground">
-                      异常提醒与闭环跟进（{alerts.length} 项）
-                    </div>
-                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                      点击打开独立窗口查看全部异常明细并更新处理状态
-                    </div>
-                  </div>
-                </div>
-                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-              </button>
-            )}
+        <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+          {/* Entry 1: Daily Operations Report */}
+          <button
+            type="button"
+            onClick={() => setActiveSubPage("daily")}
+            className="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-surface-subtle/35 p-4 text-left transition-all hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+                <ClipboardList className="h-4 w-4" />
+              </span>
+              <span className="rounded-full bg-surface px-2.5 py-0.5 text-xs font-medium tabular-nums text-foreground-secondary border border-border-subtle">
+                {report?.metrics?.length ?? 0} 款商品
+              </span>
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-foreground">
+                运营日报（商品经营明细）
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {selectedDay || "当日"} · 查看各店铺与商品的销量、销售额、转化、退款及库存明细并支持导出
+              </p>
+            </div>
+            <div className="flex items-center justify-between border-t border-border-subtle pt-2.5 text-xs font-medium text-foreground">
+              <span>点击查看明细页</span>
+              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+            </div>
+          </button>
 
-            {report?.agent_analysis?.report && (
-              <button
-                type="button"
-                onClick={() => setDiagnosisDialogOpen(true)}
-                className="flex items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+          {/* Entry 2: Alerts & Follow-up */}
+          <button
+            type="button"
+            onClick={() => setActiveSubPage("alerts")}
+            className="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-surface-subtle/35 p-4 text-left transition-all hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <span
+                className={cn(
+                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg",
+                  alerts.length > 0
+                    ? "bg-danger/10 text-danger"
+                    : "bg-success/10 text-success",
+                )}
               >
-                <div className="flex items-center gap-3 min-w-0">
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
-                    <Sparkles className="h-4 w-4" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-semibold text-foreground">
-                      AI 异常深度诊断报告
-                    </div>
-                    <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                      {selectedDay || "当日"} · 点击打开独立窗口阅读完整诊断与建议动作
-                    </div>
-                  </div>
-                </div>
-                <ArrowRight className="h-4 w-4 shrink-0 text-muted-foreground" />
-              </button>
-            )}
-          </div>
-        )}
+                <AlertCircle className="h-4 w-4" />
+              </span>
+              <span
+                className={cn(
+                  "rounded-full px-2.5 py-0.5 text-xs font-medium tabular-nums border",
+                  alerts.length > 0
+                    ? "bg-danger-soft text-danger border-danger-border"
+                    : "bg-success-soft text-success border-success-border",
+                )}
+              >
+                {alerts.length > 0 ? `${alerts.length} 项异常` : "经营正常"}
+              </span>
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-foreground">
+                异常提醒与闭环跟进
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {selectedDay || "当日"} · 集中核查销量波动、高退款、库存预警并逐条更新处理进度
+              </p>
+            </div>
+            <div className="flex items-center justify-between border-t border-border-subtle pt-2.5 text-xs font-medium text-foreground">
+              <span>点击查看异常页</span>
+              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+            </div>
+          </button>
 
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-[13px]">
-            <thead>
-              {table.getHeaderGroups().map((hg) => (
-                <tr
-                  key={hg.id}
-                  className="border-b border-border text-[11.5px] font-medium text-muted-foreground"
-                >
-                  {hg.headers.map((header) => {
-                    const align = (
-                      header.column.columnDef.meta as { align?: string } | undefined
-                    )?.align;
-                    return (
-                      <th
-                        key={header.id}
-                        className={cn(
-                          "py-2.5 pr-4 font-medium whitespace-nowrap first:pl-0 last:pr-0",
-                          align === "right" ? "text-right" : "text-left",
-                        )}
-                      >
-                        {flexRender(
-                          header.column.columnDef.header,
-                          header.getContext(),
-                        )}
-                      </th>
-                    );
-                  })}
-                </tr>
-              ))}
-            </thead>
-            <tbody className="divide-y divide-border-subtle">
-              {table.getRowModel().rows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={columns.length}
-                    className="py-10 text-center text-xs text-muted-foreground"
-                  >
-                    {dailyQuery.isLoading
-                      ? "正在加载运营日报…"
-                      : "当前经营日暂无明细数据，点击右上角「生成日报」或「导入数据」。"}
-                  </td>
-                </tr>
-              ) : (
-                table.getRowModel().rows.map((row) => (
-                  <tr
-                    key={row.id}
-                    className="transition-colors hover:bg-surface-hover/50"
-                  >
-                    {row.getVisibleCells().map((cell) => {
-                      const align = (
-                        cell.column.columnDef.meta as { align?: string } | undefined
-                      )?.align;
-                      return (
-                        <td
-                          key={cell.id}
-                          className={cn(
-                            "py-3 pr-4 whitespace-nowrap tabular-nums text-foreground-secondary first:pl-0 last:pr-0",
-                            align === "right" ? "text-right" : "text-left",
-                          )}
-                        >
-                          {flexRender(
-                            cell.column.columnDef.cell,
-                            cell.getContext(),
-                          )}
-                        </td>
-                      );
-                    })}
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
+          {/* Entry 3: AI Deep Diagnosis Report */}
+          <button
+            type="button"
+            onClick={() => setActiveSubPage("diagnosis")}
+            className="group flex flex-col justify-between gap-4 rounded-xl border border-border bg-surface-subtle/35 p-4 text-left transition-all hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-400">
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <span
+                className={cn(
+                  "rounded-full px-2.5 py-0.5 text-xs font-medium border",
+                  report?.agent_analysis?.report
+                    ? "bg-success-soft text-success border-success-border"
+                    : "bg-surface text-muted-foreground border-border-subtle",
+                )}
+              >
+                {report?.agent_analysis?.report ? "已生成" : "待排查"}
+              </span>
+            </div>
+            <div>
+              <div className="text-sm font-semibold text-foreground">
+                AI 异常深度诊断报告
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                {selectedDay || "当日"} · 按「原因线索 / 排查项 / 建议动作」三栏结构化呈现诊断结论
+              </p>
+            </div>
+            <div className="flex items-center justify-between border-t border-border-subtle pt-2.5 text-xs font-medium text-foreground">
+              <span>点击查看诊断页</span>
+              <ArrowRight className="h-3.5 w-3.5 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+            </div>
+          </button>
         </div>
       </section>
-
-      {/* Alerts Follow-up Dialog */}
-      <Dialog open={alertsDialogOpen} onOpenChange={setAlertsDialogOpen}>
-        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle>
-              异常提醒与闭环跟进（{selectedDay || "当日"} · 共 {alerts.length} 项）
-            </DialogTitle>
-            <DialogDescription>
-              查看当日检测到的经营与库存异常，并在右侧直接更新处理状态。
-            </DialogDescription>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 divide-y divide-border-subtle overflow-y-auto border-t border-border-subtle">
-            {alerts.length === 0 ? (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                当日暂无异常提醒。
-              </div>
-            ) : (
-              alerts.map((item) => (
-                <div
-                  key={item.id}
-                  className="flex flex-wrap items-center justify-between gap-3 py-3 text-xs"
-                >
-                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                    <span
-                      className={cn(
-                        "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-                        item.severity === "high" ? "bg-danger" : "bg-warning",
-                      )}
-                    />
-                    <div className="min-w-0">
-                      <div className="font-medium text-foreground">
-                        {item.store} · {item.sku} · {item.label || item.code}
-                      </div>
-                      {item.reason && (
-                        <div className="mt-0.5 text-muted-foreground leading-relaxed">
-                          {item.reason}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  <Select
-                    value={item.status}
-                    onValueChange={(val) =>
-                      patchAlertMutation.mutate({
-                        id: item.id,
-                        status: val as AlertItem["status"],
-                      })
-                    }
-                  >
-                    <SelectTrigger className="h-8 w-[100px] text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {ALERT_STATUS_OPTIONS.map((opt) => (
-                        <SelectItem key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              ))
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* AI Diagnosis Report Dialog */}
-      <Dialog open={diagnosisDialogOpen} onOpenChange={setDiagnosisDialogOpen}>
-        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle>AI 异常深度诊断报告</DialogTitle>
-            <DialogDescription>
-              经营日 {selectedDay || "—"} · 基于当日经营数据与异常项自动生成
-            </DialogDescription>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
-            {report?.agent_analysis?.report ? (
-              <MarkdownContent content={report.agent_analysis.report} />
-            ) : (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                暂无诊断报告，请先点击「AI 排查异常」。
-              </div>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+        </>
+      )}
 
       {/* Upload Dialog */}
       <Dialog open={importOpen} onOpenChange={setImportOpen}>

@@ -576,7 +576,7 @@ export function AssistantPage() {
         <section className="flex min-w-0 flex-1 flex-col bg-canvas">
           <div className="flex-1 overflow-y-auto px-6 py-4">
             {messages.length === 0 ? (
-              <div className="mx-auto flex h-full max-w-[680px] flex-col justify-center py-8">
+              <div className="mx-auto flex h-full max-w-[820px] flex-col justify-center py-8">
                 <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-surface-subtle text-foreground">
                   <Sparkles className="h-4 w-4" />
                 </div>
@@ -598,7 +598,7 @@ export function AssistantPage() {
                 </div>
               </div>
             ) : (
-              <div className="mx-auto max-w-[760px] space-y-6 py-4">
+              <div className="mx-auto max-w-[920px] space-y-6 py-4">
                 {messages.map((m, idx) => (
                   <div
                     key={m.id ?? idx}
@@ -635,7 +635,7 @@ export function AssistantPage() {
                         </div>
                       ) : (
                         <>
-                          <div className="max-w-[82%] rounded-2xl bg-surface-subtle px-4 py-2.5 text-[14px] leading-relaxed text-foreground whitespace-pre-wrap">
+                          <div className="max-w-[82%] rounded-2xl bg-surface-subtle px-4 py-2.5 text-base leading-relaxed text-foreground whitespace-pre-wrap">
                             {m.content}
                           </div>
                           <div className="no-print mt-1 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
@@ -646,7 +646,7 @@ export function AssistantPage() {
                                 setEditingMsgIdx(idx);
                                 setEditingText(m.content);
                               }}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
                             >
                               <Pencil className="h-3 w-3" />
                               编辑
@@ -655,7 +655,7 @@ export function AssistantPage() {
                               type="button"
                               disabled={streaming}
                               onClick={() => handleWithdraw(m, idx)}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-danger-soft hover:text-danger cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-danger-soft hover:text-danger cursor-pointer"
                             >
                               <Undo2 className="h-3 w-3" />
                               撤回
@@ -663,7 +663,7 @@ export function AssistantPage() {
                             <button
                               type="button"
                               onClick={() => copyText(m.content, idx)}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
                             >
                               {copiedIdx === idx ? (
                                 <Check className="h-3 w-3 text-success" />
@@ -693,7 +693,7 @@ export function AssistantPage() {
                             <button
                               type="button"
                               onClick={() => copyText(m.content, idx)}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
                             >
                               {copiedIdx === idx ? (
                                 <Check className="h-3 w-3 text-success" />
@@ -706,7 +706,7 @@ export function AssistantPage() {
                               type="button"
                               disabled={streaming}
                               onClick={() => handleRegenerate(idx)}
-                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
+                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground cursor-pointer"
                             >
                               <RotateCcw className="h-3 w-3" />
                               重新生成
@@ -723,7 +723,7 @@ export function AssistantPage() {
           </div>
 
           {/* Claude-style Rich Bottom Composer with Streaming Stop Button */}
-          <div className="no-print mx-auto w-full max-w-[780px] px-6 pb-5 pt-2">
+          <div className="no-print mx-auto w-full max-w-[940px] px-6 pb-5 pt-2">
             {errorMsg && (
               <div className="mb-2 flex items-center justify-between rounded-lg border border-danger-border bg-danger-soft px-3 py-1.5 text-xs text-danger">
                 <span>{errorMsg}</span>
@@ -755,7 +755,7 @@ export function AssistantPage() {
                   }
                 }}
                 placeholder="向电商运营 Agent 提问，Enter 发送，Shift + Enter 换行…"
-                className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14px] text-foreground outline-none placeholder:text-muted-foreground"
+                className="w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-base text-foreground outline-none placeholder:text-muted-foreground"
               />
 
               {showContext && (
@@ -814,7 +814,7 @@ export function AssistantPage() {
                     附加上下文
                   </button>
                   {streaming && streamStatus && (
-                    <span className="text-[11.5px] text-muted-foreground">
+                    <span className="text-xs text-muted-foreground">
                       {streamStatus}
                     </span>
                   )}

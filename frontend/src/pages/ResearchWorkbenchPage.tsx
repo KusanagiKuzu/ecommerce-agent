@@ -760,7 +760,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                             setAcquireTab("platform");
                           }}
                           className={cn(
-                            "inline-flex items-center gap-1.5 pb-1.5 text-[13px] font-medium transition-colors cursor-pointer border-b-2",
+                            "inline-flex items-center gap-1.5 pb-1.5 text-sm font-medium transition-colors cursor-pointer border-b-2",
                             acquireOpen && acquireTab === "platform"
                               ? "border-foreground text-foreground"
                               : "border-transparent text-muted-foreground hover:text-foreground",
@@ -776,7 +776,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                             setAcquireTab("mcp");
                           }}
                           className={cn(
-                            "inline-flex items-center gap-1.5 pb-1.5 text-[13px] font-medium transition-colors cursor-pointer border-b-2",
+                            "inline-flex items-center gap-1.5 pb-1.5 text-sm font-medium transition-colors cursor-pointer border-b-2",
                             acquireOpen && acquireTab === "mcp"
                               ? "border-foreground text-foreground"
                               : "border-transparent text-muted-foreground hover:text-foreground",
@@ -1302,7 +1302,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="min-w-0">
-                                <h3 className="text-[13.5px] font-semibold text-foreground">
+                                <h3 className="text-sm font-semibold text-foreground">
                                   {cardTitle}
                                   <span className="font-mono font-normal text-muted-foreground">
                                     {refText}

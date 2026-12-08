@@ -117,24 +117,36 @@ class ToolCall(BaseModel):
     arguments: dict = Field(default_factory=dict)
 
 
-def market_connection(db):
-    chosen = db.scalar(
-        select(McpConnection)
-        .where(McpConnection.market_source.is_(True), McpConnection.enabled.is_(True))
-        .order_by(McpConnection.priority.asc(), McpConnection.id.asc())
+def market_connections(db) -> list[McpConnection]:
+    """按优先级返回全部已启用且兼容市场数据取数的 MCP 连接（支持额度不足/限流时自动顺延切换）。"""
+    if not hasattr(db, "scalars"):
+        return []
+    ordered = list(
+        db.scalars(
+            select(McpConnection)
+            .where(McpConnection.enabled.is_(True))
+            .order_by(
+                McpConnection.market_source.desc(),
+                McpConnection.priority.asc(),
+                McpConnection.id.asc(),
+            )
+        )
     )
-    if chosen is not None:
-        return chosen
-    enabled = db.scalars(
-        select(McpConnection)
-        .where(McpConnection.enabled.is_(True))
-        .order_by(McpConnection.priority.asc(), McpConnection.id.asc())
-    )
-    for connection in enabled:
+    result: list[McpConnection] = []
+    seen_ids: set[int] = set()
+    for connection in ordered:
+        if connection.id in seen_ids:
+            continue
         marker = f"{connection.name} {connection.endpoint}".lower()
-        if "kleardata" in marker:
-            return connection
-    return None
+        if connection.market_source or "kleardata" in marker:
+            result.append(connection)
+            seen_ids.add(connection.id)
+    return result
+
+
+def market_connection(db):
+    conns = market_connections(db)
+    return conns[0] if conns else None
 
 
 def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:

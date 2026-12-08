@@ -2,11 +2,22 @@ from collections.abc import Mapping
 from datetime import date
 import hashlib
 import json
+import logging
 import os
 import re
 from typing import Any
+from uuid import uuid4
 from app.db.models import McpConnection
-from app.integrations.mcp_client import McpClient, McpError, listed_tools, market_connection, tool_object
+from app.integrations.mcp_client import (
+    McpClient,
+    McpError,
+    listed_tools,
+    market_connection,
+    market_connections,
+    tool_object,
+)
+
+logger = logging.getLogger(__name__)
 
 
 def _env_credit_limit(name: str, default: int) -> int:
@@ -44,6 +55,20 @@ DETAIL_OPERATIONS = {
     "jd": "commerce.jd.product.detail",
     "douyin": "commerce.douyin.product.detail",
 }
+DETAIL_OPERATION_ESCALATION = {
+    "tmall": [
+        ("commerce.taobao.product.detail.v2", 100),
+        ("commerce.taobao.product.detail", 100),
+        ("commerce.taobao.product.detail.v3", 160),
+    ],
+    "taobao": [
+        ("commerce.taobao.product.detail.v2", 100),
+        ("commerce.taobao.product.detail", 100),
+        ("commerce.taobao.product.detail.v3", 160),
+    ],
+    "jd": [("commerce.jd.product.detail", 120)],
+    "douyin": [("commerce.douyin.product.detail", 100)],
+}
 REVIEW_OPERATIONS = {
     "tmall": "commerce.taobao.product.reviews",
     "taobao": "commerce.taobao.product.reviews",
@@ -74,6 +99,210 @@ def market_provider(db, reference=None):
                 or connection.revision != reference["revision"]):
             raise ProviderError("请启用创建该查询时使用的 MCP 连接，再继续读取任务")
     return KlearData(connection)
+
+
+def market_providers(db, reference=None) -> list["KlearData"]:
+    """返回按优先级排序的全部可用市场数据源连接列表，供自动容灾/额度切换使用。"""
+    if reference:
+        return [market_provider(db, reference)]
+    connections = market_connections(db)
+    if not connections:
+        raise ProviderError("请在「MCP 对接」中配置并启用至少一个可用的市场数据源连接")
+    return [KlearData(conn) for conn in connections]
+
+
+_FAILOVER_ERROR_CODES = frozenset(
+    {
+        "insufficient_credits",
+        "quota_exceeded",
+        "rate_limited",
+        "unauthorized",
+        "forbidden",
+        "invalid_api_key",
+        "account_suspended",
+    }
+)
+
+
+def is_failover_error(payload: Any) -> bool:
+    """判断本次返回是否属于账号额度不足/鉴权失败/限流，应自动切换下一个 MCP 连接。"""
+    if not isinstance(payload, dict):
+        return False
+    err = payload.get("error") or payload.get("read_error")
+    if not isinstance(err, dict):
+        return False
+    code = str(err.get("code") or "").strip().lower()
+    if code == "cap_exceeded":
+        return False
+    if code in _FAILOVER_ERROR_CODES:
+        return True
+    status = err.get("status")
+    return status in {401, 402, 403, 429}
+
+
+async def run_with_failover(
+    providers: list["KlearData"],
+    operation: str,
+    inputs: dict,
+    key: str,
+    credits: int | None = None,
+    *,
+    digest=None,
+    pages=None,
+    wait_seconds: int = 12,
+    extra_run_args: dict | None = None,
+) -> tuple["KlearData", dict]:
+    """按优先级依次尝试可用 MCP 连接；遇额度不足/限流/连接异常时自动切换下一个。"""
+    if not providers:
+        raise ProviderError("暂无可用的市场数据源连接")
+    last_provider = providers[0]
+    last_result: dict | None = None
+    last_exc: Exception | None = None
+    for idx, provider in enumerate(providers):
+        last_provider = provider
+        attempt_key = key if idx == 0 else uuid4().hex
+        try:
+            result = await provider.run(
+                operation,
+                inputs,
+                attempt_key,
+                credits=credits,
+                digest=digest,
+                pages=pages,
+                wait_seconds=wait_seconds,
+                extra_run_args=extra_run_args,
+            )
+        except McpError as exc:
+            last_exc = exc
+            if idx + 1 < len(providers):
+                logger.warning(
+                    "MCP 连接 id=%s 调用异常（%s），自动切换至下一个备用连接 id=%s",
+                    provider.reference.get("id"),
+                    exc,
+                    providers[idx + 1].reference.get("id"),
+                )
+                continue
+            raise
+        last_result = result
+        if is_failover_error(result) and idx + 1 < len(providers):
+            err = result.get("error") or result.get("read_error") or {}
+            logger.warning(
+                "MCP 连接 id=%s 返回 %s，自动切换至下一个备用连接 id=%s",
+                provider.reference.get("id"),
+                err.get("code") or err.get("status") if isinstance(err, dict) else err,
+                providers[idx + 1].reference.get("id"),
+            )
+            continue
+        return provider, result
+    if last_result is not None:
+        return last_provider, last_result
+    if last_exc is not None:
+        raise last_exc
+    raise ProviderError("所有已启用的市场数据源连接均调用失败")
+
+
+def _detail_failed_or_empty(payload: Any) -> bool:
+    """判断单品详情任务是否明确失败或无有效返回（可用于触发升级高配接口重试）。"""
+    if not isinstance(payload, dict):
+        return True
+    if payload.get("error") or payload.get("read_error"):
+        return True
+    comp = payload.get("completion")
+    if isinstance(comp, dict) and comp.get("kind") == "failed":
+        return True
+    if payload.get("state") == "cancelled":
+        return True
+    return False
+
+
+async def run_detail_with_escalation(
+    providers: list["KlearData"],
+    platform: str,
+    product_id: str,
+    key: str,
+    *,
+    poll_attempts: int = 5,
+    poll_interval: float = 2.5,
+) -> tuple["KlearData", dict, str]:
+    """
+    先用便宜版单品详情接口采集；若上游抓取失败（不扣费）或无数据，
+    自动按梯队升级至标准版 / 完整版接口重试，并兼容多连接自动切换。
+    返回 (winning_provider, payload, winning_operation)。
+    """
+    import asyncio
+
+    chain = DETAIL_OPERATION_ESCALATION.get(platform)
+    if not chain:
+        op = DETAIL_OPERATIONS.get(platform)
+        if not op:
+            raise ProviderError(f"暂不支持采集该平台商品：{platform}")
+        chain = [(op, MCP_QUERY_CREDIT_LIMIT)]
+
+    active_providers = list(providers)
+    last_provider = active_providers[0]
+    last_payload: dict = {}
+    last_op = chain[0][0]
+
+    for tier_idx, (operation, tier_credits) in enumerate(chain):
+        tier_key = key if tier_idx == 0 else uuid4().hex
+        provider, payload = await run_with_failover(
+            active_providers,
+            operation,
+            {"item_id": product_id},
+            tier_key,
+            credits=max(MCP_QUERY_CREDIT_LIMIT, tier_credits),
+        )
+        # 若切换到了备用连接，后续档位优先从已验证有额度的连接开始
+        if provider in active_providers and active_providers[0] is not provider:
+            active_providers = [provider] + [p for p in active_providers if p is not provider]
+
+        # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
+        digest = approval_digest(payload)
+        upper = approval_upper_bound(payload)
+        if digest and upper is not None and upper <= max(MCP_QUERY_CREDIT_LIMIT, tier_credits):
+            payload = await provider.run(
+                operation,
+                {"item_id": product_id},
+                tier_key,
+                credits=upper,
+                digest=digest,
+            )
+
+        for _ in range(poll_attempts):
+            if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
+                await asyncio.sleep(poll_interval)
+                payload = await provider.refresh(payload)
+            else:
+                break
+        if (
+            payload.get("state") == "finished"
+            and payload.get("task_ref")
+            and "results" not in payload
+            and "result_pages" not in payload
+            and not payload.get("error")
+            and not _detail_failed_or_empty(payload)
+        ):
+            payload = await provider.refresh(payload)
+
+        last_provider, last_payload, last_op = provider, payload, operation
+
+        # 若本档位因额度不足失败（说明所有连接额度都不够），直接结束不再升级更贵接口
+        if is_failover_error(payload):
+            break
+        # 若成功拿到数据或仍在排队中，直接返回
+        if not _detail_failed_or_empty(payload) and not approval_requested(payload):
+            return provider, payload, operation
+        # 否则若有下一档更高配接口，记录日志并自动升级补抓
+        if tier_idx + 1 < len(chain):
+            logger.warning(
+                "商品 %s/%s 使用 %s 未抓到有效数据，自动升级至 %s 补抓",
+                platform,
+                product_id,
+                operation,
+                chain[tier_idx + 1][0],
+            )
+
+    return last_provider, last_payload, last_op
 
 
 async def _call(session, tool, arguments):

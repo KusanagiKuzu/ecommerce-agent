@@ -134,9 +134,9 @@ export function UsersPage() {
       )}
 
       <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-[13px]">
+        <table className="w-full border-collapse text-sm">
           <thead>
-            <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+            <tr className="border-b border-border text-xs font-medium text-muted-foreground">
               <th className="py-2.5 pr-4 text-left font-medium">成员</th>
               <th className="py-2.5 px-4 text-left font-medium">角色</th>
               <th className="py-2.5 px-4 text-left font-medium">状态</th>
@@ -165,12 +165,12 @@ export function UsersPage() {
                       <div className="font-medium text-foreground">
                         {u.display_name}
                         {isSelf && (
-                          <span className="ml-2 text-[11px] font-normal text-muted-foreground">
+                          <span className="ml-2 text-xs font-normal text-muted-foreground">
                             (当前账号)
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                      <div className="mt-0.5 font-mono text-xs text-muted-foreground">
                         @{u.username}
                       </div>
                     </td>

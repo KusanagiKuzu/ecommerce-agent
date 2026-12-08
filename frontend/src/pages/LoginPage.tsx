@@ -63,7 +63,7 @@ export function LoginPage() {
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-foreground text-xs font-bold text-canvas">
               E
             </span>
-            <span className="text-[14px] font-semibold tracking-tight text-foreground">
+            <span className="text-base font-semibold tracking-tight text-foreground">
               电商运营台
             </span>
           </div>
@@ -87,7 +87,7 @@ export function LoginPage() {
             <h1 className="text-[26px] font-semibold tracking-tight text-foreground">
               欢迎回来
             </h1>
-            <p className="mt-1.5 text-[13.5px] text-muted-foreground">
+            <p className="mt-1.5 text-sm text-muted-foreground">
               登录您的账号以进入电商运营工作台
             </p>
           </div>
@@ -167,7 +167,7 @@ export function LoginPage() {
           </form>
         </main>
 
-        <footer className="flex items-center justify-between text-[11.5px] text-muted-foreground">
+        <footer className="flex items-center justify-between text-xs text-muted-foreground">
           <span>电商 Agent 运营台</span>
           <span className="font-mono">v2.0</span>
         </footer>
@@ -198,7 +198,7 @@ export function LoginPage() {
               >
                 <path d="M12 2L13.9 9.1L21 11L13.9 12.9L12 20L10.1 12.9L3 11L10.1 9.1L12 2Z" />
               </svg>
-              <span className="text-[11px] font-medium tracking-[0.28em] uppercase text-zinc-300/85">
+              <span className="text-xs font-medium tracking-[0.28em] uppercase text-zinc-300/85">
                 Commerce Intelligence
               </span>
             </div>
@@ -210,13 +210,13 @@ export function LoginPage() {
                 Agent
               </span>
             </h2>
-            <p className="mt-2 text-[13px] leading-relaxed text-zinc-300/75">
+            <p className="mt-2 text-sm leading-relaxed text-zinc-300/75">
               以确定性财务核算与实时市场证据，驱动每日电商经营决策。
             </p>
           </div>
 
           {/* Bottom Minimal Hairline Anchor */}
-          <div className="pointer-events-none absolute inset-x-10 bottom-8 flex items-center justify-between border-t border-white/15 pt-4 text-[10.5px] font-medium tracking-[0.18em] uppercase text-zinc-300/75 select-none xl:inset-x-12 xl:bottom-9">
+          <div className="pointer-events-none absolute inset-x-10 bottom-8 flex items-center justify-between border-t border-white/15 pt-4 text-[12.5px] font-medium tracking-[0.18em] uppercase text-zinc-300/75 select-none xl:inset-x-12 xl:bottom-9">
             <span>Margin &amp; ROI</span>
             <span className="h-1 w-1 rounded-full bg-white/30" />
             <span>MCP Live Data</span>

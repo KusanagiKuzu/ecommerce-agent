@@ -80,6 +80,10 @@ export const competitorsApi = {
       method: "PATCH",
       body: JSON.stringify({ active }),
     }),
+  deleteWatch: (watchId: number) =>
+    apiFetch<void>(`/api/competitors/${watchId}`, {
+      method: "DELETE",
+    }),
   getHistory: (watchId: number) =>
     apiFetch<WatchHistoryResponse>(`/api/competitors/${watchId}/history`),
   collectWatch: (watchId: number) =>

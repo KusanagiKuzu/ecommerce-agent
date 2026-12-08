@@ -288,7 +288,7 @@ export function SettingsPage() {
       <section className="grid grid-cols-2 gap-y-4 border-b border-border-subtle pb-6 sm:grid-cols-4 sm:divide-x sm:divide-border-subtle">
         <div className="sm:pr-6">
           <div className="text-xs text-muted-foreground">已配置连接</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(connections.length)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
@@ -298,7 +298,7 @@ export function SettingsPage() {
 
         <div className="sm:px-6">
           <div className="text-xs text-muted-foreground">当前启用</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(enabledCount)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
@@ -308,7 +308,7 @@ export function SettingsPage() {
 
         <div className="sm:px-6">
           <div className="text-xs text-muted-foreground">查询缓存</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(cacheTotal)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
@@ -330,13 +330,13 @@ export function SettingsPage() {
       {/* Borderless MCP Connection Table */}
       <section className="mt-7">
         <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-[14px] font-semibold text-foreground">MCP 连接列表</h2>
+          <h2 className="text-base font-semibold text-foreground">MCP 连接列表</h2>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-[13px]">
+          <table className="w-full border-collapse text-sm">
             <thead>
-              <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+              <tr className="border-b border-border text-xs font-medium text-muted-foreground">
                 <th className="py-2.5 pr-4 text-left font-medium">连接名称</th>
                 <th className="py-2.5 px-4 text-left font-medium">传输方式</th>
                 <th className="py-2.5 px-4 text-left font-medium">Endpoint / 命令</th>
@@ -365,7 +365,7 @@ export function SettingsPage() {
                       <td className="py-3 pr-4">
                         <div className="font-medium text-foreground">{c.name}</div>
                         {c.market_source && (
-                          <div className="mt-0.5 text-[11px] text-success">
+                          <div className="mt-0.5 text-xs text-success">
                             优先市场数据源
                           </div>
                         )}
@@ -373,7 +373,7 @@ export function SettingsPage() {
                       <td className="py-3 px-4 font-mono text-xs text-foreground-secondary">
                         {c.transport}
                       </td>
-                      <td className="py-3 px-4 max-w-[300px] truncate font-mono text-xs text-muted-foreground">
+                      <td className="py-3 px-4 max-w-[360px] truncate font-mono text-xs text-muted-foreground">
                         {c.transport === "stdio"
                           ? `${c.command || ""} ${(c.args ?? []).join(" ")}`.trim()
                           : c.endpoint}
@@ -396,7 +396,7 @@ export function SettingsPage() {
                         {test && (
                           <div
                             className={cn(
-                              "mt-1 inline-flex items-center gap-1 text-[11px]",
+                              "mt-1 inline-flex items-center gap-1 text-xs",
                               test.ok ? "text-success" : "text-danger",
                             )}
                           >
@@ -520,7 +520,7 @@ export function SettingsPage() {
                     "无法获取工具列表"}
                 </div>
               ) : (
-                <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden lg:grid-cols-[minmax(0,1fr)_380px]">
+                <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-hidden lg:grid-cols-[minmax(0,1fr)_440px]">
                   <div className="max-h-[55vh] divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-subtle">
                     {activeToolsList.length === 0 ? (
                       <div className="py-10 text-center text-xs text-muted-foreground">
@@ -594,7 +594,7 @@ export function SettingsPage() {
                           {toolCallBusy ? "调用中…" : "执行工具调用"}
                         </Button>
                         {toolCallOutput && (
-                          <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-[11.5px] leading-relaxed text-foreground">
+                          <pre className="max-h-56 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle p-3 font-mono text-xs leading-relaxed text-foreground">
                             {toolCallOutput}
                           </pre>
                         )}

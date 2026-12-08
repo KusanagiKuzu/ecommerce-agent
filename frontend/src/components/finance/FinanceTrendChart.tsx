@@ -124,14 +124,14 @@ export function FinanceTrendChart({
       chart.setOption(
         {
           animationDuration: 260,
-          grid: { left: 48, right: 12, top: 14, bottom: 26 },
+          grid: { left: 58, right: 14, top: 16, bottom: 28 },
           tooltip: {
             trigger: "axis",
             backgroundColor: "#18181b",
             borderColor: "#27272a",
             borderWidth: 1,
-            padding: [10, 12],
-            textStyle: { color: "#fafafa", fontSize: 12 },
+            padding: [12, 14],
+            textStyle: { color: "#fafafa", fontSize: 14 },
             axisPointer: {
               type: "line",
               lineStyle: { color: isDark ? "#3f3f46" : "#d4d4d8", width: 1, type: "dashed" },
@@ -154,13 +154,13 @@ export function FinanceTrendChart({
                   ? `${formatRoi(point.ad_roi) ?? "缺失"} / ${formatRoi(point.breakeven_roi) ?? "缺失"}`
                   : "字段缺失";
               return `
-                <div style="min-width:186px">
-                  <div style="font-size:11px;color:#a1a1aa;margin-bottom:6px;font-variant-numeric:tabular-nums">${point.date}</div>
+                <div style="min-width:210px">
+                  <div style="font-size:13px;color:#a1a1aa;margin-bottom:6px;font-variant-numeric:tabular-nums">${point.date}</div>
                   ${row("#818cf8", "销售额", formatMoney(point.sales) ?? "字段缺失")}
                   ${row("#10b981", "毛利", formatMoney(point.gross_profit) ?? "字段缺失")}
                   ${row("#a78bfa", "净利", formatMoney(point.net_profit) ?? "字段缺失")}
                   ${row("#f59e0b", "广告费", formatMoney(point.ad_spend) ?? "字段缺失")}
-                  <div style="margin-top:6px;padding-top:6px;border-top:1px solid #27272a;display:flex;justify-content:space-between;gap:12px;font-size:11px">
+                  <div style="margin-top:6px;padding-top:6px;border-top:1px solid #27272a;display:flex;justify-content:space-between;gap:12px;font-size:13px">
                     <span style="color:#a1a1aa">推广 / 保本 ROI</span>
                     <span style="font-weight:600;font-variant-numeric:tabular-nums">${roiStr}</span>
                   </div>
@@ -173,7 +173,7 @@ export function FinanceTrendChart({
             data: dates,
             axisLine: { lineStyle: { color: gridLine } },
             axisTick: { show: false },
-            axisLabel: { color: muted, fontSize: 11, margin: 10 },
+            axisLabel: { color: muted, fontSize: 13, margin: 10 },
           },
           yAxis: {
             type: "value",
@@ -181,7 +181,7 @@ export function FinanceTrendChart({
             splitLine: { lineStyle: { color: gridLine, type: "solid" } },
             axisLabel: {
               color: muted,
-              fontSize: 11,
+              fontSize: 13,
               formatter: (v: number) => {
                 if (v === 0) return "¥0";
                 if (Math.abs(v) >= 10000) return `¥${(v / 10000).toFixed(1)}w`;
@@ -228,5 +228,5 @@ export function FinanceTrendChart({
     );
   }
 
-  return <div ref={containerRef} className="h-[248px] w-full" />;
+  return <div ref={containerRef} className="h-[272px] w-full" />;
 }

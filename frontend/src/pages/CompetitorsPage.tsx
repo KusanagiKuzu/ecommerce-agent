@@ -2,15 +2,19 @@ import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
+  ArrowLeft,
+  Download,
   ExternalLink,
   FileText,
   History,
   Pause,
   Play,
   Plus,
+  Printer,
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
 } from "lucide-react";
 import {
   competitorsApi,
@@ -18,7 +22,7 @@ import {
   type WatchItem,
 } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
-import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { StructuredCompetitorReportView } from "@/components/competitors/StructuredCompetitorReportView";
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import {
@@ -68,9 +72,11 @@ export function CompetitorsPage() {
   const [searchBusy, setSearchBusy] = React.useState(false);
   const [searchMsg, setSearchMsg] = React.useState<string | null>(null);
 
-  // Reports & history modal
+  // Dedicated sub-pages & reports
+  const [activeView, setActiveView] = React.useState<
+    "list" | "group-report" | "watch-detail"
+  >("list");
   const [groupReport, setGroupReport] = React.useState<string | null>(null);
-  const [groupReportOpen, setGroupReportOpen] = React.useState(false);
   const [collectingId, setCollectingId] = React.useState<number | null>(null);
   const [historyWatch, setHistoryWatch] = React.useState<WatchItem | null>(null);
   const [watchReport, setWatchReport] = React.useState<string | null>(null);
@@ -148,12 +154,38 @@ export function CompetitorsPage() {
       }),
   });
 
+  const deleteWatchMutation = useMutation({
+    mutationFn: (watchId: number) => competitorsApi.deleteWatch(watchId),
+    onSuccess: (_, watchId) => {
+      if (historyWatch?.id === watchId) {
+        setHistoryWatch(null);
+        setWatchReport(null);
+        setActiveView("list");
+      }
+      setBannerMsg({ type: "ok", text: "已删除该关注商品及其历史快照" });
+      qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+      qc.invalidateQueries({ queryKey: ["competitor-analysis"] });
+    },
+    onError: (err) =>
+      setBannerMsg({
+        type: "err",
+        text: err instanceof Error ? err.message : "删除失败",
+      }),
+  });
+
+  const handleDeleteWatch = (w: WatchItem) => {
+    if (!window.confirm(`确定删除关注商品「${w.name}」吗？其历史快照也会一并移除。`)) {
+      return;
+    }
+    deleteWatchMutation.mutate(w.id);
+  };
+
   const groupReportMutation = useMutation({
     mutationFn: () => competitorsApi.generateGroupReport(Number(days), typeParam),
     onSuccess: (res) => {
       setGroupReport(res.report);
-      setGroupReportOpen(true);
-      setBannerMsg({ type: "ok", text: "分组变动分析报告已生成，已打开独立阅读窗口" });
+      setActiveView("group-report");
+      setBannerMsg({ type: "ok", text: "分组变动分析报告已生成，已进入独立报告页" });
     },
     onError: (err) =>
       setBannerMsg({
@@ -255,6 +287,18 @@ export function CompetitorsPage() {
   const activeCount = watches.filter((w) => w.active).length;
   const pausedCount = watches.length - activeCount;
 
+  const downloadMarkdown = (filename: string, text: string) => {
+    const blob = new Blob([text], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <AppShell
       title="市场商品动态"
@@ -263,7 +307,7 @@ export function CompetitorsPage() {
         <>
           <Select value={productType} onValueChange={setProductType}>
             <SelectTrigger
-              className="h-8 w-[124px] border-border-subtle bg-surface-subtle/60 text-xs font-medium"
+              className="h-9 w-[154px] border-border-subtle bg-surface-subtle/60 text-xs font-medium"
               aria-label="按商品类型筛选"
             >
               <SelectValue />
@@ -280,7 +324,7 @@ export function CompetitorsPage() {
 
           <Select value={days} onValueChange={setDays}>
             <SelectTrigger
-              className="h-8 w-[112px] border-border-subtle bg-surface-subtle/60 text-xs font-medium"
+              className="h-9 w-[138px] border-border-subtle bg-surface-subtle/60 text-xs font-medium"
               aria-label="选择分析周期"
             >
               <SelectValue />
@@ -332,11 +376,261 @@ export function CompetitorsPage() {
         </div>
       )}
 
-      {/* Mercury/Square open borderless 4-column summary strip */}
+      {/* Dedicated Full-Width Sub-Page 1: Group Competitor Analysis Report */}
+      {activeView === "group-report" ? (
+        <section className="space-y-6">
+          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle pb-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setActiveView("list")}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回市场商品动态
+              </Button>
+              <div className="min-w-0">
+                <h2 className="text-lg font-semibold text-foreground truncate">
+                  AI 分组商品变动分析报告（最近 {days} 天）
+                </h2>
+                <p className="mt-0.5 text-xs text-muted-foreground">
+                  {typeParam ? `商品类型：${typeParam}` : "全部关注商品"} · 核心结论与分维度重点卡片
+                </p>
+              </div>
+            </div>
+            <div className="no-print flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!totals?.compared || groupReportMutation.isPending}
+                onClick={() => groupReportMutation.mutate()}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {groupReportMutation.isPending ? "生成中…" : "重新生成"}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!groupReport}
+                onClick={() =>
+                  groupReport &&
+                  downloadMarkdown(
+                    `商品分组变动报告-${typeParam || "全部"}-${days}天.md`,
+                    groupReport,
+                  )
+                }
+              >
+                <Download className="h-3.5 w-3.5" />
+                导出 (.md)
+              </Button>
+              <Button variant="ghost" size="sm" onClick={() => window.print()}>
+                <Printer className="h-3.5 w-3.5" />
+                打印报告
+              </Button>
+            </div>
+          </header>
+
+          {/* Key numbers strip for instant scanning */}
+          <div className="grid grid-cols-2 gap-4 rounded-xl border border-border-subtle bg-surface-subtle/35 p-4 sm:grid-cols-4">
+            <div>
+              <div className="text-xs text-muted-foreground">关注商品</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">
+                {formatNumber(totals?.watches ?? watches.length)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground">可对比快照</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">
+                {formatNumber(totals?.compared ?? 0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground">发生变动商品</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">
+                {formatNumber(totals?.changed ?? 0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-muted-foreground">价格波动</div>
+              <div
+                className={cn(
+                  "mt-1 text-xl font-semibold tabular-nums",
+                  (totals?.price_changes ?? 0) > 0 ? "text-warning" : "text-foreground",
+                )}
+              >
+                {formatNumber(totals?.price_changes ?? 0)}
+              </div>
+            </div>
+          </div>
+
+          <StructuredCompetitorReportView content={groupReport} />
+        </section>
+      ) : activeView === "watch-detail" && historyWatch ? (
+        /* Dedicated Full-Width Sub-Page 2: Single Watch History & Report */
+        <section className="space-y-6">
+          <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border-subtle pb-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setActiveView("list")}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回市场商品动态
+              </Button>
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg font-semibold text-foreground truncate">
+                    {historyWatch.name}
+                  </h2>
+                  <a
+                    href={historyWatch.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-muted-foreground hover:text-foreground"
+                    title="打开原商品链接"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                  </a>
+                </div>
+                <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+                  {historyWatch.product_type} ·{" "}
+                  {PLATFORM_LABELS[historyWatch.platform] || historyWatch.platform} ·{" "}
+                  商品 ID：{historyWatch.product_id}
+                </p>
+              </div>
+            </div>
+            <div className="no-print flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={collectingId === historyWatch.id}
+                onClick={() => collectWatchMutation.mutate(historyWatch.id)}
+              >
+                <RefreshCw
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    collectingId === historyWatch.id && "animate-spin",
+                  )}
+                />
+                {collectingId === historyWatch.id ? "采集中…" : "立即采集"}
+              </Button>
+              <Button
+                size="sm"
+                disabled={
+                  !historyQuery.data?.history?.length ||
+                  watchReportMutation.isPending
+                }
+                onClick={() => watchReportMutation.mutate(historyWatch.id)}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {watchReportMutation.isPending ? "分析中…" : "生成单品变动报告"}
+              </Button>
+              {watchReport && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    downloadMarkdown(
+                      `单品变动报告-${historyWatch.name}.md`,
+                      watchReport,
+                    )
+                  }
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  导出 (.md)
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-danger hover:bg-danger-soft hover:text-danger"
+                disabled={deleteWatchMutation.isPending}
+                onClick={() => handleDeleteWatch(historyWatch)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除
+              </Button>
+            </div>
+          </header>
+
+          {watchReport && (
+            <div className="space-y-2">
+              <h3 className="text-base font-semibold text-foreground">
+                AI 单品变动分析报告
+              </h3>
+              <StructuredCompetitorReportView content={watchReport} />
+            </div>
+          )}
+
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-semibold text-foreground">
+                采集快照历史（共 {historyQuery.data?.history?.length ?? 0} 条）
+              </h3>
+            </div>
+            <div className="overflow-x-auto rounded-xl border border-border-subtle bg-surface">
+              {historyQuery.isLoading ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  正在加载快照历史…
+                </div>
+              ) : !historyQuery.data?.history?.length ? (
+                <div className="py-12 text-center text-xs text-muted-foreground">
+                  暂无历史快照，可点击右上角「立即采集」获取首条商品快照。
+                </div>
+              ) : (
+                <table className="w-full border-collapse text-sm">
+                  <thead>
+                    <tr className="border-b border-border bg-surface-subtle/50 text-xs font-medium text-muted-foreground">
+                      <th className="py-2.5 px-4 text-left font-medium">采集时间</th>
+                      <th className="py-2.5 px-4 text-left font-medium">商品标题</th>
+                      <th className="py-2.5 px-4 text-right font-medium">价格</th>
+                      <th className="py-2.5 px-4 text-left font-medium">促销 / 卖点摘要</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle">
+                    {historyQuery.data.history.map((snap, i) => {
+                      const fields =
+                        snap.fields && typeof snap.fields === "object"
+                          ? (snap.fields as Record<string, unknown>)
+                          : {};
+                      const title = String(snap.title ?? fields.title ?? "快照记录");
+                      const price = snap.price ?? fields.price;
+                      const promo =
+                        snap.promo ??
+                        fields.promo ??
+                        fields.selling_points ??
+                        fields.shop_name;
+                      return (
+                        <tr key={i} className="hover:bg-surface-hover/50">
+                          <td className="py-3 px-4 whitespace-nowrap tabular-nums text-xs text-muted-foreground">
+                            {new Date(snap.captured_at).toLocaleString("zh-CN")}
+                          </td>
+                          <td className="py-3 px-4 font-medium text-foreground">
+                            {title}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap font-semibold tabular-nums text-foreground">
+                            {price != null && price !== "" ? `¥${price}` : "—"}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-foreground-secondary max-w-[360px] truncate">
+                            {promo ? String(promo) : "—"}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : (
+        <>
+          {/* Mercury/Square open borderless 4-column summary strip */}
       <section className="grid grid-cols-2 gap-y-4 border-b border-border-subtle pb-6 sm:grid-cols-4 sm:divide-x sm:divide-border-subtle">
         <div className="sm:pr-6">
           <div className="text-xs text-muted-foreground">关注商品</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(totals?.watches ?? watches.length)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground tabular-nums">
@@ -346,7 +640,7 @@ export function CompetitorsPage() {
 
         <div className="sm:px-6">
           <div className="text-xs text-muted-foreground">可对比快照</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(totals?.compared ?? 0)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
@@ -356,7 +650,7 @@ export function CompetitorsPage() {
 
         <div className="sm:px-6">
           <div className="text-xs text-muted-foreground">发生变动商品</div>
-          <div className="mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
+          <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
             {formatNumber(totals?.changed ?? 0)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
@@ -368,7 +662,7 @@ export function CompetitorsPage() {
           <div className="text-xs text-muted-foreground">价格波动</div>
           <div
             className={cn(
-              "mt-1.5 text-[28px] font-semibold tracking-tight tabular-nums leading-none",
+              "mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none",
               (totals?.price_changes ?? 0) > 0 ? "text-warning" : "text-foreground",
             )}
           >
@@ -382,28 +676,28 @@ export function CompetitorsPage() {
         </div>
       </section>
 
-      {/* Compact entry bar for generated Group AI Report (opens in Dialog) */}
+      {/* Compact entry bar for generated Group AI Report (opens dedicated full-width page) */}
       {groupReport && (
         <section className="mt-6">
           <button
             type="button"
-            onClick={() => setGroupReportOpen(true)}
+            onClick={() => setActiveView("group-report")}
             className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-surface-subtle/40 px-4 py-3 text-left transition-colors hover:border-border-strong hover:bg-surface-hover/60 cursor-pointer"
           >
             <div className="flex items-center gap-3 min-w-0">
-              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
                 <FileText className="h-4 w-4" />
               </span>
               <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-foreground">
+                <div className="text-sm font-semibold text-foreground">
                   AI 分组商品变动分析报告（最近 {days} 天）
                 </div>
                 <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                  点击打开独立窗口阅读完整变动分析报告
+                  点击进入独立整页，查看核心结论横幅与分维度重点卡片
                 </div>
               </div>
             </div>
-            <span className="shrink-0 text-xs font-medium text-foreground">查看报告</span>
+            <span className="shrink-0 text-xs font-medium text-foreground">进入报告页 →</span>
           </button>
         </section>
       )}
@@ -411,13 +705,13 @@ export function CompetitorsPage() {
       {/* Group breakdown table (if groups exist) */}
       {groups.length > 0 && (
         <section className="mt-7 border-b border-border-subtle pb-7">
-          <h2 className="mb-3 text-[13.5px] font-semibold text-foreground">
+          <h2 className="mb-3 text-sm font-semibold text-foreground">
             按商品类型汇总变动
           </h2>
           <div className="overflow-x-auto">
-            <table className="w-full border-collapse text-[13px]">
+            <table className="w-full border-collapse text-sm">
               <thead>
-                <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+                <tr className="border-b border-border text-xs font-medium text-muted-foreground">
                   <th className="py-2 pr-4 text-left font-medium">商品类型</th>
                   <th className="py-2 px-4 text-right font-medium">关注数</th>
                   <th className="py-2 px-4 text-right font-medium">可对比</th>
@@ -495,9 +789,9 @@ export function CompetitorsPage() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-[13px]">
+          <table className="w-full border-collapse text-sm">
             <thead>
-              <tr className="border-b border-border text-[11.5px] font-medium text-muted-foreground">
+              <tr className="border-b border-border text-xs font-medium text-muted-foreground">
                 <th className="py-2.5 pr-4 text-left font-medium">商品名称</th>
                 <th className="py-2.5 px-4 text-left font-medium">商品类型</th>
                 <th className="py-2.5 px-4 text-left font-medium">平台</th>
@@ -537,7 +831,7 @@ export function CompetitorsPage() {
                           <ExternalLink className="h-3.5 w-3.5" />
                         </a>
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                      <div className="mt-0.5 font-mono text-xs text-muted-foreground">
                         {w.product_id}
                       </div>
                     </td>
@@ -564,7 +858,7 @@ export function CompetitorsPage() {
                       {w.last_error ? (
                         <span className="inline-flex items-center gap-1 text-warning">
                           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                          <span className="max-w-[240px] truncate" title={w.last_error}>
+                          <span className="max-w-[280px] truncate" title={w.last_error}>
                             {w.last_error}
                           </span>
                         </span>
@@ -594,10 +888,11 @@ export function CompetitorsPage() {
                           onClick={() => {
                             setWatchReport(null);
                             setHistoryWatch(w);
+                            setActiveView("watch-detail");
                           }}
                         >
                           <History className="h-3.5 w-3.5" />
-                          历史
+                          详情与报告
                         </Button>
                         <Button
                           variant="ghost"
@@ -621,6 +916,16 @@ export function CompetitorsPage() {
                             </>
                           )}
                         </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="text-danger hover:bg-danger-soft hover:text-danger"
+                          disabled={deleteWatchMutation.isPending}
+                          onClick={() => handleDeleteWatch(w)}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          删除
+                        </Button>
                       </div>
                     </td>
                   </tr>
@@ -630,6 +935,8 @@ export function CompetitorsPage() {
           </table>
         </div>
       </section>
+        </>
+      )}
 
       {/* Add Watch Dialog (Manual URL + MCP Search) */}
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
@@ -739,7 +1046,7 @@ export function CompetitorsPage() {
             <div className="space-y-3.5">
               <form onSubmit={handleProductSearch} className="flex gap-2">
                 <Select value={searchPlatform} onValueChange={setSearchPlatform}>
-                  <SelectTrigger className="h-9 w-[104px] text-xs">
+                  <SelectTrigger className="h-9 w-[126px] text-xs">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -808,127 +1115,6 @@ export function CompetitorsPage() {
               )}
             </div>
           )}
-        </DialogContent>
-      </Dialog>
-
-      {/* Watch History & Single Report Dialog */}
-      <Dialog
-        open={Boolean(historyWatch)}
-        onOpenChange={(open) => {
-          if (!open) {
-            setHistoryWatch(null);
-            setWatchReport(null);
-          }
-        }}
-      >
-        <DialogContent className="max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{historyWatch?.name}</DialogTitle>
-            <DialogDescription>
-              {historyWatch?.product_type} ·{" "}
-              {historyWatch ? PLATFORM_LABELS[historyWatch.platform] || historyWatch.platform : ""} ·{" "}
-              {historyWatch?.product_id}
-            </DialogDescription>
-          </DialogHeader>
-
-          <div className="space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-muted-foreground">
-                采集快照历史（共 {historyQuery.data?.history?.length ?? 0} 条）
-              </span>
-              <div className="flex items-center gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={!historyWatch || collectingId === historyWatch.id}
-                  onClick={() =>
-                    historyWatch && collectWatchMutation.mutate(historyWatch.id)
-                  }
-                >
-                  <RefreshCw
-                    className={cn(
-                      "h-3.5 w-3.5",
-                      historyWatch && collectingId === historyWatch.id && "animate-spin",
-                    )}
-                  />
-                  {historyWatch && collectingId === historyWatch.id ? "采集中…" : "立即采集"}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={
-                    !historyQuery.data?.history?.length ||
-                    watchReportMutation.isPending
-                  }
-                  onClick={() =>
-                    historyWatch && watchReportMutation.mutate(historyWatch.id)
-                  }
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  {watchReportMutation.isPending ? "分析中…" : "生成单品变动报告"}
-                </Button>
-              </div>
-            </div>
-
-            {watchReport && (
-              <div className="max-h-60 overflow-y-auto rounded-lg border border-border bg-surface-subtle/50 p-4 text-xs leading-relaxed">
-                <MarkdownContent content={watchReport} />
-              </div>
-            )}
-
-            <div className="max-h-64 divide-y divide-border-subtle overflow-y-auto border-t border-border-subtle">
-              {historyQuery.isLoading ? (
-                <div className="py-8 text-center text-xs text-muted-foreground">
-                  正在加载快照历史…
-                </div>
-              ) : !historyQuery.data?.history?.length ? (
-                <div className="py-8 text-center text-xs text-muted-foreground">
-                  暂无历史快照，等待定时采集任务执行后自动记录。
-                </div>
-              ) : (
-                historyQuery.data.history.map((snap, i) => (
-                  <div
-                    key={i}
-                    className="flex items-center justify-between gap-3 py-2.5 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate font-medium text-foreground">
-                        {snap.title || "快照记录"}
-                      </div>
-                      <div className="mt-0.5 text-muted-foreground tabular-nums">
-                        {new Date(snap.captured_at).toLocaleString("zh-CN")}
-                        {snap.promo ? ` · ${snap.promo}` : ""}
-                      </div>
-                    </div>
-                    <div className="shrink-0 font-semibold tabular-nums text-foreground">
-                      {snap.price != null ? `¥${snap.price}` : "—"}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Group AI Report Dialog */}
-      <Dialog open={groupReportOpen} onOpenChange={setGroupReportOpen}>
-        <DialogContent className="max-w-3xl max-h-[85vh] flex flex-col">
-          <DialogHeader>
-            <DialogTitle>AI 分组商品变动分析报告（最近 {days} 天）</DialogTitle>
-            <DialogDescription>
-              {typeParam ? `商品类型：${typeParam}` : "全部关注商品"} · 基于周期快照自动生成
-            </DialogDescription>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
-            {groupReport ? (
-              <MarkdownContent content={groupReport} />
-            ) : (
-              <div className="py-10 text-center text-xs text-muted-foreground">
-                暂无分组变动报告。
-              </div>
-            )}
-          </div>
         </DialogContent>
       </Dialog>
     </AppShell>

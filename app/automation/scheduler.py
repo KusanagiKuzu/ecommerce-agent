@@ -27,6 +27,9 @@ from app.integrations.kleardata import (
     MCP_QUERY_CREDIT_LIMIT,
     KlearData,
     approval_requested,
+    is_failover_error,
+    run_detail_with_escalation,
+    run_with_failover,
 )
 from app.integrations.mcp_client import McpError
 from app.services.competitors import SHANGHAI, detail_snapshot
@@ -276,6 +279,7 @@ class AutomationScheduler:
             self.competitor_day = day
 
         problem = "已启用的 MCP 中暂无已适配的商品详情工具"
+        compatible_providers: list[KlearData] = []
         for source in sources:
             key = (source.id, source.revision)
             provider = KlearData(source)
@@ -286,13 +290,16 @@ class AutomationScheduler:
                 problem = str(exc)
                 continue
             if self.detail_capabilities[key]:
-                await self.poll_watches(day, provider, work)
-                if comp_task:
-                    comp_task.last_run = now
-                    comp_task.status = TaskStatus.SUCCESS
-                    comp_task.run_count += 1
-                    comp_task.last_result = {"day": day.isoformat(), "watches": len(work)}
-                return
+                compatible_providers.append(provider)
+
+        if compatible_providers:
+            await self.poll_watches(day, compatible_providers, work)
+            if comp_task:
+                comp_task.last_run = now
+                comp_task.status = TaskStatus.SUCCESS
+                comp_task.run_count += 1
+                comp_task.last_result = {"day": day.isoformat(), "watches": len(work)}
+            return
 
         with self.sessions.begin() as db:
             db.execute(update(Watch).where(*pending).values(last_error=problem))
@@ -321,26 +328,35 @@ class AutomationScheduler:
                 if work
                 else []
             )
+        compatible_providers: list[KlearData] = []
         for source in sources:
             provider = KlearData(source)
-            if await provider.supports_detail_requests():
-                await self.poll_watches(day, provider, work)
-                return
+            try:
+                if await provider.supports_detail_requests():
+                    compatible_providers.append(provider)
+            except McpError:
+                continue
+        if compatible_providers:
+            await self.poll_watches(day, compatible_providers, work)
 
     def _diagnose_daily(self, day, report) -> None:
         with self.sessions() as db:
             diagnose_daily_report(db, day, report, self.operations_agent)
 
     async def poll_watches(self, day, provider, work) -> None:
+        providers = provider if isinstance(provider, list) else [provider]
+        if not providers:
+            return
+        primary = providers[0]
         for watch in work:
             claim = utc_now()
             with self.sessions.begin() as db:
                 begin_immediate(db)
-                source = db.get(McpConnection, provider.reference["id"])
+                source = db.get(McpConnection, primary.reference["id"])
                 if (
                     source is None
                     or not source.enabled
-                    or source.revision != provider.reference["revision"]
+                    or source.revision != primary.reference["revision"]
                 ):
                     return
                 poll = db.get(WatchPoll, (day, watch.id))
@@ -360,32 +376,41 @@ class AutomationScheduler:
                     task = WatchProviderTask(
                         day=day,
                         watch_id=watch.id,
-                        connection=provider.reference,
+                        connection=primary.reference,
                         result={},
                     )
                     db.add(task)
-                elif task.connection != provider.reference:
+                elif is_failover_error(task.result):
+                    # 若上次因额度不足/限流失败，允许重置并尝试其他备用连接
+                    task.result = {}
+                elif task.connection not in [p.reference for p in providers]:
                     current.last_error = "该次自动采集仍绑定创建任务时的 MCP 连接"
                     continue
                 payload = task.result
+                bound_ref = task.connection
                 poll.claimed_at = claim
 
+            active_provider = next(
+                (p for p in providers if p.reference == bound_ref), primary
+            )
             key = sha256(
-                f"{self.engine.url.database}:{provider.reference}:watch:{watch.platform}:{watch.product_id}:{day}".encode()
+                f"{self.engine.url.database}:{active_provider.reference}:watch:{watch.platform}:{watch.product_id}:{day}".encode()
             ).hexdigest()
             inputs = {"item_id": watch.product_id}
             try:
                 if not payload:
-                    payload = await provider.run(
-                        DETAIL_OPERATIONS[watch.platform],
-                        inputs,
+                    active_provider, payload, _used_op = await run_detail_with_escalation(
+                        providers,
+                        watch.platform,
+                        watch.product_id,
                         key,
-                        credits=MCP_QUERY_CREDIT_LIMIT,
+                        poll_attempts=2,
+                        poll_interval=2.0,
                     )
                 elif payload.get("task_ref"):
-                    payload = await provider.refresh(payload)
-                if payload.get("state") == "finished" and "result_pages" not in payload:
-                    payload = await provider.refresh(payload)
+                    payload = await active_provider.refresh(payload)
+                if payload.get("state") == "finished" and "result_pages" not in payload and "results" not in payload:
+                    payload = await active_provider.refresh(payload)
                 error = payload.get("error") or payload.get("read_error")
                 pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                 approval_required = approval_requested(payload)
@@ -397,7 +422,11 @@ class AutomationScheduler:
                 if approval_required:
                     problem = "MCP 需要额外授权后才能采集"
                 elif isinstance(error, dict):
-                    problem = error.get("code") or error.get("message")
+                    code = str(error.get("code") or "").lower()
+                    if code == "insufficient_credits" or error.get("status") == 402:
+                        problem = "外部数据源可用额度不足（请补充额度或启用备用数据源）"
+                    else:
+                        problem = error.get("code") or error.get("message")
                 elif error:
                     problem = "市场数据 MCP 返回错误"
                 elif pending:
@@ -415,6 +444,7 @@ class AutomationScheduler:
                 if not poll or not row or poll.claimed_at != claim:
                     continue
                 task = db.get(WatchProviderTask, (day, watch.id))
+                task.connection = active_provider.reference
                 task.result = payload
                 row.last_error = (
                     None if fields else str(problem or "服务未提供可保存的商品字段")[:500]

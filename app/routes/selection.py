@@ -22,6 +22,10 @@ from app.integrations.kleardata import (
     approval_upper_bound,
     credit_limit_for,
     market_provider,
+    market_providers,
+    records,
+    run_detail_with_escalation,
+    run_with_failover,
 )
 from app.integrations.mcp_client import McpClient, ToolCall
 
@@ -271,7 +275,8 @@ async def query_source(
         operation, inputs, pages, extra_run = build_query(body)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    provider = market_provider(db)
+    providers = market_providers(db)
+    provider = providers[0]
     credit_limit = credit_limit_for(body.kind, include_details=body.include_details)
     params = {
         "operation": operation,
@@ -301,9 +306,112 @@ async def query_source(
     if item.result is not None and not item.result.get("error"):
         return _source_ack(item, item.result, cached=True)
     run_key = uuid4().hex if item.result and item.result.get("error") else key
-    result = await provider.run(
-        operation, inputs, run_key, credit_limit, pages=pages, extra_run_args=extra_run
-    )
+    if body.kind == "detail":
+        provider, result, used_op = await run_detail_with_escalation(
+            providers,
+            body.platform,
+            body.product_id,
+            run_key,
+        )
+        if used_op != operation or provider.reference != params["connection"]:
+            operation = used_op
+            params = {**params, "operation": used_op, "connection": provider.reference}
+            begin_immediate(db)
+            db.refresh(item)
+            item.request = params
+            db.commit()
+    else:
+        provider, result = await run_with_failover(
+            providers,
+            operation,
+            inputs,
+            run_key,
+            credit_limit,
+            pages=pages,
+            extra_run_args=extra_run,
+        )
+        if provider.reference != params["connection"]:
+            params = {**params, "connection": provider.reference}
+            begin_immediate(db)
+            db.refresh(item)
+            item.request = params
+            db.commit()
+
+        # 若默认低成本时间窗口查到 0 条记录（且未报错），自动放宽时间窗口补查一次
+        if (
+            body.kind in {"monthly", "ranking"}
+            and not body.start
+            and not body.end
+            and isinstance(result, dict)
+            and not result.get("error")
+            and not approval_digest(result)
+            and not records(result)
+        ):
+            wider_months = 6 if body.kind == "monthly" else 3
+            wider_inputs = {
+                **inputs,
+                "time": {"last_complete_months": wider_months},
+                "limit": wider_months if body.kind == "monthly" else 5,
+            }
+            w_provider, w_result = await run_with_failover(
+                providers,
+                operation,
+                wider_inputs,
+                uuid4().hex,
+                max(credit_limit, 160),
+                pages=pages,
+                extra_run_args=extra_run,
+            )
+            if isinstance(w_result, dict) and not w_result.get("error") and records(w_result):
+                provider = w_provider
+                result = w_result
+                params = {**params, "connection": provider.reference, "input": wider_inputs}
+                begin_immediate(db)
+                db.refresh(item)
+                item.request = params
+                db.commit()
+
+        # 若小红书低价直连接口上游偶发失败（不扣费），自动切换组合检索接口补抓一次
+        if (
+            body.kind == "social"
+            and body.platform == "xhs"
+            and operation == "social.xhs.note.search"
+            and isinstance(result, dict)
+            and (result.get("completion") or {}).get("kind") == "failed"
+        ):
+            alt_inputs = {
+                "platform": "xhs",
+                "query": body.keyword,
+                "pages": 1,
+                "include_details": False,
+                "include_comments": False,
+            }
+            alt_provider, alt_result = await run_with_failover(
+                providers,
+                "search_social_content",
+                alt_inputs,
+                uuid4().hex,
+                credit_limit,
+                pages=1,
+            )
+            if (
+                isinstance(alt_result, dict)
+                and not alt_result.get("error")
+                and (alt_result.get("completion") or {}).get("kind") != "failed"
+            ):
+                provider = alt_provider
+                result = alt_result
+                operation = "search_social_content"
+                params = {
+                    **params,
+                    "operation": operation,
+                    "connection": provider.reference,
+                    "input": alt_inputs,
+                }
+                begin_immediate(db)
+                db.refresh(item)
+                item.request = params
+                db.commit()
 
     # 若默认条件下触发数据量超限或待审批（>100 积分），自动尝试一次精简次要明细的均衡规格
     over_budget = _is_cap_exceeded(result) or (
@@ -314,7 +422,8 @@ async def query_source(
         fallback = compact_fallback_query(body, operation, inputs, extra_run)
         if fallback is not None:
             fb_inputs, fb_extra = fallback
-            fb_result = await provider.run(
+            provider, fb_result = await run_with_failover(
+                providers,
                 operation,
                 fb_inputs,
                 uuid4().hex,
@@ -326,9 +435,15 @@ async def query_source(
                 bool(approval_digest(fb_result))
                 and (approval_upper_bound(fb_result) or 0) > credit_limit
             ):
+                params = {
+                    **params,
+                    "connection": provider.reference,
+                    "input": fb_inputs,
+                    "extra_run": fb_extra,
+                }
                 begin_immediate(db)
                 db.refresh(item)
-                item.request = {**params, "input": fb_inputs, "extra_run": fb_extra}
+                item.request = params
                 db.commit()
                 result = fb_result
 

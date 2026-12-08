@@ -163,7 +163,7 @@ export function RagPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_340px] lg:gap-10">
+      <div className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-10">
         {/* Left: Knowledge Q&A & Semantic Search (Slite style) */}
         <section className="min-w-0 space-y-5">
           <div className="flex items-center justify-between">
@@ -233,7 +233,7 @@ export function RagPage() {
               </div>
             ) : chatResult ? (
               <div className="space-y-5 pt-2">
-                <div className="whitespace-pre-wrap text-[13.5px] leading-7 text-foreground">
+                <div className="whitespace-pre-wrap text-sm leading-7 text-foreground">
                   {chatResult.answer}
                 </div>
                 {chatResult.sources.length > 0 && (
@@ -298,7 +298,7 @@ export function RagPage() {
         {/* Right: Document Inventory Rail */}
         <aside className="border-t border-border-subtle pt-6 lg:border-l lg:border-t-0 lg:pl-8 lg:pt-0">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-[13px] font-semibold text-foreground">
+            <h2 className="text-sm font-semibold text-foreground">
               已入库文档（{docs.length}）
             </h2>
           </div>
@@ -320,7 +320,7 @@ export function RagPage() {
                         {doc.filename || doc.title || `文档 #${doc.id}`}
                       </span>
                     </div>
-                    <div className="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+                    <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
                       {doc.file_type || "doc"}
                       {doc.chunk_count != null ? ` · ${doc.chunk_count} 分片` : ""}
                     </div>

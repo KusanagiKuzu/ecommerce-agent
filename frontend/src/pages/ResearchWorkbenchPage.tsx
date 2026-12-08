@@ -142,6 +142,14 @@ export function ResearchWorkbenchPage() {
 
   const scopeInputRef = React.useRef<HTMLInputElement | null>(null);
   const productIdInputRef = React.useRef<HTMLInputElement | null>(null);
+  const unmountedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   // Keep platform valid when query kind changes
   const handleQueryKindChange = (next: QueryKind) => {
@@ -249,8 +257,10 @@ export function ResearchWorkbenchPage() {
         );
 
       for (let attempt = 1; isPending(latest) && attempt <= 25; attempt++) {
+        if (unmountedRef.current) return "采集已在后台继续进行。";
         setQueryProgress(`正在采集数据，请稍候（已等待 ${attempt * 3} 秒）…`);
         await new Promise((resolve) => setTimeout(resolve, 3000));
+        if (unmountedRef.current) return "采集已在后台继续进行。";
         latest = await aiWorkspaceApi.refreshResearchSource(researchId, latest.id);
       }
 
@@ -1680,152 +1690,170 @@ export function ResearchWorkbenchPage() {
         </section>
       </div>
 
-      {/* Evidence Source Detail Dialog */}
+      {/* Evidence Source Detail Dialog (keep Dialog mounted so Radix cleanly releases body pointer-events & scroll lock) */}
       {(() => {
-        if (!detail || viewingSourceId == null) return null;
-        const idx = detail.tasks.findIndex((t) => t.id === viewingSourceId);
-        if (idx === -1) return null;
-        const task = detail.tasks[idx];
-        const source = (detail.sources[idx] ?? {}) as Record<string, unknown>;
-        const srcInfo = (source.source ?? {}) as Record<string, unknown>;
+        const idx =
+          detail && viewingSourceId != null
+            ? detail.tasks.findIndex((t) => t.id === viewingSourceId)
+            : -1;
+        const task = idx >= 0 && detail ? detail.tasks[idx] : null;
+        const source =
+          idx >= 0 && detail
+            ? ((detail.sources[idx] ?? {}) as Record<string, unknown>)
+            : null;
+        const srcInfo = ((source?.source ?? {}) as Record<string, unknown>);
         const dialogTitle =
-          source.kind === "mcp"
-            ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
-            : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`;
-        const dialogTags = describeSourceQueryTags(
-          String(source.kind ?? task.kind ?? ""),
-          task.request,
-          source,
-        );
+          task && source
+            ? source.kind === "mcp"
+              ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
+              : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`
+            : "";
+        const dialogTags =
+          task && source
+            ? describeSourceQueryTags(
+                String(source.kind ?? task.kind ?? ""),
+                task.request,
+                source,
+              )
+            : [];
+        const isOpen = Boolean(detail && task && source);
         return (
           <Dialog
-            open={true}
+            open={isOpen}
             onOpenChange={(open) => {
               if (!open) setViewingSourceId(null);
             }}
           >
-            <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
-              <DialogHeader>
-                <div className="flex items-center justify-between gap-3 pr-6">
-                  <div>
-                    <DialogTitle>
-                      {dialogTitle}
-                      {dialogTags.length > 0 ? `（${dialogTags.join(" · ")}）` : ""}
-                    </DialogTitle>
-                    <DialogDescription>
-                      采集结果明细（点击下方操作可直接联动回填到查询条件）
-                    </DialogDescription>
+            {isOpen && detail && task && source && (
+              <DialogContent className="max-w-4xl max-h-[85vh] flex flex-col">
+                <DialogHeader>
+                  <div className="flex items-center justify-between gap-3 pr-6">
+                    <div>
+                      <DialogTitle>
+                        {dialogTitle}
+                        {dialogTags.length > 0 ? `（${dialogTags.join(" · ")}）` : ""}
+                      </DialogTitle>
+                      <DialogDescription>
+                        采集结果明细（点击下方操作可直接联动回填到查询条件）
+                      </DialogDescription>
+                    </div>
+                    {task.has_result && (
+                      <a
+                        href={`/api/research/${detail.id}/sources/${task.id}/raw`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+                      >
+                        原始数据
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
                   </div>
-                  {task.has_result && (
-                    <a
-                      href={`/api/research/${detail.id}/sources/${task.id}/raw`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1 text-xs text-muted-foreground hover:bg-surface-hover hover:text-foreground"
-                    >
-                      原始数据
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
+                </DialogHeader>
+                <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+                  <ResearchSourceDataView
+                    source={source}
+                    taskRequest={task.request}
+                    onSelectCategory={(p, f, v) => {
+                      handleSelectCategoryFromTable(p, f, v);
+                      setViewingSourceId(null);
+                    }}
+                    onInspectProduct={(p, pid) => {
+                      handleInspectProductFromTable(p, pid);
+                      setViewingSourceId(null);
+                    }}
+                    onInspectReviews={(p, pid) => {
+                      handleInspectReviewsFromTable(p, pid);
+                      setViewingSourceId(null);
+                    }}
+                  />
                 </div>
-              </DialogHeader>
-              <div className="min-h-0 flex-1 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
-                <ResearchSourceDataView
-                  source={source}
-                  taskRequest={task.request}
-                  onSelectCategory={(p, f, v) => {
-                    handleSelectCategoryFromTable(p, f, v);
-                    setViewingSourceId(null);
-                  }}
-                  onInspectProduct={(p, pid) => {
-                    handleInspectProductFromTable(p, pid);
-                    setViewingSourceId(null);
-                  }}
-                  onInspectReviews={(p, pid) => {
-                    handleInspectReviewsFromTable(p, pid);
-                    setViewingSourceId(null);
-                  }}
-                />
-              </div>
-            </DialogContent>
+              </DialogContent>
+            )}
           </Dialog>
         );
       })()}
 
-      {/* Research Analysis Report Dialog */}
+      {/* Research Analysis Report Dialog (keep Dialog mounted so Radix cleanly releases body pointer-events & scroll lock) */}
       {(() => {
-        if (!reportDialogType || !detail) return null;
-        const dialogReport = reportDialogType === "consumer" ? devReport : marketReport;
-        if (!dialogReport?.report) return null;
+        const dialogReport =
+          reportDialogType && detail
+            ? reportDialogType === "consumer"
+              ? devReport
+              : marketReport
+            : null;
+        const isOpen = Boolean(reportDialogType && detail && dialogReport?.report);
         const dialogLabel =
           reportDialogType === "consumer" ? "商品开发洞察报告" : "市场趋势与推广报告";
         return (
           <Dialog
-            open={true}
+            open={isOpen}
             onOpenChange={(open) => {
               if (!open) setReportDialogType(null);
             }}
           >
-            <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
-              <DialogHeader>
-                <div className="flex items-center justify-between gap-3 pr-6">
-                  <div>
-                    <DialogTitle>
-                      {detail.topic} · {dialogLabel}
-                    </DialogTitle>
-                    <DialogDescription>
-                      基于本项目已采集的全部证据生成的深度分析报告
-                    </DialogDescription>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => handleExportReport(reportDialogType)}
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    导出 (.md)
-                  </Button>
-                </div>
-              </DialogHeader>
-              <div className="min-h-0 flex-1 space-y-6 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
-                <MarkdownContent content={dialogReport.report} />
-                {dialogReport.distribution && dialogReport.distribution.length > 0 && (
-                  <div className="border-t border-border-subtle pt-5">
-                    <h3 className="mb-3 text-xs font-semibold text-foreground">
-                      样本主题统计（五维覆盖占比）
-                    </h3>
-                    <div className="overflow-x-auto">
-                      <table className="w-full border-collapse text-xs">
-                        <thead>
-                          <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
-                            <th className="py-2 pr-4 text-left font-medium">维度</th>
-                            <th className="py-2 px-3 text-left font-medium">主题</th>
-                            <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
-                            <th className="py-2 pl-3 text-right font-medium">占样本比</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-border-subtle">
-                          {dialogReport.distribution.map((row, idx) => (
-                            <tr key={idx}>
-                              <td className="py-2 pr-4 text-foreground whitespace-nowrap">
-                                {row.group}
-                              </td>
-                              <td className="py-2 px-3 text-foreground">{row.label}</td>
-                              <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
-                                {row.count}/{row.sample}
-                              </td>
-                              <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
-                                {(row.share * 100).toFixed(1)}%
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+            {isOpen && detail && reportDialogType && dialogReport?.report && (
+              <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
+                <DialogHeader>
+                  <div className="flex items-center justify-between gap-3 pr-6">
+                    <div>
+                      <DialogTitle>
+                        {detail.topic} · {dialogLabel}
+                      </DialogTitle>
+                      <DialogDescription>
+                        基于本项目已采集的全部证据生成的深度分析报告
+                      </DialogDescription>
                     </div>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleExportReport(reportDialogType)}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      导出 (.md)
+                    </Button>
                   </div>
-                )}
-              </div>
-            </DialogContent>
+                </DialogHeader>
+                <div className="min-h-0 flex-1 space-y-6 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+                  <MarkdownContent content={dialogReport.report} />
+                  {dialogReport.distribution && dialogReport.distribution.length > 0 && (
+                    <div className="border-t border-border-subtle pt-5">
+                      <h3 className="mb-3 text-xs font-semibold text-foreground">
+                        样本主题统计（五维覆盖占比）
+                      </h3>
+                      <div className="overflow-x-auto">
+                        <table className="w-full border-collapse text-xs">
+                          <thead>
+                            <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
+                              <th className="py-2 pr-4 text-left font-medium">维度</th>
+                              <th className="py-2 px-3 text-left font-medium">主题</th>
+                              <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
+                              <th className="py-2 pl-3 text-right font-medium">占样本比</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-border-subtle">
+                            {dialogReport.distribution.map((row, idx) => (
+                              <tr key={idx}>
+                                <td className="py-2 pr-4 text-foreground whitespace-nowrap">
+                                  {row.group}
+                                </td>
+                                <td className="py-2 px-3 text-foreground">{row.label}</td>
+                                <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                                  {row.count}/{row.sample}
+                                </td>
+                                <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                                  {(row.share * 100).toFixed(1)}%
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </DialogContent>
+            )}
           </Dialog>
         );
       })()}

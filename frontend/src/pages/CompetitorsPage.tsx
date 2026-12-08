@@ -51,6 +51,8 @@ const PLATFORM_LABELS: Record<string, string> = {
   pdd: "拼多多",
 };
 
+const EMPTY_WATCHES: WatchItem[] = [];
+
 export function CompetitorsPage() {
   const qc = useQueryClient();
   const [days, setDays] = React.useState("7");
@@ -84,6 +86,14 @@ export function CompetitorsPage() {
     type: "ok" | "err";
     text: string;
   } | null>(null);
+  const unmountedRef = React.useRef(false);
+
+  React.useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   const typeParam = productType === "__all__" ? "" : productType;
 
@@ -247,7 +257,9 @@ export function CompetitorsPage() {
         setSearchMsg("正在等待数据源返回搜索结果…");
         for (let i = 0; i < 8; i++) {
           await new Promise((r) => setTimeout(r, 1500));
+          if (unmountedRef.current) return;
           const polled = await competitorsApi.pollProductSearch(res.search_id);
+          if (unmountedRef.current) return;
           if (polled.items) {
             setSearchResults(polled.items);
             setSearchMsg(polled.items.length ? null : "未找到匹配商品。");
@@ -262,7 +274,7 @@ export function CompetitorsPage() {
     }
   };
 
-  const watches = watchesQuery.data ?? [];
+  const watches = watchesQuery.data ?? EMPTY_WATCHES;
   const productTypes = React.useMemo(
     () => Array.from(new Set(watches.map((w) => w.product_type).filter(Boolean))),
     [watches],

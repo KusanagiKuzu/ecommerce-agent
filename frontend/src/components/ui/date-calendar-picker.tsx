@@ -10,6 +10,7 @@ interface DateCalendarPickerProps {
 }
 
 const WEEKDAYS = ["一", "二", "三", "四", "五", "六", "日"];
+const EMPTY_DATES: string[] = [];
 
 function pad2(n: number): string {
   return String(n).padStart(2, "0");
@@ -31,35 +32,40 @@ function parseYmd(ymd: string): { year: number; monthIndex: number } | null {
 export function DateCalendarPicker({
   value,
   onChange,
-  availableDates = [],
+  availableDates = EMPTY_DATES,
   className,
 }: DateCalendarPickerProps) {
   const [open, setOpen] = React.useState(false);
   const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = React.useRef(false);
 
   const today = React.useMemo(() => {
     const now = new Date();
     return formatYmd(now.getFullYear(), now.getMonth(), now.getDate());
   }, []);
 
+  const firstAvailableDate = availableDates[0] ?? "";
+
   const initialView = React.useMemo(() => {
     const fromVal = parseYmd(value);
     if (fromVal) return fromVal;
-    const fromAvail = availableDates[0] ? parseYmd(availableDates[0]) : null;
+    const fromAvail = firstAvailableDate ? parseYmd(firstAvailableDate) : null;
     if (fromAvail) return fromAvail;
     const now = new Date();
     return { year: now.getFullYear(), monthIndex: now.getMonth() };
-  }, [value, availableDates]);
+  }, [value, firstAvailableDate]);
 
   const [viewYear, setViewYear] = React.useState(initialView.year);
   const [viewMonth, setViewMonth] = React.useState(initialView.monthIndex);
 
   React.useEffect(() => {
-    if (open) {
+    // 仅在弹窗由关闭变为打开时同步展示月份，避免父组件重渲染覆盖用户手动切换的上/下月视图
+    if (open && !wasOpenRef.current) {
       const target = parseYmd(value) || initialView;
       setViewYear(target.year);
       setViewMonth(target.monthIndex);
     }
+    wasOpenRef.current = open;
   }, [open, value, initialView]);
 
   React.useEffect(() => {

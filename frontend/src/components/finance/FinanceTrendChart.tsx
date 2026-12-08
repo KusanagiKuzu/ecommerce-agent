@@ -17,6 +17,8 @@ export function FinanceTrendChart({
   onActiveIndexChange,
 }: FinanceTrendChartProps) {
   const containerRef = React.useRef<HTMLDivElement | null>(null);
+  const onActiveIndexChangeRef = React.useRef(onActiveIndexChange);
+  onActiveIndexChangeRef.current = onActiveIndexChange;
 
   React.useEffect(() => {
     const el = containerRef.current;
@@ -200,7 +202,7 @@ export function FinanceTrendChart({
 
     chart.on("mouseover", (params: { dataIndex?: number }) => {
       if (typeof params.dataIndex === "number") {
-        onActiveIndexChange?.(params.dataIndex);
+        onActiveIndexChangeRef.current?.(params.dataIndex);
       }
     });
 
@@ -218,7 +220,7 @@ export function FinanceTrendChart({
       mo.disconnect();
       chart.dispose();
     };
-  }, [daily, focusSeries, onActiveIndexChange]);
+  }, [daily, focusSeries]);
 
   if (daily.length === 0) {
     return (

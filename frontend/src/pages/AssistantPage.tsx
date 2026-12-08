@@ -75,6 +75,8 @@ export function AssistantPage() {
   });
   const draggingRef = React.useRef(false);
   const railRef = React.useRef<HTMLElement | null>(null);
+  const railWidthRef = React.useRef(railWidth);
+  railWidthRef.current = railWidth;
 
   // Inline editing & rename state
   const [editingMsgIdx, setEditingMsgIdx] = React.useState<number | null>(null);
@@ -94,6 +96,7 @@ export function AssistantPage() {
       if (!draggingRef.current || !railRef.current) return;
       const left = railRef.current.getBoundingClientRect().left;
       const next = Math.min(440, Math.max(200, Math.round(e.clientX - left)));
+      railWidthRef.current = next;
       setRailWidth(next);
     };
     const onUp = () => {
@@ -102,7 +105,7 @@ export function AssistantPage() {
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       try {
-        localStorage.setItem(RAIL_WIDTH_KEY, String(railWidth));
+        localStorage.setItem(RAIL_WIDTH_KEY, String(railWidthRef.current));
       } catch {
         // ignore
       }
@@ -112,8 +115,19 @@ export function AssistantPage() {
     return () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        document.body.style.cursor = "";
+        document.body.style.userSelect = "";
+      }
     };
-  }, [railWidth]);
+  }, []);
+
+  React.useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const statusQuery = useQuery({
     queryKey: ["system-status"],

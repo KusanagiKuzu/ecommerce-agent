@@ -78,7 +78,8 @@ export interface DailyMetricRow {
   conversion: number | null;
   refund_rate: number | null;
   stock: number | null;
-  days_of_cover: number | null;
+  stock_days?: number | null;
+  days_of_cover?: number | null;
 }
 
 export interface AlertItem {

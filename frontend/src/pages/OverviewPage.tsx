@@ -25,6 +25,7 @@ import {
 import {
   type AlertItem,
   type DailyMetricRow,
+  type FinanceDailyPoint,
   type FinanceSummary,
   operationsApi,
 } from "@/api/operations";
@@ -83,6 +84,11 @@ const ALERT_STATUS_OPTIONS: { value: AlertItem["status"]; label: string }[] = [
   { value: "reviewed", label: "已复核" },
   { value: "ignored", label: "已忽略" },
 ];
+
+const EMPTY_DATES: string[] = [];
+const EMPTY_DAILY_POINTS: FinanceDailyPoint[] = [];
+const EMPTY_METRICS: DailyMetricRow[] = [];
+const EMPTY_ALERTS: AlertItem[] = [];
 
 function missingLabel(summary: FinanceSummary | undefined, deps: string[]) {
   if (!summary || !summary.row_count) return "未录入";
@@ -225,9 +231,13 @@ export function OverviewPage() {
   });
 
   const summary = financeQuery.data?.summary;
-  const dailyPoints = financeQuery.data?.daily ?? [];
+  const dailyPoints = financeQuery.data?.daily ?? EMPTY_DAILY_POINTS;
   const report = dailyQuery.isError ? undefined : dailyQuery.data;
-  const alerts = alertsQuery.data ?? report?.alerts ?? [];
+  const alerts = alertsQuery.data ?? report?.alerts ?? EMPTY_ALERTS;
+  const tableData = React.useMemo(
+    () => report?.metrics ?? EMPTY_METRICS,
+    [report?.metrics],
+  );
   const stockAlertCount = alerts.filter(
     (a) => (a.code || a.alert_type) === "stock",
   ).length;
@@ -355,20 +365,23 @@ export function OverviewPage() {
         cell: ({ getValue }) => formatNumber(getValue<number | null>()),
       },
       {
-        accessorKey: "days_of_cover",
+        id: "days_of_cover",
+        accessorFn: (row) => row.days_of_cover ?? row.stock_days ?? null,
         header: "可售天数",
         meta: { align: "right" },
         cell: ({ getValue }) => {
           const val = getValue<number | null>();
-          if (val == null) return "—";
+          if (val == null || !Number.isFinite(Number(val))) return "—";
+          const daysNum = Number(val);
+          const display = Number.isInteger(daysNum) ? String(daysNum) : daysNum.toFixed(1);
           return (
             <span
               className={cn(
                 "tabular-nums",
-                val <= 7 ? "font-medium text-warning" : "text-foreground-secondary",
+                daysNum <= 7 ? "font-medium text-warning" : "text-foreground-secondary",
               )}
             >
-              {val} 天
+              {display} 天
             </span>
           );
         },
@@ -378,10 +391,11 @@ export function OverviewPage() {
   );
 
   const table = useReactTable({
-    data: report?.metrics ?? [],
+    data: tableData,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
+    autoResetPageIndex: false,
     getCoreRowModel: getCoreRowModel(),
     getSortedRowModel: getSortedRowModel(),
   });
@@ -447,7 +461,7 @@ export function OverviewPage() {
           <DateCalendarPicker
             value={selectedDay}
             onChange={setSelectedDay}
-            availableDates={datesQuery.data ?? []}
+            availableDates={datesQuery.data ?? EMPTY_DATES}
           />
 
           <Button variant="outline" size="default" onClick={() => setImportOpen(true)}>

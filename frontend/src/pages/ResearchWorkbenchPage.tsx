@@ -28,7 +28,6 @@ import { settingsApi, type McpToolInfo } from "@/api/settings";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
 import { AppShell } from "@/components/layout/AppShell";
 import {
-  CrossPlatformCompareTable,
   ENUM_LABELS,
   PHASE_LABELS,
   QUERY_GUIDES,
@@ -1541,8 +1540,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                       </Button>
                     </div>
                   ) : (
-                    <div className="rounded-xl border border-border bg-surface-subtle/35 p-5 space-y-4">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="rounded-xl border border-border bg-surface-subtle/35 p-5 space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
                         <div className="flex items-center gap-2.5">
                           <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
                             <FileText className="h-4 w-4" />
@@ -1552,17 +1551,18 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                               {detail.topic} · 研究分析报告
                             </div>
                             <div className="mt-0.5 text-xs text-muted-foreground">
-                              点击「打开报告窗口」在独立宽屏窗口中阅读完整分析与主题统计
+                              基于本项目已采集的全部真实证据综合分析生成
                             </div>
                           </div>
                         </div>
                         <div className="flex items-center gap-2">
                           <Button
+                            variant="outline"
                             size="sm"
                             onClick={() => setReportDialogOpen(true)}
                           >
                             <Eye className="h-3.5 w-3.5" />
-                            打开报告窗口
+                            全屏窗口阅读
                           </Button>
                           <Button variant="outline" size="sm" onClick={handleExportReport}>
                             <Download className="h-3.5 w-3.5" />
@@ -1570,10 +1570,46 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           </Button>
                         </div>
                       </div>
+
+                      <div className="rounded-lg bg-surface p-5 border border-border-subtle">
+                        <MarkdownContent content={detail.report.report} />
+                      </div>
+
+                      {detail.report.distribution &&
+                        detail.report.distribution.length > 0 && (
+                          <div className="rounded-lg bg-surface p-4 border border-border-subtle">
+                            <h3 className="mb-3 text-xs font-semibold text-foreground">
+                              样本主题统计
+                            </h3>
+                            <div className="overflow-x-auto">
+                              <table className="w-full border-collapse text-xs">
+                                <thead>
+                                  <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
+                                    <th className="py-2 pr-4 text-left font-medium">维度</th>
+                                    <th className="py-2 px-3 text-left font-medium">主题</th>
+                                    <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
+                                    <th className="py-2 pl-3 text-right font-medium">占样本比</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-border-subtle">
+                                  {detail.report.distribution.map((row, idx) => (
+                                    <tr key={idx}>
+                                      <td className="py-2 pr-4 text-foreground whitespace-nowrap">{row.group}</td>
+                                      <td className="py-2 px-3 text-foreground">{row.label}</td>
+                                      <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                                        {row.count}/{row.sample}
+                                      </td>
+                                      <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                                        {(row.share * 100).toFixed(1)}%
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        )}
                     </div>
-                  )}
-                  {kind === "market" && (
-                    <CrossPlatformCompareTable sources={detail.sources} />
                   )}
                 </div>
               )}

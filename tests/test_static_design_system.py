@@ -24,8 +24,10 @@ class StaticDesignSystemTests(unittest.TestCase):
 
     def test_routes_protected(self):
         routes = (SRC / "App.tsx").read_text(encoding="utf-8")
-        for path in ("/", "/assistant", "/competitors", "/market", "/consumer", "/copy", "/settings", "/users", "/rag"):
+        for path in ("/", "/assistant", "/competitors", "/research", "/copy", "/settings", "/users", "/rag"):
             self.assertRegex(routes, f'path="{path}"' + r"\s+element=\{\s*<RequireAuth>")
+        for legacy in ("/market", "/consumer"):
+            self.assertRegex(routes, f'path="{legacy}"' + r'\s+element=\{<Navigate to="/research" replace />\s*\}')
         self.assertIn("getStoredUser()", routes)
 
     def test_theme_persistence(self):

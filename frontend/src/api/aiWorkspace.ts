@@ -30,6 +30,8 @@ export interface ResearchListItem {
   id: number;
   topic: string;
   has_report: boolean;
+  has_market_report?: boolean;
+  has_dev_report?: boolean;
   report_updated_at?: string | null;
   created_at?: string | null;
 }
@@ -41,6 +43,12 @@ export interface ResearchReportDistribution {
   sample: number;
   share: number;
   refs: string[];
+}
+
+export interface ResearchSavedReport {
+  report: string;
+  distribution?: ResearchReportDistribution[];
+  updated_at?: string | null;
 }
 
 export interface ResearchSourceAck {
@@ -77,11 +85,9 @@ export interface ResearchDetail {
   id: number;
   topic: string;
   kind: "market" | "consumer";
-  report: {
-    report: string;
-    distribution?: ResearchReportDistribution[];
-    updated_at?: string | null;
-  } | null;
+  report: ResearchSavedReport | null;
+  market_report?: ResearchSavedReport | null;
+  dev_report?: ResearchSavedReport | null;
   sources: Array<Record<string, unknown>>;
   tasks: Array<{
     id: number;
@@ -329,23 +335,27 @@ export const aiWorkspaceApi = {
       body: JSON.stringify(payload),
     }),
 
-  // Research Workbench (market / consumer)
-  listResearch: (kind: "market" | "consumer") =>
-    apiFetch<ResearchListItem[]>(`/api/research?kind=${kind}`),
-  createResearch: (payload: { topic: string; kind: "market" | "consumer" }) =>
+  // Research Workbench (unified data acquisition + dual reports: market & consumer)
+  listResearch: (kind?: "market" | "consumer" | "all") =>
+    apiFetch<ResearchListItem[]>(kind && kind !== "all" ? `/api/research?kind=${kind}` : "/api/research"),
+  createResearch: (payload: { topic: string; kind?: "market" | "consumer" }) =>
     apiFetch<ResearchDetail>("/api/research", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ kind: "market", ...payload }),
     }),
   getResearch: (id: number) => apiFetch<ResearchDetail>(`/api/research/${id}`),
   deleteResearch: (id: number) =>
     apiFetch<void>(`/api/research/${id}`, { method: "DELETE" }),
-  generateResearchReport: (id: number) =>
+  generateResearchReport: (id: number, reportType: "market" | "consumer" = "market") =>
     apiFetch<{
+      report_type?: "market" | "consumer";
       report: string;
       distribution?: ResearchReportDistribution[];
       updated_at?: string | null;
-    }>(`/api/research/${id}/report`, { method: "POST" }),
+    }>(`/api/research/${id}/report`, {
+      method: "POST",
+      body: JSON.stringify({ report_type: reportType }),
+    }),
   queryResearchSource: (researchId: number, payload: ResearchSourceQueryPayload) =>
     apiFetch<ResearchSourceAck>(`/api/research/${researchId}/sources`, {
       method: "POST",

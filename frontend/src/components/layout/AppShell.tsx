@@ -15,7 +15,6 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plug,
-  Sparkles,
   Sun,
   TrendingUp,
   Users,
@@ -49,8 +48,7 @@ const NAV_GROUPS: { title?: string; items: NavItem[] }[] = [
   {
     title: "AI 工作台",
     items: [
-      { label: "市场趋势与推广", to: "/market", icon: TrendingUp },
-      { label: "商品开发洞察", to: "/consumer", icon: Sparkles },
+      { label: "市场与商品研究", to: "/research", icon: TrendingUp },
       { label: "商品文案", to: "/copy", icon: FileText },
       { label: "AI 助手", to: "/assistant", icon: Bot },
       { label: "业务知识库", to: "/rag", icon: BookOpen },

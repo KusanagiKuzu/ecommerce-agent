@@ -54,21 +54,15 @@ export function App() {
             }
           />
           <Route
-            path="/market"
+            path="/research"
             element={
               <RequireAuth>
-                <ResearchWorkbenchPage key="market" kind="market" />
+                <ResearchWorkbenchPage />
               </RequireAuth>
             }
           />
-          <Route
-            path="/consumer"
-            element={
-              <RequireAuth>
-                <ResearchWorkbenchPage key="consumer" kind="consumer" />
-              </RequireAuth>
-            }
-          />
+          <Route path="/market" element={<Navigate to="/research" replace />} />
+          <Route path="/consumer" element={<Navigate to="/research" replace />} />
           <Route
             path="/copy"
             element={

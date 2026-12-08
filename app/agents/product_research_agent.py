@@ -109,7 +109,9 @@ def _sanitize_competitor_evidence(evidence: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def research_context(db, research) -> dict[str, Any]:
+def research_context(
+    db, research, *, report_kind: str | None = None
+) -> dict[str, Any]:
     rows = db.scalars(
         select(Evidence).where(Evidence.research_id == research.id).order_by(Evidence.id)
     )
@@ -124,7 +126,8 @@ def research_context(db, research) -> dict[str, Any]:
             and (source["kind"] != "social" or source["data"]["sample_posts"])
         )
     ]
-    return {"keyword": research.topic, "kind": research.kind, "sources": items}
+    effective_kind = report_kind or research.kind or "market"
+    return {"keyword": research.topic, "kind": effective_kind, "sources": items}
 
 
 class ProductResearchAgent:

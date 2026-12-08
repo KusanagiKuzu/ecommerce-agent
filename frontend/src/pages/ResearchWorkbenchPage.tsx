@@ -54,9 +54,7 @@ import {
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
-interface ResearchWorkbenchPageProps {
-  kind: "market" | "consumer";
-}
+type StageTab = "data" | "market_report" | "dev_report";
 
 function normalizeTools(raw: unknown): McpToolInfo[] {
   if (!Array.isArray(raw)) return [];
@@ -91,12 +89,12 @@ function downloadMarkdown(filename: string, text: string) {
   URL.revokeObjectURL(url);
 }
 
-export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
+export function ResearchWorkbenchPage() {
   const qc = useQueryClient();
-  const title = kind === "market" ? "市场趋势与推广" : "商品开发洞察";
+  const title = "市场与商品研究";
 
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
-  const [stage, setStage] = React.useState<"data" | "report">("data");
+  const [stage, setStage] = React.useState<StageTab>("data");
   const [newTopic, setNewTopic] = React.useState("");
   const [notice, setNotice] = React.useState<{ type: "ok" | "err"; text: string } | null>(
     null,
@@ -106,11 +104,10 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const [acquireOpen, setAcquireOpen] = React.useState(true);
   const [acquireTab, setAcquireTab] = React.useState<"platform" | "mcp">("platform");
 
-  // Standard platform query form state
-  const defaultQueryKind: QueryKind = kind === "consumer" ? "categories" : "social";
-  const [qKind, setQKind] = React.useState<QueryKind>(defaultQueryKind);
+  // Standard platform query form state (unified with market workbench's latest flow)
+  const [qKind, setQKind] = React.useState<QueryKind>("social");
   const [qPlatform, setQPlatform] = React.useState<PlatformKey>(
-    QUERY_PLATFORMS[defaultQueryKind][0],
+    QUERY_PLATFORMS.social[0],
   );
   const [qField, setQField] = React.useState<"category_l1" | "category_l2" | "category_l3">(
     "category_l3",
@@ -125,7 +122,12 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const [queryProgress, setQueryProgress] = React.useState<string | null>(null);
   const [busySourceId, setBusySourceId] = React.useState<number | null>(null);
   const [viewingSourceId, setViewingSourceId] = React.useState<number | null>(null);
-  const [reportDialogOpen, setReportDialogOpen] = React.useState(false);
+  const [reportDialogType, setReportDialogType] = React.useState<"market" | "consumer" | null>(
+    null,
+  );
+  const [generatingReportType, setGeneratingReportType] = React.useState<
+    "market" | "consumer" | null
+  >(null);
 
   // Custom MCP tool query form state
   const [mcpConnId, setMcpConnId] = React.useState<string>("");
@@ -140,20 +142,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
 
   const scopeInputRef = React.useRef<HTMLInputElement | null>(null);
   const productIdInputRef = React.useRef<HTMLInputElement | null>(null);
-
-  // Reset state when route switches between market and consumer
-  React.useEffect(() => {
-    const nextKind: QueryKind = kind === "consumer" ? "categories" : "social";
-    setSelectedId(null);
-    setViewingSourceId(null);
-    setReportDialogOpen(false);
-    setQKind(nextKind);
-    setQPlatform(QUERY_PLATFORMS[nextKind][0]);
-    setQScope("");
-    setQProductId("");
-    setStage("data");
-    setNotice(null);
-  }, [kind]);
 
   // Keep platform valid when query kind changes
   const handleQueryKindChange = (next: QueryKind) => {
@@ -171,8 +159,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   });
 
   const listQuery = useQuery({
-    queryKey: ["research-list", kind],
-    queryFn: () => aiWorkspaceApi.listResearch(kind),
+    queryKey: ["research-list"],
+    queryFn: () => aiWorkspaceApi.listResearch("all"),
   });
 
   const mcpListQuery = useQuery({
@@ -199,13 +187,15 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   }, [listQuery.data, selectedId]);
 
   const detailQuery = useQuery({
-    queryKey: ["research-detail", kind, selectedId],
+    queryKey: ["research-detail", selectedId],
     queryFn: () => aiWorkspaceApi.getResearch(selectedId!),
     enabled: selectedId != null,
   });
 
   const items = listQuery.data ?? [];
-  const detail = detailQuery.data?.kind === kind ? detailQuery.data : undefined;
+  const detail = detailQuery.data;
+  const marketReport = detail?.market_report ?? null;
+  const devReport = detail?.dev_report ?? null;
 
   // 汇总当前研究项目中已查出的全部平台候选类目（含准确层级），供月销量趋势/销量排行一键联动选择
   const discoveredCategories = React.useMemo(() => {
@@ -272,13 +262,13 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         if (latest?.id) {
           await aiWorkspaceApi.deleteResearchSource(researchId, latest.id).catch(() => {});
         }
-        await qc.invalidateQueries({ queryKey: ["research-detail", kind, researchId] });
+        await qc.invalidateQueries({ queryKey: ["research-detail", researchId] });
         const reason =
           latest?.error?.message || latest?.error?.code || "外部数据采集失败";
         throw new Error(`查询失败：${reason}（可稍后重试或换个条件）`);
       }
 
-      await qc.invalidateQueries({ queryKey: ["research-detail", kind, researchId] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", researchId] });
 
       if (latest?.can_approve) {
         return "当前查询数据量较大，请在下方证据条目中点击「继续查询」确认后开始采集。";
@@ -290,7 +280,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         ? "相同条件的查询结果已在下方（如需重查可先点击该条目右上角「移除」）。"
         : "查询完成，数据已展示在下方。";
     },
-    [qc, kind],
+    [qc],
   );
 
   // Load tools when MCP connection changes
@@ -372,14 +362,14 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
 
   // Mutations
   const createMutation = useMutation({
-    mutationFn: () => aiWorkspaceApi.createResearch({ topic: newTopic.trim(), kind }),
+    mutationFn: () => aiWorkspaceApi.createResearch({ topic: newTopic.trim(), kind: "market" }),
     onSuccess: (created) => {
       setNewTopic("");
       setSelectedId(created.id);
       setStage("data");
       setAcquireOpen(true);
       setNotice({ type: "ok", text: `已创建研究主题：${created.topic}` });
-      qc.invalidateQueries({ queryKey: ["research-list", kind] });
+      qc.invalidateQueries({ queryKey: ["research-list"] });
     },
     onError: (err) =>
       setNotice({ type: "err", text: err instanceof Error ? err.message : "创建失败" }),
@@ -389,23 +379,28 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     mutationFn: (id: number) => aiWorkspaceApi.deleteResearch(id),
     onSuccess: (_, id) => {
       if (selectedId === id) setSelectedId(null);
-      qc.invalidateQueries({ queryKey: ["research-list", kind] });
+      qc.invalidateQueries({ queryKey: ["research-list"] });
     },
   });
 
   const reportMutation = useMutation({
-    mutationFn: (id: number) => aiWorkspaceApi.generateResearchReport(id),
-    onSuccess: () => {
-      setNotice({ type: "ok", text: "研究分析报告已生成并保存" });
-      setStage("report");
-      qc.invalidateQueries({ queryKey: ["research-detail", kind, selectedId] });
-      qc.invalidateQueries({ queryKey: ["research-list", kind] });
+    mutationFn: ({ id, reportType }: { id: number; reportType: "market" | "consumer" }) => {
+      setGeneratingReportType(reportType);
+      return aiWorkspaceApi.generateResearchReport(id, reportType);
+    },
+    onSuccess: (_, vars) => {
+      const label = vars.reportType === "consumer" ? "商品开发洞察报告" : "市场趋势与推广报告";
+      setNotice({ type: "ok", text: `${label}已生成并保存` });
+      setStage(vars.reportType === "consumer" ? "dev_report" : "market_report");
+      qc.invalidateQueries({ queryKey: ["research-detail", vars.id] });
+      qc.invalidateQueries({ queryKey: ["research-list"] });
     },
     onError: (err) =>
       setNotice({
         type: "err",
         text: err instanceof Error ? err.message : "报告生成失败",
       }),
+    onSettled: () => setGeneratingReportType(null),
   });
 
   // Submit standard platform query
@@ -508,7 +503,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         tool: selectedMcpTool.name,
         arguments: parsedArgs,
       });
-      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
       setNotice({
         type: "ok",
         text: `已调用「${friendlyToolName(selectedMcpTool.name)}」并加入研究资料`,
@@ -547,7 +542,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setBusySourceId(evidenceId);
     try {
       await aiWorkspaceApi.refreshResearchSource(detail.id, evidenceId);
-      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
     } catch (err) {
       setNotice({
         type: "err",
@@ -564,7 +559,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setBusySourceId(evidenceId);
     try {
       await aiWorkspaceApi.deleteResearchSource(detail.id, evidenceId);
-      await qc.invalidateQueries({ queryKey: ["research-detail", kind, detail.id] });
+      await qc.invalidateQueries({ queryKey: ["research-detail", detail.id] });
     } catch (err) {
       setNotice({
         type: "err",
@@ -582,14 +577,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   ) => {
     setAcquireOpen(true);
     setAcquireTab("platform");
-    const targetKind: QueryKind =
-      kind === "consumer"
-        ? qKind === "monthly"
-          ? "monthly"
-          : "ranking"
-        : qKind === "ranking"
-          ? "ranking"
-          : "monthly";
+    const targetKind: QueryKind = qKind === "ranking" ? "ranking" : "monthly";
     setQKind(targetKind);
     const nextPlat = QUERY_PLATFORMS[targetKind].includes(plat) ? plat : "tmall";
     setQPlatform(nextPlat);
@@ -628,9 +616,11 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setTimeout(() => productIdInputRef.current?.focus(), 50);
   };
 
-  const handleExportReport = () => {
-    if (!detail?.report?.report) return;
-    const dist = detail.report.distribution ?? [];
+  const handleExportReport = (reportType: "market" | "consumer") => {
+    if (!detail) return;
+    const target = reportType === "consumer" ? devReport : marketReport;
+    if (!target?.report) return;
+    const dist = target.distribution ?? [];
     const extra = dist.length
       ? "\n\n## 样本主题统计\n" +
         dist
@@ -640,7 +630,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
           )
           .join("\n")
       : "";
-    downloadMarkdown(`${detail.topic}.md`, detail.report.report + extra);
+    const suffix = reportType === "consumer" ? "商品开发洞察报告" : "市场趋势与推广报告";
+    downloadMarkdown(`${detail.topic}-${suffix}.md`, target.report + extra);
   };
 
   const schemaProps = React.useMemo(() => {
@@ -670,11 +661,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
           <input
             value={newTopic}
             onChange={(e) => setNewTopic(e.target.value)}
-            placeholder={
-              kind === "market"
-                ? "输入市场研究主题，如「桌面便携风扇」…"
-                : "输入商品开发主题，如「通勤防盗双肩包」…"
-            }
+            placeholder="输入研究主题，如「桌面便携风扇」「火锅底料」…"
             className="h-8 w-56 rounded-lg border border-border-subtle bg-surface-subtle/60 px-3 text-xs outline-none focus:border-border-strong focus:bg-surface sm:w-64"
           />
           <Button type="submit" disabled={!newTopic.trim() || createMutation.isPending}>
@@ -768,7 +755,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
             </div>
           ) : (
             <>
-              {/* Project Header & Stage Switcher */}
+              {/* Project Header & 3-Tab Switcher (Unified Data + Market Report + Dev Report) */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
                 <div>
                   <h2 className="text-lg font-semibold tracking-tight text-foreground">
@@ -776,24 +763,25 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                   </h2>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     已采集证据 {detail.tasks.length} 项
-                    {detail.report?.updated_at
-                      ? ` · 报告更新于 ${new Date(detail.report.updated_at).toLocaleString("zh-CN")}`
+                    {marketReport?.updated_at
+                      ? ` · 市场趋势报告更新于 ${new Date(marketReport.updated_at).toLocaleString("zh-CN")}`
+                      : ""}
+                    {devReport?.updated_at
+                      ? ` · 商品开发报告更新于 ${new Date(devReport.updated_at).toLocaleString("zh-CN")}`
                       : ""}
                   </p>
                   <p className="mt-1 text-xs text-muted-foreground/90">
-                    {kind === "consumer"
-                      ? "推荐流程：先查「类目候选 → 销量排行」定位热销单品 → 点选「查商品属性 / 查买家评价」挖规格与差评痛点 → 补充「讨论样本」→ 一键生成商品开发洞察与主题占比。"
-                      : "推荐流程：先查「类目候选」→ 拉取「月销量趋势 / 销量排行」看大盘规模与价格带 → 补充「讨论样本」看种草热度 → 一键生成市场趋势与推广策略报告。"}
+                    一次采集全平台数据，可分别生成「市场趋势与推广报告」和「商品开发洞察报告（含样本主题统计）」，无需重复采集。
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  {/* Stage Switcher */}
+                  {/* 3-Tab Switcher */}
                   <div className="inline-flex rounded-lg border border-border-subtle bg-surface-subtle/60 p-0.5 text-xs">
                     <button
                       type="button"
                       onClick={() => setStage("data")}
                       className={cn(
-                        "rounded-md px-2.5 py-1 transition-colors cursor-pointer",
+                        "rounded-md px-2.5 py-1 transition-colors cursor-pointer whitespace-nowrap",
                         stage === "data"
                           ? "bg-surface font-medium text-foreground shadow-2xs"
                           : "text-muted-foreground hover:text-foreground",
@@ -803,30 +791,29 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setStage("report")}
+                      onClick={() => setStage("market_report")}
                       className={cn(
-                        "rounded-md px-2.5 py-1 transition-colors cursor-pointer",
-                        stage === "report"
+                        "rounded-md px-2.5 py-1 transition-colors cursor-pointer whitespace-nowrap",
+                        stage === "market_report"
                           ? "bg-surface font-medium text-foreground shadow-2xs"
                           : "text-muted-foreground hover:text-foreground",
                       )}
                     >
-                      分析报告{detail.report?.report ? " · 已保存" : ""}
+                      市场趋势报告{marketReport?.report ? " · 已保存" : ""}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStage("dev_report")}
+                      className={cn(
+                        "rounded-md px-2.5 py-1 transition-colors cursor-pointer whitespace-nowrap",
+                        stage === "dev_report"
+                          ? "bg-surface font-medium text-foreground shadow-2xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      商品开发报告{devReport?.report ? " · 已保存" : ""}
                     </button>
                   </div>
-
-                  <Button
-                    size="sm"
-                    disabled={reportMutation.isPending}
-                    onClick={() => reportMutation.mutate(detail.id)}
-                  >
-                    <Sparkles className="h-3.5 w-3.5" />
-                    {reportMutation.isPending
-                      ? "生成报告中…"
-                      : detail.report?.report
-                        ? "重新生成报告"
-                        : "生成分析报告"}
-                  </Button>
                 </div>
               </div>
 
@@ -1547,97 +1534,147 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     )}
                   </div>
                 </div>
-              ) : (
-                /* Stage 2: Saved Research Report */
-                <div className="space-y-6">
-                  {!detail.report?.report ? (
-                    <div className="rounded-lg border border-dashed border-border py-14 text-center space-y-3">
-                      <p className="text-xs text-muted-foreground">
-                        当前研究尚未生成分析报告。请先在「数据采集与证据」中采集至少一条数据，再点击生成报告。
-                      </p>
-                      <Button
-                        size="sm"
-                        disabled={reportMutation.isPending}
-                        onClick={() => reportMutation.mutate(detail.id)}
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        {reportMutation.isPending ? "生成报告中…" : "立即生成分析报告"}
-                      </Button>
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-border bg-surface-subtle/35 p-5 space-y-5">
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
-                        <div className="flex items-center gap-2.5">
-                          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
-                            <FileText className="h-4 w-4" />
-                          </span>
-                          <div>
-                            <div className="text-sm font-semibold text-foreground">
-                              {detail.topic} · 研究分析报告
-                            </div>
-                            <div className="mt-0.5 text-xs text-muted-foreground">
-                              基于本项目已采集的全部真实证据综合分析生成
+              ) : (() => {
+                /* Stage 2 & 3: Dedicated Market Trend Report OR Product Development Insight Report */
+                const activeType: "market" | "consumer" =
+                  stage === "dev_report" ? "consumer" : "market";
+                const activeReport = activeType === "consumer" ? devReport : marketReport;
+                const isBusyThis =
+                  reportMutation.isPending && generatingReportType === activeType;
+                const reportTitle =
+                  activeType === "consumer"
+                    ? `${detail.topic} · 商品开发洞察报告`
+                    : `${detail.topic} · 市场趋势与推广报告`;
+                const reportSubtitle =
+                  activeType === "consumer"
+                    ? "基于商品属性、买家评价、社媒讨论与自定义资料，拆解卖点、规格工艺、差评痛点与五维主题占比"
+                    : "基于各平台月销量趋势、热销排行价格带与社媒声量，输出市场机会、推广优先级与选词建议";
+
+                return (
+                  <div className="space-y-6">
+                    {!activeReport?.report ? (
+                      <div className="rounded-lg border border-dashed border-border py-14 px-6 text-center space-y-3">
+                        <p className="text-sm font-medium text-foreground">{reportTitle}</p>
+                        <p className="mx-auto max-w-xl text-xs text-muted-foreground">
+                          {reportSubtitle}。请先在「数据采集与证据」中采集至少一条数据，再点击下方按钮生成。
+                        </p>
+                        <Button
+                          size="sm"
+                          disabled={reportMutation.isPending}
+                          onClick={() =>
+                            reportMutation.mutate({ id: detail.id, reportType: activeType })
+                          }
+                        >
+                          {isBusyThis ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          {isBusyThis
+                            ? "生成报告中…"
+                            : activeType === "consumer"
+                              ? "立即生成商品开发洞察报告"
+                              : "立即生成市场趋势与推广报告"}
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="rounded-xl border border-border bg-surface-subtle/35 p-5 space-y-5">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle pb-4">
+                          <div className="flex items-center gap-2.5">
+                            <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-foreground/8 text-foreground">
+                              <FileText className="h-4 w-4" />
+                            </span>
+                            <div>
+                              <div className="text-sm font-semibold text-foreground">
+                                {reportTitle}
+                              </div>
+                              <div className="mt-0.5 text-xs text-muted-foreground">
+                                {activeReport.updated_at
+                                  ? `更新于 ${new Date(activeReport.updated_at).toLocaleString("zh-CN")} · `
+                                  : ""}
+                                {reportSubtitle}
+                              </div>
                             </div>
                           </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              size="sm"
+                              disabled={reportMutation.isPending}
+                              onClick={() =>
+                                reportMutation.mutate({ id: detail.id, reportType: activeType })
+                              }
+                            >
+                              {isBusyThis ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="h-3.5 w-3.5" />
+                              )}
+                              {isBusyThis ? "重新生成中…" : "重新生成"}
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setReportDialogType(activeType)}
+                            >
+                              <Eye className="h-3.5 w-3.5" />
+                              全屏窗口阅读
+                            </Button>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => handleExportReport(activeType)}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              导出报告 (.md)
+                            </Button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setReportDialogOpen(true)}
-                          >
-                            <Eye className="h-3.5 w-3.5" />
-                            全屏窗口阅读
-                          </Button>
-                          <Button variant="outline" size="sm" onClick={handleExportReport}>
-                            <Download className="h-3.5 w-3.5" />
-                            导出报告 (.md)
-                          </Button>
+
+                        <div className="rounded-lg bg-surface p-5 border border-border-subtle">
+                          <MarkdownContent content={activeReport.report} />
                         </div>
-                      </div>
 
-                      <div className="rounded-lg bg-surface p-5 border border-border-subtle">
-                        <MarkdownContent content={detail.report.report} />
-                      </div>
-
-                      {detail.report.distribution &&
-                        detail.report.distribution.length > 0 && (
-                          <div className="rounded-lg bg-surface p-4 border border-border-subtle">
-                            <h3 className="mb-3 text-xs font-semibold text-foreground">
-                              样本主题统计
-                            </h3>
-                            <div className="overflow-x-auto">
-                              <table className="w-full border-collapse text-xs">
-                                <thead>
-                                  <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
-                                    <th className="py-2 pr-4 text-left font-medium">维度</th>
-                                    <th className="py-2 px-3 text-left font-medium">主题</th>
-                                    <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
-                                    <th className="py-2 pl-3 text-right font-medium">占样本比</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-border-subtle">
-                                  {detail.report.distribution.map((row, idx) => (
-                                    <tr key={idx}>
-                                      <td className="py-2 pr-4 text-foreground whitespace-nowrap">{row.group}</td>
-                                      <td className="py-2 px-3 text-foreground">{row.label}</td>
-                                      <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
-                                        {row.count}/{row.sample}
-                                      </td>
-                                      <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
-                                        {(row.share * 100).toFixed(1)}%
-                                      </td>
+                        {activeReport.distribution &&
+                          activeReport.distribution.length > 0 && (
+                            <div className="rounded-lg bg-surface p-4 border border-border-subtle">
+                              <h3 className="mb-3 text-xs font-semibold text-foreground">
+                                样本主题统计（五维覆盖占比）
+                              </h3>
+                              <div className="overflow-x-auto">
+                                <table className="w-full border-collapse text-xs">
+                                  <thead>
+                                    <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
+                                      <th className="py-2 pr-4 text-left font-medium">维度</th>
+                                      <th className="py-2 px-3 text-left font-medium">主题</th>
+                                      <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
+                                      <th className="py-2 pl-3 text-right font-medium">占样本比</th>
                                     </tr>
-                                  ))}
-                                </tbody>
-                              </table>
+                                  </thead>
+                                  <tbody className="divide-y divide-border-subtle">
+                                    {activeReport.distribution.map((row, idx) => (
+                                      <tr key={idx}>
+                                        <td className="py-2 pr-4 text-foreground whitespace-nowrap">
+                                          {row.group}
+                                        </td>
+                                        <td className="py-2 px-3 text-foreground">{row.label}</td>
+                                        <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                                          {row.count}/{row.sample}
+                                        </td>
+                                        <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                                          {(row.share * 100).toFixed(1)}%
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
                             </div>
-                          </div>
-                        )}
-                    </div>
-                  )}
-                </div>
-              )}
+                          )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </>
           )}
         </section>
@@ -1716,65 +1753,82 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
       })()}
 
       {/* Research Analysis Report Dialog */}
-      <Dialog open={reportDialogOpen} onOpenChange={setReportDialogOpen}>
-        <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
-          <DialogHeader>
-            <div className="flex items-center justify-between gap-3 pr-6">
-              <div>
-                <DialogTitle>{detail?.topic || "研究项目"} · 分析报告</DialogTitle>
-                <DialogDescription>
-                  基于已采集证据生成的深度研究与样本主题统计
-                </DialogDescription>
-              </div>
-              {detail?.report?.report && (
-                <Button variant="outline" size="sm" onClick={handleExportReport}>
-                  <Download className="h-3.5 w-3.5" />
-                  导出 (.md)
-                </Button>
-              )}
-            </div>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 space-y-6 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
-            {detail?.report?.report && (
-              <MarkdownContent content={detail.report.report} />
-            )}
-            {detail?.report?.distribution &&
-              detail.report.distribution.length > 0 && (
-                <div className="border-t border-border-subtle pt-5">
-                  <h3 className="mb-3 text-xs font-semibold text-foreground">
-                    样本主题统计
-                  </h3>
-                  <div className="overflow-x-auto">
-                    <table className="w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
-                          <th className="py-2 pr-4 text-left font-medium">维度</th>
-                          <th className="py-2 px-3 text-left font-medium">主题</th>
-                          <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
-                          <th className="py-2 pl-3 text-right font-medium">占样本比</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border-subtle">
-                        {detail.report.distribution.map((row, idx) => (
-                          <tr key={idx}>
-                            <td className="py-2 pr-4 text-foreground whitespace-nowrap">{row.group}</td>
-                            <td className="py-2 px-3 text-foreground">{row.label}</td>
-                            <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
-                              {row.count}/{row.sample}
-                            </td>
-                            <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
-                              {(row.share * 100).toFixed(1)}%
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+      {(() => {
+        if (!reportDialogType || !detail) return null;
+        const dialogReport = reportDialogType === "consumer" ? devReport : marketReport;
+        if (!dialogReport?.report) return null;
+        const dialogLabel =
+          reportDialogType === "consumer" ? "商品开发洞察报告" : "市场趋势与推广报告";
+        return (
+          <Dialog
+            open={true}
+            onOpenChange={(open) => {
+              if (!open) setReportDialogType(null);
+            }}
+          >
+            <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col">
+              <DialogHeader>
+                <div className="flex items-center justify-between gap-3 pr-6">
+                  <div>
+                    <DialogTitle>
+                      {detail.topic} · {dialogLabel}
+                    </DialogTitle>
+                    <DialogDescription>
+                      基于本项目已采集的全部证据生成的深度分析报告
+                    </DialogDescription>
                   </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleExportReport(reportDialogType)}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    导出 (.md)
+                  </Button>
                 </div>
-              )}
-          </div>
-        </DialogContent>
-      </Dialog>
+              </DialogHeader>
+              <div className="min-h-0 flex-1 space-y-6 overflow-y-auto border-t border-border-subtle pt-4 pr-1">
+                <MarkdownContent content={dialogReport.report} />
+                {dialogReport.distribution && dialogReport.distribution.length > 0 && (
+                  <div className="border-t border-border-subtle pt-5">
+                    <h3 className="mb-3 text-xs font-semibold text-foreground">
+                      样本主题统计（五维覆盖占比）
+                    </h3>
+                    <div className="overflow-x-auto">
+                      <table className="w-full border-collapse text-xs">
+                        <thead>
+                          <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
+                            <th className="py-2 pr-4 text-left font-medium">维度</th>
+                            <th className="py-2 px-3 text-left font-medium">主题</th>
+                            <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
+                            <th className="py-2 pl-3 text-right font-medium">占样本比</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border-subtle">
+                          {dialogReport.distribution.map((row, idx) => (
+                            <tr key={idx}>
+                              <td className="py-2 pr-4 text-foreground whitespace-nowrap">
+                                {row.group}
+                              </td>
+                              <td className="py-2 px-3 text-foreground">{row.label}</td>
+                              <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
+                                {row.count}/{row.sample}
+                              </td>
+                              <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
+                                {(row.share * 100).toFixed(1)}%
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </DialogContent>
+          </Dialog>
+        );
+      })()}
     </AppShell>
   );
 }

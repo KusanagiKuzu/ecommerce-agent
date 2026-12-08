@@ -39,8 +39,12 @@ router = APIRouter(prefix="/api/research", tags=["市场与开发"])
 
 class ResearchCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
-    kind: Literal["market", "consumer"]
+    kind: Literal["market", "consumer"] = "market"
     topic: str = Field(min_length=1, max_length=180)
+
+
+class ReportGenerateRequest(BaseModel):
+    report_type: Literal["market", "consumer"] | None = None
 
 
 class SourceQuery(BaseModel):
@@ -88,19 +92,42 @@ def _as_utc(dt):
     return dt.replace(tzinfo=UTC) if dt is not None and dt.tzinfo is None else dt
 
 
-def research_payload(row, items):
-    saved_report = None
-    if row.report_text:
-        saved_report = {
-            "report": row.report_text,
-            "distribution": row.report_distribution or [],
-            "updated_at": _as_utc(row.report_updated_at),
+def _split_saved_reports(row):
+    """返回独立的市场趋势报告与商品开发洞察报告（兼容旧数据平滑过渡）。"""
+    market_report = None
+    dev_report = None
+    if row.dev_report_text:
+        dev_report = {
+            "report": row.dev_report_text,
+            "distribution": row.dev_report_distribution or [],
+            "updated_at": _as_utc(row.dev_report_updated_at),
         }
+    if row.report_text:
+        if row.kind == "consumer" and dev_report is None:
+            dev_report = {
+                "report": row.report_text,
+                "distribution": row.report_distribution or [],
+                "updated_at": _as_utc(row.report_updated_at),
+            }
+        else:
+            market_report = {
+                "report": row.report_text,
+                "distribution": [],
+                "updated_at": _as_utc(row.report_updated_at),
+            }
+    return market_report, dev_report
+
+
+def research_payload(row, items):
+    market_report, dev_report = _split_saved_reports(row)
+    primary_report = dev_report if row.kind == "consumer" else (market_report or dev_report)
     return {
         "id": row.id,
         "topic": row.topic,
         "kind": row.kind,
-        "report": saved_report,
+        "report": primary_report,
+        "market_report": market_report,
+        "dev_report": dev_report,
         "sources": research_summary(items),
         "tasks": [
             {
@@ -121,24 +148,35 @@ def research_payload(row, items):
 
 @router.get("")
 def list_research(
-    kind: Literal["market", "consumer"],
+    kind: Literal["market", "consumer", "all"] | None = None,
     user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    stmt = select(Research).where(Research.kind == kind)
+    stmt = select(Research)
+    if kind in {"market", "consumer"}:
+        stmt = stmt.where(Research.kind == kind)
     if user.role != "admin":
         stmt = stmt.where(Research.user_id.in_(_allowed_users(user)))
     rows = db.scalars(stmt.order_by(Research.id.desc()).limit(100))
-    return [
-        {
-            "id": row.id,
-            "topic": row.topic,
-            "has_report": bool(row.report_text),
-            "report_updated_at": _as_utc(row.report_updated_at),
-            "created_at": _as_utc(row.created_at),
-        }
-        for row in rows
-    ]
+    output = []
+    for row in rows:
+        market_rep, dev_rep = _split_saved_reports(row)
+        latest_updated = max(
+            [dt for dt in (market_rep["updated_at"] if market_rep else None, dev_rep["updated_at"] if dev_rep else None) if dt is not None],
+            default=None,
+        )
+        output.append(
+            {
+                "id": row.id,
+                "topic": row.topic,
+                "has_report": bool(market_rep or dev_rep),
+                "has_market_report": bool(market_rep),
+                "has_dev_report": bool(dev_rep),
+                "report_updated_at": latest_updated,
+                "created_at": _as_utc(row.created_at),
+            }
+        )
+    return output
 
 
 @router.post("")
@@ -775,11 +813,18 @@ def raw_source(
 def generate_report(
     research_id: int,
     request: Request,
+    body: ReportGenerateRequest | None = None,
+    report_type: Literal["market", "consumer"] | None = None,
     user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ):
     row = _owned_research(db, research_id, user)
-    context = research_context(db, row)
+    target_kind = (
+        (body.report_type if body and body.report_type else None)
+        or report_type
+        or (row.kind if row.kind in {"market", "consumer"} else "market")
+    )
+    context = research_context(db, row, report_kind=target_kind)
     db.rollback()
     if not context["sources"]:
         raise HTTPException(422, "请先添加有结果的市场数据或 MCP 资料")
@@ -789,8 +834,17 @@ def generate_report(
     begin_immediate(db)
     target = db.get(Research, research_id)
     if target is not None:
-        target.report_text = str(raw.get("report") or "")
-        target.report_distribution = clean_dist
-        target.report_updated_at = now
+        if target_kind == "consumer":
+            target.dev_report_text = str(raw.get("report") or "")
+            target.dev_report_distribution = clean_dist
+            target.dev_report_updated_at = now
+        else:
+            target.report_text = str(raw.get("report") or "")
+            target.report_updated_at = now
         db.commit()
-    return {**raw, "distribution": clean_dist, "updated_at": _as_utc(now)}
+    return {
+        **raw,
+        "report_type": target_kind,
+        "distribution": clean_dist,
+        "updated_at": _as_utc(now),
+    }

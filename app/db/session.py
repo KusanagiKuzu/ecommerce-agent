@@ -124,6 +124,15 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
     _add_column_if_missing(
         connection, "research", "report_updated_at", "DATETIME"
     )
+    _add_column_if_missing(
+        connection, "research", "dev_report_text", "TEXT"
+    )
+    _add_column_if_missing(
+        connection, "research", "dev_report_distribution", "JSON NOT NULL DEFAULT '[]'"
+    )
+    _add_column_if_missing(
+        connection, "research", "dev_report_updated_at", "DATETIME"
+    )
 
     # knowledge_documents
     _add_column_if_missing(

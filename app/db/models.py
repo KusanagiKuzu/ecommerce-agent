@@ -195,11 +195,16 @@ class Research(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64), default="default", index=True)
-    kind: Mapped[str] = mapped_column(String(20))
+    kind: Mapped[str] = mapped_column(String(20), default="market")
     topic: Mapped[str] = mapped_column(String(180))
+    # 市场趋势与推广报告（兼容历史 report_text 字段）
     report_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     report_distribution: Mapped[list] = mapped_column(JSON, default=list)
     report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 商品开发洞察报告（与市场趋势报告独立存储，共享同一份研究证据）
+    dev_report_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    dev_report_distribution: Mapped[list] = mapped_column(JSON, default=list)
+    dev_report_updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(default=utc_now)
 
 

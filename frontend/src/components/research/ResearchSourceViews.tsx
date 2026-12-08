@@ -170,6 +170,26 @@ export function platformLabel(key: string): string {
   return PLATFORM_LABELS[key] || key;
 }
 
+export function formatDataThrough(val: unknown): string | null {
+  if (typeof val === "string") {
+    const s = val.trim();
+    return s || null;
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const entries = Object.entries(val as Record<string, unknown>).filter(
+      ([, v]) => typeof v === "string" && v.trim(),
+    );
+    if (entries.length === 0) return null;
+    if (entries.length === 1) return String(entries[0][1]).trim();
+    const uniqueVals = Array.from(new Set(entries.map(([, v]) => String(v).trim())));
+    if (uniqueVals.length === 1) return uniqueVals[0];
+    return entries
+      .map(([k, v]) => `${PLATFORM_LABELS[k.toLowerCase()] || k} ${String(v).trim()}`)
+      .join(" / ");
+  }
+  return null;
+}
+
 export function describeSourceQueryTags(
   kind: string,
   taskRequest?: Record<string, unknown>,
@@ -401,12 +421,12 @@ export function CrossPlatformCompareTable({
     const out: Array<{
       month: string;
       platform: string;
+      kindLabel: string;
       scope: string;
       units: string;
       unitsMom: string;
       posts: string;
       postsMom: string;
-      ref: string;
     }> = [];
 
     for (const src of sources) {
@@ -415,7 +435,6 @@ export function CrossPlatformCompareTable({
         ? (input.filters as Array<Record<string, unknown>>)
         : [];
       const scope = String(filters[0]?.value ?? input.query ?? "");
-      const ref = String(src.ref ?? "");
       const plat = platformLabel(String(src.platform ?? ""));
       const data = (src.data ?? {}) as Record<string, unknown>;
 
@@ -424,12 +443,12 @@ export function CrossPlatformCompareTable({
           out.push({
             month: String(p.month ?? ""),
             platform: plat,
+            kindLabel: "月度销量",
             scope,
             units: fmtNum(p.units),
             unitsMom: fmtPct(p.units_mom),
             posts: "—",
             postsMom: "—",
-            ref,
           });
         }
       } else if (src.kind === "social" && Array.isArray(data.months)) {
@@ -437,12 +456,12 @@ export function CrossPlatformCompareTable({
           out.push({
             month: String(m.month ?? ""),
             platform: plat,
+            kindLabel: "社媒讨论",
             scope,
             units: "—",
             unitsMom: "—",
             posts: fmtNum(m.posts),
             postsMom: fmtPct(m.posts_mom),
-            ref,
           });
         }
       }
@@ -455,36 +474,41 @@ export function CrossPlatformCompareTable({
 
   return (
     <div className="border-b border-border-subtle pb-6">
-      <h3 className="mb-3 text-sm font-semibold text-foreground">跨平台月度对比</h3>
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold text-foreground">跨平台月度对比</h3>
+        <span className="text-xs text-muted-foreground">
+          自动汇总本项目内多个已采集平台的月度销量与社媒发帖月份
+        </span>
+      </div>
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-xs">
           <thead>
             <tr className="border-b border-border text-muted-foreground">
-              <th className="py-2 pr-4 text-left font-medium">月份</th>
-              <th className="py-2 px-3 text-left font-medium">平台</th>
-              <th className="py-2 px-3 text-left font-medium">范围</th>
-              <th className="py-2 px-3 text-right font-medium">销量</th>
-              <th className="py-2 px-3 text-right font-medium">销量环比</th>
-              <th className="py-2 px-3 text-right font-medium">样本帖子</th>
-              <th className="py-2 px-3 text-right font-medium">样本环比</th>
-              <th className="py-2 pl-3 text-left font-medium">来源</th>
+              <th className="py-2 pr-4 text-left font-medium whitespace-nowrap">月份</th>
+              <th className="py-2 px-3 text-left font-medium whitespace-nowrap">平台</th>
+              <th className="py-2 px-3 text-left font-medium whitespace-nowrap">数据维度</th>
+              <th className="py-2 px-3 text-left font-medium whitespace-nowrap">范围</th>
+              <th className="py-2 px-3 text-right font-medium whitespace-nowrap">销量</th>
+              <th className="py-2 px-3 text-right font-medium whitespace-nowrap">销量环比</th>
+              <th className="py-2 px-3 text-right font-medium whitespace-nowrap">样本帖子</th>
+              <th className="py-2 pl-3 text-right font-medium whitespace-nowrap">样本环比</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-border-subtle">
             {rows.map((r, i) => (
-              <tr key={`${r.month}-${r.ref}-${i}`} className="hover:bg-surface-hover/40">
-                <td className="py-2 pr-4 font-mono text-foreground">{r.month}</td>
-                <td className="py-2 px-3 text-foreground">{r.platform}</td>
+              <tr key={`${r.month}-${r.platform}-${r.kindLabel}-${i}`} className="hover:bg-surface-hover/40">
+                <td className="py-2 pr-4 font-mono text-foreground whitespace-nowrap">{r.month}</td>
+                <td className="py-2 px-3 text-foreground whitespace-nowrap">{r.platform}</td>
+                <td className="py-2 px-3 text-muted-foreground whitespace-nowrap">{r.kindLabel}</td>
                 <td className="py-2 px-3 text-foreground-secondary">{r.scope || "—"}</td>
-                <td className="py-2 px-3 text-right tabular-nums text-foreground">{r.units}</td>
-                <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">{r.units}</td>
+                <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
                   {r.unitsMom}
                 </td>
-                <td className="py-2 px-3 text-right tabular-nums text-foreground">{r.posts}</td>
-                <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">{r.posts}</td>
+                <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
                   {r.postsMom}
                 </td>
-                <td className="py-2 pl-3 font-mono text-muted-foreground">{r.ref}</td>
               </tr>
             ))}
           </tbody>

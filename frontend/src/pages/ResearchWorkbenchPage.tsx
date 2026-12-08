@@ -36,6 +36,7 @@ import {
   QUERY_PLATFORMS,
   ResearchSourceDataView,
   describeSourceQueryTags,
+  formatDataThrough,
   friendlyFieldLabel,
   friendlyToolDescription,
   friendlyToolName,
@@ -1317,15 +1318,14 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           task.has_task &&
                           !["finished", "cancelled"].includes(String(task.state ?? ""));
 
+                        const dataThroughText = formatDataThrough(srcMeta.data_through);
                         const metaParts = [
                           task.state ? PHASE_LABELS[task.state] || task.state : null,
                           summaryText ||
                             (!isPendingTask && !srcErr && task.state === "finished"
                               ? "暂无匹配数据"
                               : null),
-                          srcMeta.data_through
-                            ? `数据截至 ${String(srcMeta.data_through)}`
-                            : null,
+                          dataThroughText ? `平台数据最新至 ${dataThroughText}` : null,
                         ].filter(Boolean);
 
                         const showError =

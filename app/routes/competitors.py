@@ -209,6 +209,20 @@ async def _run_watch_search(db, search, *, read_only=False):
         result = await provider.run(
             operation, inputs, key, credits=credits, digest=approval_digest(quote)
         )
+        if quote and approval_requested(result):
+            ref = result.get("task_ref") or quote.get("task_ref")
+            renewed = await (
+                provider.task_status(ref)
+                if ref
+                else provider.find_approval(operation, key)
+            )
+            updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
+            if renewed.get("state") in {"queued", "running", "finished"}:
+                result = renewed
+            elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
+                result = await provider.run(
+                    operation, inputs, key, credits=updated, digest=digest
+                )
         if is_failover_error(result) and backup_providers:
             failover_key = uuid4().hex
             provider, result = await run_with_failover(
@@ -232,20 +246,6 @@ async def _run_watch_search(db, search, *, read_only=False):
             if row_search is not None:
                 row_search.connection = reference
             db.commit()
-        if quote and approval_requested(result):
-            ref = result.get("task_ref") or quote.get("task_ref")
-            renewed = await (
-                provider.task_status(ref)
-                if ref
-                else provider.find_approval(operation, key)
-            )
-            updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
-            if renewed.get("state") in {"queued", "running", "finished"}:
-                result = renewed
-            elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
-                result = await provider.run(
-                    operation, inputs, key, credits=updated, digest=digest
-                )
         if result.get("task_ref") and result.get("state") == "finished":
             result = await provider.refresh(result)
     meta = result.get("meta")

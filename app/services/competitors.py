@@ -61,7 +61,18 @@ def watch_search_items(platform, payload):
     pending = list(reversed(native_records(payload)))
     while pending and len(items) < 10:
         row = pending.pop()
-        for key in ("item", "product", "data", "result", "products", "items", "resultList", "source_data"):
+        for key in (
+            "item",
+            "product",
+            "data",
+            "result",
+            "products",
+            "items",
+            "resultList",
+            "source_data",
+            "model",
+            "itemList",
+        ):
             child = row.get(key)
             if isinstance(child, dict):
                 pending.append(child)
@@ -86,12 +97,18 @@ def watch_search_items(platform, payload):
                     actual_platform, sku = found_platform, found_sku
         if sku is None:
             continue
+        price_val = row.get("price")
+        if price_val is None and isinstance(row.get("priceFen"), (int, float)) and row["priceFen"] > 0:
+            price_val = round(float(row["priceFen"]) / 100.0, 2)
+        shop_val = value(row, ("shopName", "shop_name", "shop", "nick"), 120)
         items.setdefault((actual_platform, sku), {
             "platform": actual_platform,
             "sku": sku,
             "url": WATCH_PRODUCT_URLS[actual_platform].format(sku),
-            "name": value(row, ("title", "product_title", "product_name", "name"), 180) or f"商品 {sku}",
+            "name": value(row, ("title", "itemName", "product_title", "product_name", "name"), 180) or f"商品 {sku}",
             "product_type": value(row, ("category_l3", "category_l2", "category_l1", "category_name"), 120),
+            **({"price": price_val} if price_val not in (None, "") else {}),
+            **({"shop": shop_val} if shop_val else {}),
         })
     return list(items.values())
 

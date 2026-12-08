@@ -1281,11 +1281,6 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     )}
                   </div>
 
-                  {/* Cross-Platform Monthly Comparison (Market mode) */}
-                  {kind === "market" && (
-                    <CrossPlatformCompareTable sources={detail.sources} />
-                  )}
-
                   {/* Collected Evidence List (compact rows; click to view data in popup dialog) */}
                   <div className="space-y-3">
                     {detail.tasks.length === 0 ? (
@@ -1476,6 +1471,9 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                         </div>
                       </div>
                     </div>
+                  )}
+                  {kind === "market" && (
+                    <CrossPlatformCompareTable sources={detail.sources} />
                   )}
                 </div>
               )}

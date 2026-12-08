@@ -719,53 +719,110 @@ def research_summary(evidences):
     return data
 
 
+def _parse_llm_json(content: str) -> dict:
+    raw = str(content or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+        raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(raw[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("invalid research report json")
+
+
 def development_report(llm, topic, sources):
     samples = {}
     for source in sources:
         if source["kind"] == "detail" and source["data"]:
             samples[source["ref"]] = source["data"]
-        if source["kind"] == "reviews":
+        elif source["kind"] == "reviews" and isinstance(source["data"], list):
             for index, review in enumerate(source["data"][:45], 1):
                 samples[f"{source['ref']}-评{index}"] = review
-        if source["kind"] == "social":
-            for index, post in enumerate(source["data"]["posts"][:20], 1):
+        elif source["kind"] == "social" and isinstance(source["data"], dict):
+            for index, post in enumerate((source["data"].get("posts") or [])[:30], 1):
                 samples[f"{source['ref']}-帖{index}"] = post
+        elif source["kind"] == "mcp" and source["data"]:
+            mcp_data = source["data"]
+            if isinstance(mcp_data, list):
+                for index, entry in enumerate(mcp_data[:25], 1):
+                    samples[f"{source['ref']}-项{index}"] = entry
+            elif isinstance(mcp_data, dict):
+                if isinstance(mcp_data.get("items"), list) and mcp_data["items"]:
+                    for index, entry in enumerate(mcp_data["items"][:25], 1):
+                        samples[f"{source['ref']}-项{index}"] = entry
+                else:
+                    samples[source["ref"]] = mcp_data
     content = llm.generate(
-        EVIDENCE_RULES + "生成中文商品开发文档。返回 JSON，字段 report 为 Markdown 报告，"
-        "themes 为数组，元素含 group、label、refs（样本编号数组）。group 可用卖点、款式规格、"
-        "材质工艺、买家痛点、社媒使用场景。仅从样本归类，分开买家原话和社媒感受。"
-        "报告给出新品机会、避坑清单及样本局限，主题数量与比例由程序统计。",
-        {"topic": topic, "samples": samples, "context": sources}, structured=True,
+        EVIDENCE_RULES
+        + "生成面向电商产品经理和选品运营的中文商品开发洞察文档。返回 JSON 对象，包含两个字段：\n"
+        "1) report：结构清晰的 Markdown 报告（包含：核心开发结论、热销卖点与规格工艺机会、买家真实差评痛点与避坑清单、社媒使用场景与种草切入点、新品打磨建议与样本局限）；正文中不要出现任何内部样本编号（如 数据13-评1）。\n"
+        "2) themes：数组，每个元素含 group、label、refs（数组，必须精确填写 samples 字典里的原始样本 key，供程序统计占比）。\n"
+        "group 仅限：卖点、款式规格、材质工艺、买家痛点、社媒使用场景。严格基于真实样本归类，区分买家评价原话与社媒讨论感受。",
+        {"topic": topic, "samples": samples, "context": sources},
+        structured=True,
     )
     try:
-        answer = json.loads(content)
+        answer = _parse_llm_json(content)
         report, themes = answer["report"], answer.get("themes", [])
         if not isinstance(report, str) or not report.strip() or not isinstance(themes, list):
             raise ValueError("invalid research report")
     except (TypeError, KeyError, ValueError) as exc:
         raise ModelError("模型返回的商品开发报告格式无效") from exc
     groups = {
-        "卖点": "product", "款式规格": "product", "材质工艺": "product",
-        "买家痛点": "review", "社媒使用场景": "post",
+        "卖点": "product",
+        "款式规格": "product",
+        "材质工艺": "product",
+        "买家痛点": "review",
+        "社媒使用场景": "post",
     }
     populations = {
-        "product": {key for key in samples if "-" not in key},
+        "product": {key for key in samples if "-评" not in key and "-帖" not in key},
         "review": {key for key in samples if "-评" in key},
         "post": {key for key in samples if "-帖" in key},
     }
+    all_sample_keys = set(samples.keys())
     themes_by_key = defaultdict(set)
+    theme_pool_size: dict[tuple[str, str], int] = {}
     for theme in themes:
         if not isinstance(theme, dict) or not isinstance(theme.get("refs"), list):
             continue
         group, label = theme.get("group"), theme.get("label")
-        if not isinstance(group, str) or group not in groups or not isinstance(label, str):
+        if not isinstance(group, str) or group not in groups or not isinstance(label, str) or not label.strip():
             continue
-        themes_by_key[group, label[:100]].update(
-            ref for ref in theme["refs"] if isinstance(ref, str) and ref in populations[groups[group]]
-        )
+        clean_label = label.strip()[:100]
+        target_pool = populations[groups[group]]
+        # 若某类目（如商品详情）样本为 0，允许从已采集的全部样本中归类统计，避免主题被整组静默丢弃
+        effective_pool = target_pool if target_pool else all_sample_keys
+        if not effective_pool:
+            continue
+        matched = {
+            cleaned
+            for raw_ref in theme["refs"]
+            if isinstance(raw_ref, str)
+            and (cleaned := raw_ref.strip().strip("[]【】")) in effective_pool
+        }
+        if matched:
+            themes_by_key[group, clean_label].update(matched)
+            theme_pool_size[group, clean_label] = len(effective_pool)
     distribution = [
-        {"group": group, "label": label, "count": len(refs), "sample": len(populations[groups[group]]),
-         "share": ratio(len(refs), len(populations[groups[group]])), "refs": sorted(refs)}
-        for (group, label), refs in sorted(themes_by_key.items(), key=lambda item: -len(item[1])) if refs
+        {
+            "group": group,
+            "label": label,
+            "count": len(refs),
+            "sample": theme_pool_size[group, label],
+            "share": round(float(ratio(len(refs), theme_pool_size[group, label]) or 0), 4),
+            "refs": sorted(refs),
+        }
+        for (group, label), refs in sorted(themes_by_key.items(), key=lambda item: -len(item[1]))
+        if refs
     ]
     return {"report": report, "distribution": distribution}

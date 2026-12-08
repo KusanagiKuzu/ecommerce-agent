@@ -523,6 +523,7 @@ interface ResearchSourceDataViewProps {
   taskRequest?: Record<string, unknown>;
   onSelectCategory: (platform: PlatformKey, field: string, value: string) => void;
   onInspectProduct: (platform: PlatformKey, productId: string) => void;
+  onInspectReviews?: (platform: PlatformKey, productId: string) => void;
 }
 
 export function ResearchSourceDataView({
@@ -530,6 +531,7 @@ export function ResearchSourceDataView({
   taskRequest,
   onSelectCategory,
   onInspectProduct,
+  onInspectReviews,
 }: ResearchSourceDataViewProps) {
   const [postsOpen, setPostsOpen] = React.useState(false);
   const kind = String(source.kind ?? "");
@@ -989,13 +991,24 @@ export function ResearchSourceDataView({
                       {avgPrice}
                     </td>
                     <td className="py-2 pl-3 text-right whitespace-nowrap">
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => onInspectProduct(plat, pid)}
-                      >
-                        查商品属性
-                      </Button>
+                      <div className="inline-flex items-center gap-1">
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => onInspectProduct(plat, pid)}
+                        >
+                          查商品属性
+                        </Button>
+                        {onInspectReviews && QUERY_PLATFORMS.reviews.includes(plat) && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => onInspectReviews(plat, pid)}
+                          >
+                            查买家评价
+                          </Button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 );

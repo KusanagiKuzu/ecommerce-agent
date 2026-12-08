@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC
 import hashlib
 import json
 from typing import Literal
@@ -83,13 +84,17 @@ def _is_cap_exceeded(result: dict | None) -> bool:
     return isinstance(result, dict) and isinstance(result.get("error"), dict) and result["error"].get("code") == "cap_exceeded"
 
 
+def _as_utc(dt):
+    return dt.replace(tzinfo=UTC) if dt is not None and dt.tzinfo is None else dt
+
+
 def research_payload(row, items):
     saved_report = None
     if row.report_text:
         saved_report = {
             "report": row.report_text,
             "distribution": row.report_distribution or [],
-            "updated_at": row.report_updated_at,
+            "updated_at": _as_utc(row.report_updated_at),
         }
     return {
         "id": row.id,
@@ -129,8 +134,8 @@ def list_research(
             "id": row.id,
             "topic": row.topic,
             "has_report": bool(row.report_text),
-            "report_updated_at": row.report_updated_at,
-            "created_at": row.created_at,
+            "report_updated_at": _as_utc(row.report_updated_at),
+            "created_at": _as_utc(row.created_at),
         }
         for row in rows
     ]
@@ -779,12 +784,13 @@ def generate_report(
     if not context["sources"]:
         raise HTTPException(422, "请先添加有结果的市场数据或 MCP 资料")
     raw = request.app.state.research_agent.run({}, research_context=context)["raw"]
+    clean_dist = json.loads(json.dumps(raw.get("distribution") or [], default=float))
     now = utc_now()
     begin_immediate(db)
     target = db.get(Research, research_id)
     if target is not None:
         target.report_text = str(raw.get("report") or "")
-        target.report_distribution = raw.get("distribution") or []
+        target.report_distribution = clean_dist
         target.report_updated_at = now
         db.commit()
-    return {**raw, "updated_at": now}
+    return {**raw, "distribution": clean_dist, "updated_at": _as_utc(now)}

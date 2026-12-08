@@ -347,7 +347,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         detail?.topic &&
         ["keyword", "keywords", "query", "q"].includes(key.toLowerCase())
       ) {
-        init[key] = detail.topic;
+        const propType = Array.isArray(prop?.type) ? prop.type[0] : prop?.type;
+        init[key] = propType === "array" ? [detail.topic] : detail.topic;
       }
     }
     setMcpFieldValues(init);
@@ -395,9 +396,8 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const reportMutation = useMutation({
     mutationFn: (id: number) => aiWorkspaceApi.generateResearchReport(id),
     onSuccess: () => {
-      setNotice({ type: "ok", text: "研究分析报告已生成并保存，已打开阅读窗口" });
+      setNotice({ type: "ok", text: "研究分析报告已生成并保存" });
       setStage("report");
-      setReportDialogOpen(true);
       qc.invalidateQueries({ queryKey: ["research-detail", kind, selectedId] });
       qc.invalidateQueries({ queryKey: ["research-list", kind] });
     },
@@ -582,7 +582,14 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   ) => {
     setAcquireOpen(true);
     setAcquireTab("platform");
-    const targetKind: QueryKind = qKind === "ranking" ? "ranking" : "monthly";
+    const targetKind: QueryKind =
+      kind === "consumer"
+        ? qKind === "monthly"
+          ? "monthly"
+          : "ranking"
+        : qKind === "ranking"
+          ? "ranking"
+          : "monthly";
     setQKind(targetKind);
     const nextPlat = QUERY_PLATFORMS[targetKind].includes(plat) ? plat : "tmall";
     setQPlatform(nextPlat);
@@ -608,6 +615,19 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
     setTimeout(() => productIdInputRef.current?.focus(), 50);
   };
 
+  const handleInspectReviewsFromTable = (plat: PlatformKey, productId: string) => {
+    setAcquireOpen(true);
+    setAcquireTab("platform");
+    setQKind("reviews");
+    setQPlatform(QUERY_PLATFORMS.reviews.includes(plat) ? plat : "tmall");
+    setQProductId(productId);
+    setNotice({
+      type: "ok",
+      text: `已填入商品 ID「${productId}」，点击「开始查询数据」即可采集买家评价。`,
+    });
+    setTimeout(() => productIdInputRef.current?.focus(), 50);
+  };
+
   const handleExportReport = () => {
     if (!detail?.report?.report) return;
     const dist = detail.report.distribution ?? [];
@@ -616,7 +636,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
         dist
           .map(
             (r) =>
-              `- ${r.group} · ${r.label} · ${r.count}/${r.sample} · ${(r.share * 100).toFixed(1)}% · ${r.refs.join("、")}`,
+              `- ${r.group} · ${r.label} · 覆盖 ${r.count}/${r.sample} 个样本（${(r.share * 100).toFixed(1)}%）`,
           )
           .join("\n")
       : "";
@@ -759,6 +779,11 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     {detail.report?.updated_at
                       ? ` · 报告更新于 ${new Date(detail.report.updated_at).toLocaleString("zh-CN")}`
                       : ""}
+                  </p>
+                  <p className="mt-1 text-xs text-muted-foreground/90">
+                    {kind === "consumer"
+                      ? "推荐流程：先查「类目候选 → 销量排行」定位热销单品 → 点选「查商品属性 / 查买家评价」挖规格与差评痛点 → 补充「讨论样本」→ 一键生成商品开发洞察与主题占比。"
+                      : "推荐流程：先查「类目候选」→ 拉取「月销量趋势 / 销量排行」看大盘规模与价格带 → 补充「讨论样本」看种草热度 → 一键生成市场趋势与推广策略报告。"}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1679,6 +1704,10 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                     handleInspectProductFromTable(p, pid);
                     setViewingSourceId(null);
                   }}
+                  onInspectReviews={(p, pid) => {
+                    handleInspectReviewsFromTable(p, pid);
+                    setViewingSourceId(null);
+                  }}
                 />
               </div>
             </DialogContent>
@@ -1718,27 +1747,23 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                   <div className="overflow-x-auto">
                     <table className="w-full border-collapse text-xs">
                       <thead>
-                        <tr className="border-b border-border text-muted-foreground">
+                        <tr className="border-b border-border text-muted-foreground whitespace-nowrap">
                           <th className="py-2 pr-4 text-left font-medium">维度</th>
                           <th className="py-2 px-3 text-left font-medium">主题</th>
                           <th className="py-2 px-3 text-right font-medium">覆盖样本</th>
-                          <th className="py-2 px-3 text-right font-medium">占样本比</th>
-                          <th className="py-2 pl-3 text-left font-medium">依据</th>
+                          <th className="py-2 pl-3 text-right font-medium">占样本比</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border-subtle">
                         {detail.report.distribution.map((row, idx) => (
                           <tr key={idx}>
-                            <td className="py-2 pr-4 text-foreground">{row.group}</td>
+                            <td className="py-2 pr-4 text-foreground whitespace-nowrap">{row.group}</td>
                             <td className="py-2 px-3 text-foreground">{row.label}</td>
-                            <td className="py-2 px-3 text-right tabular-nums text-foreground">
+                            <td className="py-2 px-3 text-right tabular-nums text-foreground whitespace-nowrap">
                               {row.count}/{row.sample}
                             </td>
-                            <td className="py-2 px-3 text-right tabular-nums text-foreground-secondary">
+                            <td className="py-2 pl-3 text-right tabular-nums text-foreground-secondary whitespace-nowrap">
                               {(row.share * 100).toFixed(1)}%
-                            </td>
-                            <td className="py-2 pl-3 font-mono text-muted-foreground">
-                              {row.refs.join("、")}
                             </td>
                           </tr>
                         ))}

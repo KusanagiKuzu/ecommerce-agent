@@ -515,7 +515,7 @@ export function OverviewPage() {
           <span className="inline-flex items-center gap-2 min-w-0">
             <AlertCircle className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
-              财务字段缺失（成本/推广费各缺 2/9 条），依赖利润指标已留空展示，严禁按 0 估算。
+              {summary.missing_notice}
             </span>
           </span>
           <button

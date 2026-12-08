@@ -317,12 +317,12 @@ export function SettingsPage() {
         </div>
 
         <div className="sm:pl-6">
-          <div className="text-xs text-muted-foreground">优先数据源</div>
+          <div className="text-xs text-muted-foreground">多源调度策略</div>
           <div className="mt-2 text-base font-semibold text-foreground truncate">
-            {statusQuery.data?.market_source || "自动按优先级"}
+            按优先级自动切换
           </div>
           <div className="mt-1 text-xs text-muted-foreground">
-            {statusQuery.data?.auto_competitor ? "定时采集已就绪" : "按需手动触发"}
+            额度不足或限流时自动顺延备用源
           </div>
         </div>
       </section>
@@ -633,7 +633,7 @@ export function SettingsPage() {
                   required
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="如 KlearData"
+                  placeholder="如 市场数据源 / 1688货源"
                   className="h-9 w-full rounded-lg border border-border bg-surface px-3 text-sm outline-none focus:border-foreground"
                 />
               </div>

@@ -151,10 +151,7 @@ export function AppShell({
     }
   };
 
-  const dbLabel =
-    status?.database === "postgresql"
-      ? "PostgreSQL"
-      : status?.database || "连接中";
+  const serviceStatusLabel = status ? "服务运行正常" : "连接中…";
 
   const avatarChar = (user?.display_name || user?.username || "U").slice(0, 1);
 
@@ -313,7 +310,7 @@ export function AppShell({
                     status ? "bg-success" : "bg-muted-foreground",
                   )}
                 />
-                {dbLabel}
+                {serviceStatusLabel}
               </span>
               <button
                 type="button"

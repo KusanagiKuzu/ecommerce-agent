@@ -671,9 +671,7 @@ export function CompetitorsPage() {
             {formatNumber(totalPriceChanges)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
-            {statusQuery.data?.market_source
-              ? `数据源：${statusQuery.data.market_source}`
-              : "自动选择已启用 MCP"}
+            近 {days} 天改价商品数
           </div>
         </div>
       </section>

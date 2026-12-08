@@ -895,10 +895,162 @@ export function ResearchSourceDataView({
   }
 
   if (kind === "detail" && !Array.isArray(data) && Object.keys(data).length > 0) {
+    const d = data as Record<string, unknown>;
+    const title = String(d.title ?? "").trim();
+    const picUrl = typeof d.pic_url === "string" && d.pic_url.trim() ? d.pic_url.trim() : "";
+    const detailUrl =
+      typeof d.detail_url === "string" && /^https?:\/\//i.test(d.detail_url.trim())
+        ? d.detail_url.trim()
+        : "";
+    const price = d.price != null && d.price !== "" ? `¥${String(d.price)}` : null;
+    const promoPrice =
+      d.promotion_price != null &&
+      d.promotion_price !== "" &&
+      String(d.promotion_price) !== String(d.price)
+        ? `¥${String(d.promotion_price)}`
+        : null;
+    const origPrice =
+      d.original_price != null &&
+      d.original_price !== "" &&
+      String(d.original_price) !== String(d.price)
+        ? `¥${String(d.original_price)}`
+        : null;
+
+    const metaItems: Array<{ label: string; value: string }> = [];
+    if (d.brand) metaItems.push({ label: "品牌", value: String(d.brand) });
+    if (d.shop_name) metaItems.push({ label: "店铺", value: String(d.shop_name) });
+    if (d.num_iid || d.product_id) {
+      metaItems.push({ label: "商品 ID", value: String(d.product_id ?? d.num_iid) });
+    }
+    if (d.stock != null && d.stock !== "") {
+      metaItems.push({ label: "参考库存", value: String(d.stock) });
+    }
+    if (d.sales != null && d.sales !== "") {
+      metaItems.push({ label: "参考销量", value: fmtNum(d.sales) });
+    }
+    if (d.good_ratio != null && d.good_ratio !== "") {
+      metaItems.push({ label: "好评率", value: String(d.good_ratio) });
+    }
+
+    // 归一化规格属性（支持 [{name, value}] 或 {k: v}）
+    const propPairs: Array<{ name: string; value: string }> = [];
+    for (const rawProps of [d.props, d.properties, d.attributes]) {
+      if (Array.isArray(rawProps)) {
+        for (const item of rawProps) {
+          if (item && typeof item === "object") {
+            const rec = item as Record<string, unknown>;
+            const name = String(rec.name ?? rec.key ?? rec.label ?? "").trim();
+            const val = String(rec.value ?? rec.val ?? "").trim();
+            if (name && val) propPairs.push({ name, value: val });
+          }
+        }
+      } else if (rawProps && typeof rawProps === "object") {
+        for (const [k, v] of Object.entries(rawProps as Record<string, unknown>)) {
+          if (v != null && String(v).trim()) {
+            propPairs.push({ name: k, value: String(v).trim() });
+          }
+        }
+      }
+    }
+
+    const sellingPoints = String(d.selling_points ?? d.highlights ?? "").trim();
+    const desc = String(d.desc ?? "").trim();
+
     return (
-      <pre className="max-h-80 overflow-auto rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 font-mono text-xs leading-relaxed text-foreground">
-        {JSON.stringify(data, null, 2)}
-      </pre>
+      <div className="space-y-4">
+        <div className="flex flex-col gap-4 rounded-xl border border-border-subtle bg-surface-subtle/35 p-4 sm:flex-row">
+          {picUrl && (
+            <img
+              src={picUrl}
+              alt={title || "商品主图"}
+              className="h-24 w-24 shrink-0 rounded-lg border border-border-subtle bg-surface object-cover"
+              referrerPolicy="no-referrer"
+            />
+          )}
+          <div className="min-w-0 flex-1 space-y-2">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <h4 className="text-sm font-semibold leading-snug text-foreground">
+                {title || "（未返回商品标题）"}
+              </h4>
+              {detailUrl && (
+                <a
+                  href={detailUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="shrink-0 rounded-md border border-border bg-surface px-2.5 py-1 text-xs text-foreground hover:bg-surface-hover"
+                >
+                  打开原商品页 ↗
+                </a>
+              )}
+            </div>
+            {(price || promoPrice || origPrice) && (
+              <div className="flex flex-wrap items-baseline gap-3">
+                {price && (
+                  <span className="text-base font-semibold tabular-nums text-foreground">
+                    {price}
+                  </span>
+                )}
+                {promoPrice && (
+                  <span className="text-xs text-muted-foreground">
+                    促销参考价 {promoPrice}
+                  </span>
+                )}
+                {origPrice && (
+                  <span className="text-xs text-muted-foreground line-through">
+                    原价 {origPrice}
+                  </span>
+                )}
+              </div>
+            )}
+            {metaItems.length > 0 && (
+              <div className="flex flex-wrap gap-x-5 gap-y-1.5 pt-1 text-xs">
+                {metaItems.map((m) => (
+                  <div key={m.label} className="inline-flex items-center gap-1.5">
+                    <span className="text-muted-foreground">{m.label}：</span>
+                    <span className="font-medium text-foreground">{m.value}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {sellingPoints && (
+          <div className="rounded-lg border border-border-subtle bg-surface px-3.5 py-2.5 space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">核心卖点</div>
+            <p className="text-xs leading-relaxed text-foreground">{sellingPoints}</p>
+          </div>
+        )}
+
+        {propPairs.length > 0 && (
+          <div className="space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">
+              商品规格参数（{propPairs.length} 项）
+            </div>
+            <div className="overflow-x-auto rounded-lg border border-border-subtle">
+              <table className="w-full border-collapse text-xs">
+                <tbody className="divide-y divide-border-subtle">
+                  {propPairs.map((p, idx) => (
+                    <tr key={`${p.name}-${idx}`} className="hover:bg-surface-hover/30">
+                      <td className="w-36 whitespace-nowrap bg-surface-subtle/40 px-3 py-2 font-medium text-muted-foreground">
+                        {p.name}
+                      </td>
+                      <td className="px-3 py-2 text-foreground">{p.value}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {desc && (
+          <div className="rounded-lg border border-border-subtle bg-surface px-3.5 py-2.5 space-y-1">
+            <div className="text-xs font-medium text-muted-foreground">商品描述</div>
+            <p className="text-xs leading-relaxed text-foreground-secondary">{desc}</p>
+          </div>
+        )}
+      </div>
     );
   }
 

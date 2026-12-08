@@ -329,15 +329,29 @@ def native_detail(payload):
     rows = native_records(payload)
     if not rows:
         return {}
-    product = dict(rows[0])
-    source_data = product.get("source_data") if isinstance(product.get("source_data"), dict) else {}
-    model = product.get("model") if isinstance(product.get("model"), dict) else source_data.get("model")
+    raw = dict(rows[0])
+    source_data = raw.get("source_data") if isinstance(raw.get("source_data"), dict) else {}
+    extended_data = raw.get("extended_data") if isinstance(raw.get("extended_data"), dict) else {}
+    # 合并底层 source_data / extended_data，确保京东/淘宝/抖音各平台的价格、品牌、店铺与规格参数都能完整提取
+    product: dict = {}
+    for layer in (extended_data, source_data, raw):
+        for k, v in layer.items():
+            if k in {"source_data", "extended_data", "comments"}:
+                continue
+            if v not in (None, "", [], {}):
+                product[k] = v
+
+    model = raw.get("model") if isinstance(raw.get("model"), dict) else source_data.get("model")
     if isinstance(model, dict):
         if isinstance(model.get("product"), dict):
             nested = model["product"]
-            product = {**product, **nested}
+            for k, v in nested.items():
+                if v not in (None, "", [], {}) and not product.get(k):
+                    product[k] = v
             if isinstance(nested.get("product_base"), dict):
-                product = {**product, **nested["product_base"]}
+                for k, v in nested["product_base"].items():
+                    if v not in (None, "", [], {}) and not product.get(k):
+                        product[k] = v
         if isinstance(model.get("shop"), dict) and not product.get("shop_name"):
             shop_name = model["shop"].get("shop_name") or model["shop"].get("name")
             if shop_name:
@@ -350,6 +364,28 @@ def native_detail(payload):
             p = model["price"].get("min_price") or model["price"].get("price")
             if p is not None:
                 product["price"] = p
+
+    if not product.get("shop_name"):
+        seller_info = product.get("seller_info") if isinstance(product.get("seller_info"), dict) else {}
+        shop = (
+            seller_info.get("shop_name")
+            or seller_info.get("nick")
+            or product.get("nick")
+            or product.get("shopName")
+        )
+        if shop:
+            product["shop_name"] = str(shop).strip()
+
+    if not product.get("original_price") and product.get("orginal_price"):
+        product["original_price"] = product["orginal_price"]
+    if not product.get("stock") and product.get("num"):
+        product["stock"] = product["num"]
+    if isinstance(product.get("pic_url"), str) and product["pic_url"].startswith("//"):
+        product["pic_url"] = "https:" + product["pic_url"]
+    if isinstance(product.get("skus"), dict):
+        sku_list = product["skus"].get("sku")
+        product["skus"] = sku_list if isinstance(sku_list, list) and sku_list else None
+
     if not product.get("selling_points"):
         raw_sp = product.get("sell_point") or product.get("selling_point") or product.get("sub_title")
         if isinstance(raw_sp, list):
@@ -384,10 +420,19 @@ def research_summary(evidences):
             }
         elif item.kind == "detail":
             product = native_detail(result)
-            keys = ("title", "price", "promotion_price", "desc", "properties", "props", "attributes",
-                    "product_id", "num_iid", "sku", "skus", "selling_points", "highlights",
-                    "shop_name", "sales", "good_ratio")
-            normalized = {key: product[key] for key in keys if product.get(key)}
+            keys = (
+                "title", "brand", "price", "promotion_price", "original_price",
+                "shop_name", "sales", "stock", "good_ratio",
+                "desc", "selling_points", "highlights",
+                "props", "properties", "attributes",
+                "product_id", "num_iid", "sku", "skus",
+                "pic_url", "detail_url",
+            )
+            normalized = {
+                key: product[key]
+                for key in keys
+                if product.get(key) not in (None, "", [], {})
+            }
             for key in ("desc", "selling_points"):
                 if isinstance(normalized.get(key), str):
                     normalized[key] = re.sub(r"<[^>]+>", " ", normalized[key])[:2000]

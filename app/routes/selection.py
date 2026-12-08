@@ -205,7 +205,7 @@ async def query_mcp_source(
         request_key=uuid4().hex,
         kind="mcp",
         platform="mcp",
-        request={"input": {}, "source": source},
+        request={"input": body.arguments or {}, "source": source},
         result={"response": winning_result.model_dump(by_alias=True, exclude_none=True, mode="json")},
     )
     db.add(item)

@@ -170,6 +170,85 @@ export function platformLabel(key: string): string {
   return PLATFORM_LABELS[key] || key;
 }
 
+export function describeSourceQueryTags(
+  kind: string,
+  taskRequest?: Record<string, unknown>,
+  source?: Record<string, unknown>,
+): string[] {
+  const reqInput = (
+    (taskRequest?.input ?? source?.input ?? {}) as Record<string, unknown>
+  );
+  const extraRun = (taskRequest?.extra_run ?? {}) as Record<string, unknown>;
+  const tags: string[] = [];
+
+  if (kind === "categories") {
+    const field = String(reqInput.field ?? "");
+    if (field) tags.push(ENUM_LABELS[field] || field);
+    const kw = String(reqInput.kw ?? reqInput.keyword ?? "").trim();
+    if (kw) tags.push(`关键词：${kw}`);
+    return tags;
+  }
+
+  if (kind === "monthly" || kind === "ranking") {
+    const filters = Array.isArray(reqInput.filters)
+      ? (reqInput.filters as Array<Record<string, unknown>>)
+      : [];
+    const first = filters[0];
+    if (first) {
+      const fLabel = ENUM_LABELS[String(first.field ?? "")] || "";
+      const fVal = String(first.value ?? "").trim();
+      if (fVal) tags.push(fLabel ? `${fLabel}：${fVal}` : fVal);
+    }
+    const time = (reqInput.time ?? {}) as Record<string, unknown>;
+    if (time.start && time.end) {
+      tags.push(`${String(time.start)} 至 ${String(time.end)}`);
+    } else if (time.last_complete_months) {
+      tags.push(`近 ${String(time.last_complete_months)} 个月`);
+    }
+    return tags;
+  }
+
+  if (kind === "social") {
+    const q = String(reqInput.query ?? "").trim();
+    if (q) tags.push(`关键词：${q}`);
+    if (Boolean(reqInput.include_details) || Boolean(extraRun.include_details)) {
+      tags.push("含详情与评论");
+    }
+    return tags;
+  }
+
+  if (kind === "detail" || kind === "reviews") {
+    const pid = String(
+      reqInput.item_id ?? reqInput.product_id ?? reqInput.sku_id ?? "",
+    ).trim();
+    if (pid) tags.push(`商品 ID：${pid}`);
+    if (kind === "reviews") {
+      const page = taskRequest?.pages;
+      if (typeof page === "number" && page > 0) {
+        tags.push(`第 ${page} 页`);
+      }
+    }
+    return tags;
+  }
+
+  if (kind === "mcp") {
+    for (const [k, v] of Object.entries(reqInput)) {
+      if (v == null || v === "" || (Array.isArray(v) && v.length === 0)) continue;
+      const label = FIELD_LABELS[k] || k;
+      const text = Array.isArray(v)
+        ? v.map(String).join("、")
+        : typeof v === "object"
+          ? JSON.stringify(v)
+          : String(v);
+      const clipped = text.length > 24 ? `${text.slice(0, 24)}…` : text;
+      tags.push(`${label}：${clipped}`);
+      if (tags.length >= 2) break;
+    }
+  }
+
+  return tags;
+}
+
 export function summarizeSourceResult(source: Record<string, unknown>): {
   hasData: boolean;
   summaryText: string | null;
@@ -197,9 +276,21 @@ export function summarizeSourceResult(source: Record<string, unknown>): {
   }
 
   if (kind === "categories" && Array.isArray(data)) {
-    return data.length > 0
-      ? { hasData: true, summaryText: `返回 ${data.length} 个候选类目` }
-      : { hasData: false, summaryText: null };
+    if (data.length === 0) return { hasData: false, summaryText: null };
+    const previewNames: string[] = [];
+    for (const row of data as Array<Record<string, unknown>>) {
+      const v = row?.value ?? row?.raw_value ?? row?.name ?? row?.label;
+      if (typeof v === "string" && v.trim()) previewNames.push(v.trim());
+      if (previewNames.length >= 3) break;
+    }
+    const suffix =
+      previewNames.length > 0
+        ? `（${previewNames.join("、")}${data.length > previewNames.length ? " 等" : ""}）`
+        : "";
+    return {
+      hasData: true,
+      summaryText: `返回 ${data.length} 个候选类目${suffix}`,
+    };
   }
 
   if (kind === "monthly" && !Array.isArray(data)) {

@@ -35,6 +35,7 @@ import {
   QUERY_LABELS,
   QUERY_PLATFORMS,
   ResearchSourceDataView,
+  describeSourceQueryTags,
   friendlyFieldLabel,
   friendlyToolDescription,
   friendlyToolName,
@@ -1307,6 +1308,11 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           source.kind === "mcp"
                             ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
                             : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`;
+                        const queryTags = describeSourceQueryTags(
+                          String(source.kind ?? task.kind ?? ""),
+                          task.request,
+                          source,
+                        );
                         const isPendingTask =
                           task.has_task &&
                           !["finished", "cancelled"].includes(String(task.state ?? ""));
@@ -1333,11 +1339,21 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                           >
                             <div className="flex flex-wrap items-center justify-between gap-2">
                               <div className="min-w-0">
-                                <h3 className="text-sm font-semibold text-foreground">
-                                  {cardTitle}
-                                </h3>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-sm font-semibold text-foreground">
+                                    {cardTitle}
+                                  </h3>
+                                  {queryTags.map((tag, ti) => (
+                                    <span
+                                      key={ti}
+                                      className="inline-flex items-center rounded-md border border-border-subtle bg-surface px-2 py-0.5 text-xs font-normal text-foreground-secondary"
+                                    >
+                                      {tag}
+                                    </span>
+                                  ))}
+                                </div>
                                 {metaParts.length > 0 && (
-                                  <p className="mt-0.5 text-xs text-muted-foreground">
+                                  <p className="mt-1 text-xs text-muted-foreground">
                                     {metaParts.join(" · ")}
                                   </p>
                                 )}
@@ -1480,6 +1496,11 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
           source.kind === "mcp"
             ? `${String(srcInfo.name ?? "MCP")} · ${friendlyToolName(String(srcInfo.tool ?? ""))}`
             : `${platformLabel(task.platform)} · ${QUERY_LABELS[task.kind as QueryKind] || task.kind}`;
+        const dialogTags = describeSourceQueryTags(
+          String(source.kind ?? task.kind ?? ""),
+          task.request,
+          source,
+        );
         return (
           <Dialog
             open={true}
@@ -1491,7 +1512,10 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
               <DialogHeader>
                 <div className="flex items-center justify-between gap-3 pr-6">
                   <div>
-                    <DialogTitle>{dialogTitle}</DialogTitle>
+                    <DialogTitle>
+                      {dialogTitle}
+                      {dialogTags.length > 0 ? `（${dialogTags.join(" · ")}）` : ""}
+                    </DialogTitle>
                     <DialogDescription>
                       采集结果明细（点击下方操作可直接联动回填到查询条件）
                     </DialogDescription>

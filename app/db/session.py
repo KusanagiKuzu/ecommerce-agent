@@ -306,6 +306,11 @@ def _apply_schema_migrations(connection: Connection) -> None:
         "DATETIME NOT NULL DEFAULT '1970-01-01 00:00:00'",
     )
 
+    # copy_drafts（商品文案历史记录表，兼容 SQLite 与 PostgreSQL）
+    from app.db.models import CopyDraft
+
+    CopyDraft.__table__.create(connection, checkfirst=True)
+
 
 def _dialect_column_def(dialect_name: str, definition: str) -> str:
     if dialect_name != "postgresql":

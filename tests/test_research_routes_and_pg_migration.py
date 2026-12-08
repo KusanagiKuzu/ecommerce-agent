@@ -148,6 +148,66 @@ class ResearchRoutesPgAndMcpErrorTests(unittest.TestCase):
                 self.assertEqual(resp.status_code, 502)
                 self.assertIn(err_text, resp.json().get("detail", ""))
 
+    def test_copy_generation_saves_and_manages_history(self) -> None:
+        fake_listing_result = {
+            "agent_name": "ProductListingAgent",
+            "listing": {
+                "title": "无雾静音加湿器 4L大容量卧室婴儿孕妇可用上加水",
+                "bullets": [
+                    "冷蒸发无雾不打湿桌面",
+                    "睡眠档24dB低噪运行",
+                    "4L上加水可拆洗水箱",
+                    "智能恒湿缺水断电保护",
+                ],
+                "description": "适用20-35平米卧室与空调房，冷蒸发无白粉。",
+                "search_terms": "无雾加湿器 卧室静音 婴儿加湿器 上加水",
+                "quality_score": {
+                    "overall_score": 91,
+                    "grade": "A",
+                    "dimensions": [{"key": "compliance", "label": "广告法合规", "score": 98}],
+                    "suggestions": ["可补充滤芯更换周期说明"],
+                },
+                "keyword_coverage": {"coverage_rate": 100.0},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            db_url = f"sqlite:///{Path(td) / 'copy.db'}"
+            settings = Settings(database_url=db_url, scheduler_enabled=False, deepseek_key="")
+            app = create_app(settings=settings)
+            with TestClient(app) as client:
+                tok = client.post(
+                    "/api/auth/login",
+                    json={
+                        "username": settings.admin_username,
+                        "password": settings.admin_password,
+                    },
+                ).json()["access_token"]
+                hdrs = {"Authorization": f"Bearer {tok}"}
+                with patch.object(app.state.listing_agent, "run", return_value=fake_listing_result):
+                    created = client.post(
+                        "/api/copy",
+                        json={
+                            "platform": "天猫",
+                            "keywords": "无雾加湿器 卧室静音",
+                            "product": "冷蒸发无雾加湿器 4L 24dB",
+                        },
+                        headers=hdrs,
+                    )
+                self.assertEqual(created.status_code, 200)
+                body = created.json()
+                self.assertGreater(body["id"], 0)
+                self.assertEqual(body["quality_score"]["overall_score"], 91)
+
+                hist = client.get("/api/copy/history", headers=hdrs)
+                self.assertEqual(hist.status_code, 200)
+                items = hist.json()
+                self.assertEqual(len(items), 1)
+                self.assertEqual(items[0]["title"], fake_listing_result["listing"]["title"])
+
+                deleted = client.delete(f"/api/copy/history/{body['id']}", headers=hdrs)
+                self.assertEqual(deleted.status_code, 204)
+                self.assertEqual(client.get("/api/copy/history", headers=hdrs).json(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

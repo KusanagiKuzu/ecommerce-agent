@@ -14,15 +14,42 @@ export interface ChatMessage {
   created_at?: string;
 }
 
+export interface CopyQualityDimension {
+  key: string;
+  label: string;
+  score: number;
+}
+
+export interface CopyQualityScoreObject {
+  overall_score?: number;
+  total_score?: number;
+  grade?: string;
+  banned_hits?: string[];
+  dimensions?: CopyQualityDimension[];
+  suggestions?: string[];
+}
+
+export interface CopyKeywordCoverage {
+  coverage_rate?: number;
+  matched_count?: number;
+  total_count?: number;
+}
+
 export interface CopyDraftResult {
+  id?: number;
+  platform?: string;
+  keywords?: string;
+  product?: string;
   title?: string;
   bullets?: string[] | string;
   description?: string;
   search_terms?: string[] | string;
-  quality_score?: number;
+  quality_score?: number | CopyQualityScoreObject;
+  keyword_coverage?: CopyKeywordCoverage;
   score?: number;
   issues?: string[];
   suggestions?: string[];
+  created_at?: string;
   [key: string]: unknown;
 }
 
@@ -334,6 +361,9 @@ export const aiWorkspaceApi = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  listCopyHistory: () => apiFetch<CopyDraftResult[]>("/api/copy/history"),
+  deleteCopyHistory: (draftId: number) =>
+    apiFetch<void>(`/api/copy/history/${draftId}`, { method: "DELETE" }),
 
   // Research Workbench (unified data acquisition + dual reports: market & consumer)
   listResearch: (kind?: "market" | "consumer" | "all") =>

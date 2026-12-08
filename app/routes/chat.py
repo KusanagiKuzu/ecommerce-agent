@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import date
+from datetime import UTC, date
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -14,7 +14,14 @@ from sqlalchemy import select
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
-from app.db.models import ConversationMessage, ConversationSession, DailyReport, Research, Watch
+from app.db.models import (
+    ConversationMessage,
+    ConversationSession,
+    CopyDraft,
+    DailyReport,
+    Research,
+    Watch,
+)
 from app.deps import get_db
 from app.memory.service import MARKDOWN, _has_tool_markup, reference
 from app.services.chat_tasks import ChatTaskManager, get_chat_task_manager
@@ -535,14 +542,80 @@ async def _stream_task_events(
             state.subscribers.discard(queue)
 
 
+def _as_utc(dt):
+    return dt.replace(tzinfo=UTC) if dt is not None and dt.tzinfo is None else dt
+
+
+def _serialize_copy_draft(row: CopyDraft) -> dict:
+    return {
+        "id": row.id,
+        "platform": row.platform,
+        "keywords": row.keywords,
+        "product": row.product,
+        "title": row.title,
+        "bullets": row.bullets or [],
+        "description": row.description,
+        "search_terms": row.search_terms,
+        "quality_score": row.quality_score or {},
+        "keyword_coverage": row.keyword_coverage or {},
+        "created_at": _as_utc(row.created_at),
+    }
+
+
 @router.post("/api/copy")
 def generate_copy(
     body: CopyRequest,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
 ):
     result = request.app.state.listing_agent.run(
         {"entities": {"keyword": body.keywords}, "platform": body.platform},
         research_context={"product_context": body.product},
     )
-    return result["listing"]
+    listing = result.get("listing") or {}
+    bullets = listing.get("bullets") or listing.get("bullet_points") or []
+    if not isinstance(bullets, list):
+        bullets = [str(bullets)] if bullets else []
+    draft = CopyDraft(
+        user_id=user.username,
+        platform=body.platform,
+        keywords=body.keywords,
+        product=body.product,
+        title=str(listing.get("title") or ""),
+        bullets=[str(b) for b in bullets],
+        description=str(listing.get("description") or ""),
+        search_terms=str(listing.get("search_terms") or ""),
+        quality_score=listing.get("quality_score") if isinstance(listing.get("quality_score"), dict) else {},
+        keyword_coverage=listing.get("keyword_coverage") if isinstance(listing.get("keyword_coverage"), dict) else {},
+    )
+    db.add(draft)
+    db.commit()
+    db.refresh(draft)
+    return {**listing, **_serialize_copy_draft(draft)}
+
+
+@router.get("/api/copy/history")
+def list_copy_history(
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    stmt = select(CopyDraft)
+    if user.role != "admin":
+        stmt = stmt.where(CopyDraft.user_id.in_({user.username, "default"}))
+    rows = db.scalars(stmt.order_by(CopyDraft.id.desc()).limit(50)).all()
+    return [_serialize_copy_draft(r) for r in rows]
+
+
+@router.delete("/api/copy/history/{draft_id}", status_code=204)
+def delete_copy_history(
+    draft_id: int,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+):
+    row = db.get(CopyDraft, draft_id)
+    if not row or (user.role != "admin" and row.user_id not in {user.username, "default"}):
+        raise HTTPException(404, "文案历史记录不存在")
+    db.delete(row)
+    db.commit()
+    return Response(status_code=204)

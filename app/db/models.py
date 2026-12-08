@@ -387,3 +387,22 @@ class McpQueryCache(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utc_now, onupdate=utc_now
     )
+
+
+class CopyDraft(Base):
+    """商品文案生成历史记录表。"""
+
+    __tablename__ = "copy_drafts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(64), default="default", index=True)
+    platform: Mapped[str] = mapped_column(String(32), default="通用")
+    keywords: Mapped[str] = mapped_column(Text, default="")
+    product: Mapped[str] = mapped_column(Text, default="")
+    title: Mapped[str] = mapped_column(Text, default="")
+    bullets: Mapped[list] = mapped_column(JSON, default=list)
+    description: Mapped[str] = mapped_column(Text, default="")
+    search_terms: Mapped[str] = mapped_column(Text, default="")
+    quality_score: Mapped[dict] = mapped_column(JSON, default=dict)
+    keyword_coverage: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)

@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export type QueryKind = "social" | "categories" | "monthly" | "ranking" | "detail" | "reviews";
-export type PlatformKey = "tmall" | "jd" | "douyin" | "xhs";
+export type PlatformKey = "tmall" | "taobao" | "jd" | "douyin" | "xhs";
 
 export const QUERY_LABELS: Record<QueryKind, string> = {
   social: "讨论样本",
@@ -16,11 +16,11 @@ export const QUERY_LABELS: Record<QueryKind, string> = {
 
 export const QUERY_PLATFORMS: Record<QueryKind, PlatformKey[]> = {
   social: ["xhs", "douyin"],
-  categories: ["tmall", "douyin"],
-  monthly: ["tmall", "douyin"],
-  ranking: ["tmall", "douyin"],
-  detail: ["tmall", "jd", "douyin"],
-  reviews: ["tmall"],
+  categories: ["tmall", "jd", "douyin"],
+  monthly: ["tmall", "jd", "douyin"],
+  ranking: ["tmall", "jd", "douyin"],
+  detail: ["tmall", "taobao", "jd", "douyin"],
+  reviews: ["tmall", "taobao", "jd"],
 };
 
 export const QUERY_GUIDES: Record<QueryKind, string> = {

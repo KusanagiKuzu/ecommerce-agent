@@ -56,7 +56,7 @@ export interface ResearchSourceAck {
 
 export interface ResearchSourceQueryPayload {
   kind: "categories" | "monthly" | "ranking" | "social" | "detail" | "reviews";
-  platform: "tmall" | "jd" | "douyin" | "xhs";
+  platform: "tmall" | "taobao" | "jd" | "douyin" | "xhs";
   keyword: string;
   field?: "category_l1" | "category_l2" | "category_l3";
   scope?: string;

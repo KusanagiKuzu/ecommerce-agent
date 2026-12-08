@@ -118,6 +118,7 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
   const [qEnd, setQEnd] = React.useState("");
   const [qProductId, setQProductId] = React.useState("");
   const [qPage, setQPage] = React.useState("1");
+  const [qIncludeDetails, setQIncludeDetails] = React.useState(false);
   const [queryBusy, setQueryBusy] = React.useState(false);
   const [queryProgress, setQueryProgress] = React.useState<string | null>(null);
   const [busySourceId, setBusySourceId] = React.useState<number | null>(null);
@@ -382,6 +383,9 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
       }
       if (["social", "ranking", "reviews"].includes(qKind) && qPage.trim()) {
         payload.page = Math.max(1, Number(qPage) || 1);
+      }
+      if (qKind === "social" && qIncludeDetails) {
+        payload.include_details = true;
       }
       const ack = await aiWorkspaceApi.queryResearchSource(detail.id, payload);
       const msg = await waitForTask(detail.id, ack);
@@ -954,6 +958,18 @@ export function ResearchWorkbenchPage({ kind }: ResearchWorkbenchPageProps) {
                             </div>
                           )}
                         </div>
+
+                        {qKind === "social" && (
+                          <label className="inline-flex items-center gap-2 text-xs text-foreground-secondary cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={qIncludeDetails}
+                              onChange={(e) => setQIncludeDetails(e.target.checked)}
+                              className="h-3.5 w-3.5 rounded border-border"
+                            />
+                            同时采集帖子详情与首层评论（内容更丰富，耗时稍长）
+                          </label>
+                        )}
 
                         <div className="flex flex-wrap items-center gap-3">
                           <Button type="submit" size="sm" disabled={queryBusy}>

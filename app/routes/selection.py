@@ -41,7 +41,7 @@ class ResearchCreate(BaseModel):
 class SourceQuery(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     kind: Literal["categories", "monthly", "ranking", "social", "detail", "reviews"]
-    platform: Literal["tmall", "jd", "douyin", "xhs"]
+    platform: Literal["tmall", "taobao", "jd", "douyin", "xhs"]
     keyword: str = Field(min_length=1, max_length=180)
     field: Literal["category_l1", "category_l2", "category_l3"] = "category_l3"
     scope: str = Field(default="", max_length=200)

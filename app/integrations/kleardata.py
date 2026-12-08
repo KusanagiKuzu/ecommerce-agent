@@ -111,21 +111,16 @@ def market_providers(db, reference=None) -> list["KlearData"]:
     return [KlearData(conn) for conn in connections]
 
 
-_FAILOVER_ERROR_CODES = frozenset(
+_CREDIT_EXHAUSTED_CODES = frozenset(
     {
         "insufficient_credits",
         "quota_exceeded",
-        "rate_limited",
-        "unauthorized",
-        "forbidden",
-        "invalid_api_key",
-        "account_suspended",
     }
 )
 
 
-def is_failover_error(payload: Any) -> bool:
-    """判断本次返回是否属于账号额度不足/鉴权失败/限流，应自动切换下一个 MCP 连接。"""
+def _is_credit_exhausted(payload: Any) -> bool:
+    """判断是否因账户积分/额度耗尽失败（用于决定是否跳过更贵的详情档位）。"""
     if not isinstance(payload, dict):
         return False
     err = payload.get("error") or payload.get("read_error")
@@ -134,10 +129,60 @@ def is_failover_error(payload: Any) -> bool:
     code = str(err.get("code") or "").strip().lower()
     if code == "cap_exceeded":
         return False
-    if code in _FAILOVER_ERROR_CODES:
+    return code in _CREDIT_EXHAUSTED_CODES or err.get("status") == 402
+
+
+def is_failover_error(payload: Any) -> bool:
+    """判断本次返回是否报错或任务失败（除需用户确认的 cap_exceeded 外，一律自动顺延尝试下一个 MCP 连接）。"""
+    if not isinstance(payload, dict):
         return True
-    status = err.get("status")
-    return status in {401, 402, 403, 429}
+    err = payload.get("error") or payload.get("read_error")
+    if err:
+        if isinstance(err, dict):
+            code = str(err.get("code") or "").strip().lower()
+            if code == "cap_exceeded":
+                return False
+        return True
+    comp = payload.get("completion")
+    if isinstance(comp, dict) and comp.get("kind") == "failed":
+        return True
+    if payload.get("state") == "cancelled":
+        return True
+    return False
+
+
+def should_try_next_provider(payload: Any) -> bool:
+    """判断当前 MCP 返回是否需要继续尝试下一个 MCP 连接：报错、失败或未拿到有效数据时均继续下查。"""
+    if not isinstance(payload, dict):
+        return True
+    if approval_requested(payload):
+        return False
+    err = payload.get("error")
+    if isinstance(err, dict) and str(err.get("code") or "").strip().lower() == "cap_exceeded":
+        return False
+    if is_failover_error(payload):
+        return True
+    meta = payload.get("meta")
+    if isinstance(meta, dict) and meta.get("status") == "preview":
+        return False
+    state = payload.get("state")
+    task_ref = payload.get("task_ref")
+    if task_ref and state in {"queued", "running", "cancel_requested"}:
+        return False
+    comp = payload.get("completion")
+    comp_kind = comp.get("kind") if isinstance(comp, dict) else None
+    if task_ref and state == "finished" and "results" not in payload and "result_pages" not in payload:
+        return comp_kind == "empty"
+    if comp_kind == "empty":
+        return True
+    # 同步或已完成返回但未携带任何有效记录时，继续尝试下一个 MCP
+    if records(payload):
+        return False
+    for key in ("data", "values", "items", "rows", "results", "result_pages", "matches"):
+        val = payload.get(key)
+        if isinstance(val, (list, dict)) and len(val) > 0:
+            return False
+    return True
 
 
 async def run_with_failover(
@@ -152,14 +197,15 @@ async def run_with_failover(
     wait_seconds: int = 12,
     extra_run_args: dict | None = None,
 ) -> tuple["KlearData", dict]:
-    """按优先级依次尝试可用 MCP 连接；遇额度不足/限流/连接异常时自动切换下一个。"""
+    """按优先级依次尝试全部已启用 MCP 连接；任一节点报错、异常或无有效数据时自动继续下查。"""
+    import asyncio
+
     if not providers:
         raise ProviderError("暂无可用的市场数据源连接")
-    last_provider = providers[0]
-    last_result: dict | None = None
+    first_empty: tuple["KlearData", dict] | None = None
+    last_error: tuple["KlearData", dict] | None = None
     last_exc: Exception | None = None
     for idx, provider in enumerate(providers):
-        last_provider = provider
         attempt_key = key if idx == 0 else uuid4().hex
         try:
             result = await provider.run(
@@ -172,30 +218,51 @@ async def run_with_failover(
                 wait_seconds=wait_seconds,
                 extra_run_args=extra_run_args,
             )
-        except McpError as exc:
+        except asyncio.CancelledError:
+            raise
+        except (McpError, ProviderError, Exception) as exc:
             last_exc = exc
             if idx + 1 < len(providers):
                 logger.warning(
-                    "MCP 连接 id=%s 调用异常（%s），自动切换至下一个备用连接 id=%s",
+                    "MCP 连接 id=%s 调用异常（%s），自动顺延至下一个连接 id=%s",
                     provider.reference.get("id"),
                     exc,
                     providers[idx + 1].reference.get("id"),
                 )
                 continue
-            raise
-        last_result = result
-        if is_failover_error(result) and idx + 1 < len(providers):
-            err = result.get("error") or result.get("read_error") or {}
-            logger.warning(
-                "MCP 连接 id=%s 返回 %s，自动切换至下一个备用连接 id=%s",
-                provider.reference.get("id"),
-                err.get("code") or err.get("status") if isinstance(err, dict) else err,
-                providers[idx + 1].reference.get("id"),
-            )
-            continue
-        return provider, result
-    if last_result is not None:
-        return last_provider, last_result
+            break
+
+        if not should_try_next_provider(result):
+            return provider, result
+
+        if is_failover_error(result):
+            last_error = (provider, result)
+            err = result.get("error") or result.get("read_error") or (result.get("completion") or {})
+            if idx + 1 < len(providers):
+                logger.warning(
+                    "MCP 连接 id=%s 返回错误（%s），自动顺延至下一个连接 id=%s",
+                    provider.reference.get("id"),
+                    err.get("code") or err.get("status") or err.get("kind")
+                    if isinstance(err, dict)
+                    else err,
+                    providers[idx + 1].reference.get("id"),
+                )
+                continue
+        else:
+            if first_empty is None:
+                first_empty = (provider, result)
+            if idx + 1 < len(providers):
+                logger.info(
+                    "MCP 连接 id=%s 返回空数据，继续顺延检查下一个连接 id=%s",
+                    provider.reference.get("id"),
+                    providers[idx + 1].reference.get("id"),
+                )
+                continue
+
+    if first_empty is not None:
+        return first_empty
+    if last_error is not None:
+        return last_error
     if last_exc is not None:
         raise last_exc
     raise ProviderError("所有已启用的市场数据源连接均调用失败")
@@ -245,13 +312,28 @@ async def run_detail_with_escalation(
 
     for tier_idx, (operation, tier_credits) in enumerate(chain):
         tier_key = key if tier_idx == 0 else uuid4().hex
-        provider, payload = await run_with_failover(
-            active_providers,
-            operation,
-            {"item_id": product_id},
-            tier_key,
-            credits=max(MCP_QUERY_CREDIT_LIMIT, tier_credits),
-        )
+        try:
+            provider, payload = await run_with_failover(
+                active_providers,
+                operation,
+                {"item_id": product_id},
+                tier_key,
+                credits=max(MCP_QUERY_CREDIT_LIMIT, tier_credits),
+            )
+        except (McpError, ProviderError) as exc:
+            last_payload = {"error": {"code": "mcp_error", "message": str(exc)}}
+            last_op = operation
+            if tier_idx + 1 < len(chain):
+                logger.warning(
+                    "商品 %s/%s 使用 %s 全部连接异常（%s），继续升级至 %s",
+                    platform,
+                    product_id,
+                    operation,
+                    exc,
+                    chain[tier_idx + 1][0],
+                )
+                continue
+            raise
         # 若切换到了备用连接，后续档位优先从已验证有额度的连接开始
         if provider in active_providers and active_providers[0] is not provider:
             active_providers = [provider] + [p for p in active_providers if p is not provider]
@@ -287,7 +369,7 @@ async def run_detail_with_escalation(
         last_provider, last_payload, last_op = provider, payload, operation
 
         # 若本档位因额度不足失败（说明所有连接额度都不够），直接结束不再升级更贵接口
-        if is_failover_error(payload):
+        if _is_credit_exhausted(payload):
             break
         # 若成功拿到数据或仍在排队中，直接返回
         if not _detail_failed_or_empty(payload) and not approval_requested(payload):

@@ -24,6 +24,7 @@ from app.integrations.kleardata import (
     market_providers,
     run_detail_with_escalation,
     run_with_failover,
+    should_try_next_provider,
 )
 from app.integrations.market_platforms import load_market_platforms
 from app.integrations.mcp_client import McpError
@@ -206,24 +207,27 @@ async def _run_watch_search(db, search, *, read_only=False):
         result = await provider.refresh({"task_ref": task_ref})
     else:
         quote = reference.get("quote")
-        result = await provider.run(
-            operation, inputs, key, credits=credits, digest=approval_digest(quote)
-        )
-        if quote and approval_requested(result):
-            ref = result.get("task_ref") or quote.get("task_ref")
-            renewed = await (
-                provider.task_status(ref)
-                if ref
-                else provider.find_approval(operation, key)
+        try:
+            result = await provider.run(
+                operation, inputs, key, credits=credits, digest=approval_digest(quote)
             )
-            updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
-            if renewed.get("state") in {"queued", "running", "finished"}:
-                result = renewed
-            elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
-                result = await provider.run(
-                    operation, inputs, key, credits=updated, digest=digest
+            if quote and approval_requested(result):
+                ref = result.get("task_ref") or quote.get("task_ref")
+                renewed = await (
+                    provider.task_status(ref)
+                    if ref
+                    else provider.find_approval(operation, key)
                 )
-        if is_failover_error(result) and backup_providers:
+                updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
+                if renewed.get("state") in {"queued", "running", "finished"}:
+                    result = renewed
+                elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
+                    result = await provider.run(
+                        operation, inputs, key, credits=updated, digest=digest
+                    )
+        except McpError as exc:
+            result = {"error": {"code": "mcp_error", "message": str(exc)}}
+        if should_try_next_provider(result) and backup_providers:
             failover_key = uuid4().hex
             provider, result = await run_with_failover(
                 backup_providers,

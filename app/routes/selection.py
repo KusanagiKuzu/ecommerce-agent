@@ -508,15 +508,19 @@ async def approve_source(
         )
         return update_result(db, item, updated)
 
-    # 情况 2：首次查询因数据量超出默认范围被拦截，用户确认后按实际范围继续查询
+    # 情况 2：首次查询因数据量超出默认范围被拦截，用户确认后按实际范围继续查询（支持多 MCP 顺延切换）
     if _is_cap_exceeded(result):
         needed = (result or {}).get("error", {}).get("upper_bound_credits")
         if not isinstance(needed, int) or needed <= 0 or needed > hard_ceiling:
             raise HTTPException(409, "本次查询数据范围过大，请缩小时间或类目范围后重试。")
         inputs = dict(params.get("input") or {})
         inputs.pop("max_credits", None)
+        all_providers = [provider] + [
+            p for p in market_providers(db) if p.reference != provider.reference
+        ]
         db.commit()
-        updated = await provider.run(
+        active_provider, updated = await run_with_failover(
+            all_providers,
             params["operation"],
             inputs,
             uuid4().hex,
@@ -524,6 +528,11 @@ async def approve_source(
             pages=params.get("pages"),
             extra_run_args=params.get("extra_run"),
         )
+        if active_provider.reference != params.get("connection"):
+            begin_immediate(db)
+            db.refresh(item)
+            item.request = {**params, "connection": active_provider.reference}
+            db.commit()
         return update_result(db, item, updated)
 
     raise HTTPException(409, "该任务无需确认")

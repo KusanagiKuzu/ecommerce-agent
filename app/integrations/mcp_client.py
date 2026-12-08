@@ -118,7 +118,7 @@ class ToolCall(BaseModel):
 
 
 def market_connections(db) -> list[McpConnection]:
-    """按优先级返回全部已启用且兼容市场数据取数的 MCP 连接（支持额度不足/限流时自动顺延切换）。"""
+    """按优先级返回全部已启用的 MCP 连接（任一节点报错或无数据时自动按顺序向后切换）。"""
     if not hasattr(db, "scalars"):
         return []
     ordered = list(
@@ -137,10 +137,8 @@ def market_connections(db) -> list[McpConnection]:
     for connection in ordered:
         if connection.id in seen_ids:
             continue
-        marker = f"{connection.name} {connection.endpoint}".lower()
-        if connection.market_source or "kleardata" in marker:
-            result.append(connection)
-            seen_ids.add(connection.id)
+        result.append(connection)
+        seen_ids.add(connection.id)
     return result
 
 

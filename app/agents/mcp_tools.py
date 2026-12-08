@@ -1182,7 +1182,11 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
-                        fallback_data = await active_klear.run(
+                        ordered_klear = [active_klear] + [
+                            p for p in klear_providers if p is not active_klear
+                        ]
+                        active_klear, fallback_data = await run_with_failover(
+                            ordered_klear,
                             operation,
                             fallback_inputs,
                             fallback_key,
@@ -1237,8 +1241,11 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
-                        klear = active_klear
-                        product_data = await klear.run(
+                        ordered_klear = [active_klear] + [
+                            p for p in klear_providers if p is not active_klear
+                        ]
+                        klear, product_data = await run_with_failover(
+                            ordered_klear,
                             "search_products",
                             product_inputs,
                             prod_key,

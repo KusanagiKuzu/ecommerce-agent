@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import compileall
 import faulthandler
+import os
 import pathlib
 import sys
 import unittest
@@ -44,6 +45,11 @@ def build_suite(extra_targets: list[str]) -> unittest.TestSuite:
 
 
 def main() -> int:
+    # app.main constructs its default application at import time. Never migrate the
+    # operator's configured database or connect to Redis during offline discovery.
+    os.environ.update(DATABASE_URL="sqlite:///:memory:", REDIS_URL=" ",
+                      RAG_EMBEDDING_MODEL=" ", HF_HUB_OFFLINE="1",
+                      DEEPSEEK_API_KEY=" ", SCHEDULER_ENABLED="false")
     parser = argparse.ArgumentParser(description="Run ecommerce-agent offline QA gate.")
     parser.add_argument("--timeout", type=int, default=60, help="Per-phase timeout in seconds.")
     parser.add_argument("targets", nargs="*", help="Optional dotted unittest targets (defaults to all tests/test_*.py except test_full_system.py).")

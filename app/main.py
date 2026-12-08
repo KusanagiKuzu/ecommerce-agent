@@ -45,6 +45,7 @@ from app.routes import (
     rag,
     selection,
     settings as mcp_settings,
+    skills,
 )
 from app.services.chat_tasks import ChatTaskManager
 
@@ -183,6 +184,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         rag.router,
         selection.router,
         mcp_settings.router,
+        skills.router,
         automation.router,
     ):
         application.include_router(router)

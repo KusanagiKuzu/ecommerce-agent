@@ -545,6 +545,7 @@ class MemoryService:
                 "content": row.content,
                 "sources": [reference(source) for source in row_sources if isinstance(source, dict) and "ref" in source],
                 "tool_name": row.tool_name,
+                "skill": (row.metadata_json or {}).get("skill"),
                 "created_at": row.created_at.isoformat() if row.created_at else "",
             }
             if row.role == "assistant":
@@ -633,6 +634,7 @@ class MemoryService:
         title: str | None = None,
         materials: str = "",
         raw_user_message: str | None = None,
+        skill: dict | None = None,
         prior_id: int | None = None,
         check_prior: bool = False,
         db: Session | None = None,
@@ -649,6 +651,7 @@ class MemoryService:
                     title=title,
                     materials=materials,
                     raw_user_message=raw_user_message,
+                    skill=skill,
                     prior_id=prior_id,
                     check_prior=check_prior,
                     db=session,
@@ -699,6 +702,7 @@ class MemoryService:
             user_msg = ConversationMessage(
                 conversation_id=conv_id,
                 role="user",
+                metadata_json={"skill": skill} if skill else {},
                 content=content,
                 sources=[],
                 created_at=now,
@@ -891,6 +895,7 @@ class MemoryService:
                 conversation_id=conversation_id,
                 role="user",
                 content=content,
+                metadata_json={"skill": result["skill"]} if result.get("skill") else {},
                 sources=[],
                 created_at=now,
             )

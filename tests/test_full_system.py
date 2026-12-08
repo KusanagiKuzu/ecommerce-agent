@@ -213,9 +213,10 @@ class FullSystemTestSuite(unittest.TestCase):
             for page_path in ("/login", "/", "/rag"):
                 page = client.get(page_path)
                 self.assertEqual(page.status_code, 200)
-                self.assertIn("theme.css", page.text)
-                if page_path != "/login":
-                    self.assertIn("auth-check.js", page.text)
+                self.assertIn('id="root"', page.text)
+                self.assertIn("app_theme", page.text)
+                self.assertRegex(page.text, r'/static/dist/assets/[^"]+\.css')
+                self.assertRegex(page.text, r'/static/dist/assets/[^"]+\.js')
 
             for api_path in ("/api/status", "/chat/sessions", "/api/rag/documents", "/api/competitors"):
                 self.assertEqual(client.get(api_path).status_code, 401)

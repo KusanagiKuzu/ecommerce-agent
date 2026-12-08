@@ -28,7 +28,7 @@ from app.auth.schemas import UserInfo
 from app.auth.security import ensure_default_admin
 from app.automation.scheduler import AutomationScheduler
 from app.db.models import Base, McpConnection
-from app.db.session import build_session_factory, ensure_sqlite_dev_schema
+from app.db.session import build_session_factory, ensure_database_schema
 from app.deps import get_db, init_session_factory
 from app.env import Settings
 from app.integrations.mcp_client import McpError, market_connection
@@ -61,7 +61,7 @@ def _init_database_and_admin(sessions, settings: Settings) -> None:
                 connection.exec_driver_sql("PRAGMA journal_mode = WAL")
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             Base.metadata.create_all(connection)
-            ensure_sqlite_dev_schema(connection)
+            ensure_database_schema(connection)
     except OperationalError as exc:
         raise RuntimeError("数据库初始化失败，请检查数据库连接配置及权限") from exc
 
@@ -216,6 +216,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @application.get("/", include_in_schema=False)
     @application.get("/login", include_in_schema=False)
     @application.get("/competitors", include_in_schema=False)
+    @application.get("/research", include_in_schema=False)
     @application.get("/market", include_in_schema=False)
     @application.get("/consumer", include_in_schema=False)
     @application.get("/copy", include_in_schema=False)

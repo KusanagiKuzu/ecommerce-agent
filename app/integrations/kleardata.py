@@ -14,6 +14,7 @@ from app.integrations.mcp_client import (
     listed_tools,
     market_connection,
     market_connections,
+    tool_error_message,
     tool_object,
 )
 
@@ -456,6 +457,9 @@ async def _call(session, tool, arguments):
     if payload is not None and (not raw.isError or "error" in payload or approval_requested(payload)):
         return payload
     if raw.isError:
+        detail = tool_error_message(raw, default="")
+        if detail:
+            raise ProviderError(f"市场数据 MCP 调用 {tool} 失败：{detail}")
         raise ProviderError(f"市场数据 MCP 拒绝了 {tool} 调用，请检查服务权限和参数")
     raise ProviderError("市场数据 MCP 返回了无法识别的数据")
 

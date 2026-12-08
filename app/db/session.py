@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import URL, Connection, Engine, make_url
@@ -63,23 +63,29 @@ def dialect_insert(db: Session, table: Any):
 
 
 def ensure_mcp_settings_schema(connection: Connection) -> None:
-    """兼容旧版 electric_agent.db 并无损补齐新增字段。"""
-    ensure_sqlite_dev_schema(connection)
+    """兼容旧版数据库并无损补齐新增字段（支持 SQLite 与 PostgreSQL）。"""
+    ensure_database_schema(connection)
 
 
 def ensure_sqlite_dev_schema(target: Engine | Connection) -> None:
+    """向后兼容别名：对 SQLite 与 PostgreSQL 均执行幂等增量列迁移。"""
+    ensure_database_schema(target)
+
+
+def ensure_database_schema(target: Engine | Connection) -> None:
+    """对已存在的 SQLite / PostgreSQL 数据库幂等补齐新增字段与表。"""
     if isinstance(target, Engine):
-        if target.dialect.name != "sqlite":
+        if target.dialect.name not in {"sqlite", "postgresql"}:
             return
         with target.begin() as connection:
-            _apply_sqlite_migrations(connection)
+            _apply_schema_migrations(connection)
         return
-    if target.dialect.name != "sqlite":
+    if target.dialect.name not in {"sqlite", "postgresql"}:
         return
-    _apply_sqlite_migrations(target)
+    _apply_schema_migrations(target)
 
 
-def _apply_sqlite_migrations(connection: Connection) -> None:
+def _apply_schema_migrations(connection: Connection) -> None:
     # mcp_connections
     _add_column_if_missing(
         connection, "mcp_connections", "priority", "INTEGER NOT NULL DEFAULT 10"
@@ -301,11 +307,40 @@ def _apply_sqlite_migrations(connection: Connection) -> None:
     )
 
 
+def _dialect_column_def(dialect_name: str, definition: str) -> str:
+    if dialect_name != "postgresql":
+        return definition
+    pg_def = definition
+    pg_def = pg_def.replace(
+        "DATETIME NOT NULL DEFAULT '",
+        "TIMESTAMP NOT NULL DEFAULT TIMESTAMP '",
+    )
+    pg_def = pg_def.replace("DATETIME", "TIMESTAMP")
+    pg_def = pg_def.replace(
+        "BOOLEAN NOT NULL DEFAULT 0", "BOOLEAN NOT NULL DEFAULT FALSE"
+    )
+    pg_def = pg_def.replace(
+        "BOOLEAN NOT NULL DEFAULT 1", "BOOLEAN NOT NULL DEFAULT TRUE"
+    )
+    pg_def = pg_def.replace(
+        "JSON NOT NULL DEFAULT '{}'", "JSON NOT NULL DEFAULT '{}'::json"
+    )
+    pg_def = pg_def.replace(
+        "JSON NOT NULL DEFAULT '[]'", "JSON NOT NULL DEFAULT '[]'::json"
+    )
+    return pg_def
+
+
 def _table_columns(connection: Connection, table_name: str) -> set[str]:
-    return {
-        row[1]
-        for row in connection.execute(text(f"PRAGMA table_info({table_name})")).all()
-    }
+    if connection.dialect.name == "sqlite":
+        return {
+            row[1]
+            for row in connection.execute(text(f"PRAGMA table_info({table_name})")).all()
+        }
+    inspector = inspect(connection)
+    if not inspector.has_table(table_name):
+        return set()
+    return {col["name"] for col in inspector.get_columns(table_name)}
 
 
 def _add_column_if_missing(
@@ -313,6 +348,15 @@ def _add_column_if_missing(
 ) -> None:
     existing_columns = _table_columns(connection, table_name)
     if existing_columns and column_name not in existing_columns:
-        connection.execute(
-            text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {definition}")
-        )
+        dialect_name = connection.dialect.name
+        col_def = _dialect_column_def(dialect_name, definition)
+        if dialect_name == "postgresql":
+            connection.execute(
+                text(
+                    f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {column_name} {col_def}"
+                )
+            )
+        else:
+            connection.execute(
+                text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {col_def}")
+            )

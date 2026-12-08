@@ -45,6 +45,7 @@ from app.integrations.mcp_client import (
     is_stdio_tool_allowed,
     listed_tools,
     market_connections,
+    tool_error_message,
     tool_object,
 )
 
@@ -1376,7 +1377,7 @@ async def execute_chat_tool(
                 last_exc = exc
                 continue
             if response.isError:
-                last_exc = McpError("MCP 工具返回错误，请核对参数和服务权限")
+                last_exc = McpError(tool_error_message(response))
                 continue
             cand_data = tool_object(response) or [
                 block.text for block in response.content if block.type == "text"

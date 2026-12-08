@@ -32,7 +32,15 @@ from app.integrations.kleardata import (
     run_with_failover,
     should_try_next_provider,
 )
-from app.integrations.mcp_client import McpClient, McpError, ToolCall, listed_tools, market_connections, tool_object
+from app.integrations.mcp_client import (
+    McpClient,
+    McpError,
+    ToolCall,
+    listed_tools,
+    market_connections,
+    tool_error_message,
+    tool_object,
+)
 
 router = APIRouter(prefix="/api/research", tags=["市场与开发"])
 
@@ -219,6 +227,7 @@ async def query_mcp_source(
     winning_conn = None
     winning_result = None
     dataset_items = None
+    primary_error_msg: str | None = None
     last_error_msg = "MCP 工具返回错误，请核对调用参数和服务权限"
     for idx, cand in enumerate(candidates):
         client = McpClient(cand)
@@ -229,6 +238,10 @@ async def query_mcp_source(
                     continue
                 res = await session.call_tool(body.tool, body.arguments)
                 if res.isError:
+                    detail = tool_error_message(res)
+                    if idx == 0 or primary_error_msg is None:
+                        primary_error_msg = detail
+                    last_error_msg = detail
                     continue
                 # 若是 Apify Actor 返回了已完成的 datasetId（且有数据条目），在同一会话内自动拉取真实条目明细，避免只存空壳 runId
                 parsed_obj = tool_object(res)
@@ -270,8 +283,10 @@ async def query_mcp_source(
                         except Exception:
                             pass
         except (McpError, Exception) as exc:
-            if idx == 0:
-                last_error_msg = str(exc)
+            err_text = str(exc).strip() or last_error_msg
+            if idx == 0 or primary_error_msg is None:
+                primary_error_msg = err_text
+            last_error_msg = err_text
             continue
         has_content = bool(dataset_items) or bool(getattr(res, "structuredContent", None)) or any(
             getattr(b, "text", "").strip() for b in (res.content or [])
@@ -280,7 +295,7 @@ async def query_mcp_source(
         if has_content:
             break
     if winning_result is None or winning_conn is None:
-        raise HTTPException(502, last_error_msg)
+        raise HTTPException(502, primary_error_msg or last_error_msg)
     source = {"name": winning_conn.name, "tool": body.tool}
     stored_result = {
         "response": winning_result.model_dump(by_alias=True, exclude_none=True, mode="json")

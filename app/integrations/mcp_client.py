@@ -501,3 +501,42 @@ def tool_object(result):
     if isinstance(payload, dict) and set(payload) == {"result"} and isinstance(payload["result"], dict):
         return payload["result"]
     return payload if isinstance(payload, dict) else None
+
+
+def tool_error_message(
+    result: Any,
+    default: str = "MCP 工具返回错误，请核对调用参数和服务权限",
+    *,
+    max_len: int = 1500,
+) -> str:
+    """提取 MCP 工具返回 isError=True 时的真实报错原文，方便排查参数/配额/权限问题。"""
+    parts: list[str] = []
+    content = getattr(result, "content", None) or []
+    for block in content:
+        text = getattr(block, "text", None)
+        if isinstance(text, str) and text.strip():
+            parts.append(text.strip())
+            continue
+        if isinstance(block, dict):
+            b_text = block.get("text")
+            if isinstance(b_text, str) and b_text.strip():
+                parts.append(b_text.strip())
+                continue
+        if hasattr(block, "model_dump"):
+            dumped = block.model_dump(exclude_none=True, mode="json")
+            if dumped:
+                parts.append(json.dumps(dumped, ensure_ascii=False))
+    if not parts:
+        structured = getattr(result, "structuredContent", None)
+        if structured not in (None, "", {}, []):
+            if isinstance(structured, str):
+                parts.append(structured.strip())
+            else:
+                try:
+                    parts.append(json.dumps(structured, ensure_ascii=False))
+                except TypeError:
+                    parts.append(str(structured))
+    merged = "\n".join(p for p in parts if p).strip()
+    if not merged:
+        return default
+    return merged[:max_len]

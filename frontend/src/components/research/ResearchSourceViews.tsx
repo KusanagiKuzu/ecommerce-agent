@@ -74,6 +74,37 @@ export const TOOL_LABELS: Record<string, [string, string]> = {
   get_task_status: ["查询异步任务进度", "按任务编号读取正在采集中的查询结果"],
   approve_task: ["确认并执行估价任务", "确认外部计费任务继续执行"],
   keyword_research: ["关键词拓展与热度查询", "查询核心词的搜索热度与相关长尾词"],
+  "zen-studio--taobao-search-scraper": [
+    "淘宝 / 天猫商品搜索（Apify）",
+    "按关键词搜索淘宝与天猫在售商品，获取标题、价格、店铺与链接",
+  ],
+  "zen-studio--taobao-detail-scraper": [
+    "淘宝 / 天猫单品详情（Apify）",
+    "按商品链接或 ID 抓取淘宝/天猫单品详情与规格信息",
+  ],
+  "zen-studio--taobao-seller-products-scraper": [
+    "淘宝 / 天猫店铺商品（Apify）",
+    "抓取指定淘宝或天猫店铺的在售商品列表与价格",
+  ],
+  "zen-studio--1688-wholesale-scraper": [
+    "1688 货源批发搜索（Apify）",
+    "按关键词搜索 1688 工厂货源、起批量与批发拿货价",
+  ],
+  "silentflow--jd-products-scraper": [
+    "京东商品搜索与详情（Apify）",
+    "按关键词、店铺或商品 ID 抓京东实时价格、品牌、规格、好评率与评价数",
+  ],
+  "zen-studio--rednote-search-scraper": [
+    "小红书笔记搜索（Apify）",
+    "按关键词抓取小红书种草笔记、博主信息及点赞/收藏/评论互动数",
+  ],
+  "zen-studio--douyin-search-scraper": [
+    "抖音视频搜索（Apify）",
+    "按关键词抓取抖音热门视频、达人信息及点赞/评论/收藏/分享数据",
+  ],
+  "fetch-actor-details": ["查看采集器说明（Apify）", "查看指定 Apify 采集器的参数说明与计费规则"],
+  "get-actor-run": ["查看采集任务进度（Apify）", "按 runId 查询 Apify 异步采集任务状态与数据集 ID"],
+  "get-dataset-items": ["读取采集结果明细（Apify）", "按 datasetId 读取已完成采集任务的具体数据条目"],
 };
 
 export const FIELD_LABELS: Record<string, string> = {

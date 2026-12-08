@@ -283,6 +283,8 @@ export function CompetitorsPage() {
   }, [watches, typeParam, statusFilter, searchText]);
 
   const totals = analysisQuery.data?.totals;
+  const totalTracked = totals?.tracked ?? totals?.watches ?? watches.length;
+  const totalPriceChanges = totals?.fields?.price ?? totals?.price_changes ?? 0;
   const groups = analysisQuery.data?.groups ?? [];
   const activeCount = watches.filter((w) => w.active).length;
   const pausedCount = watches.length - activeCount;
@@ -435,7 +437,7 @@ export function CompetitorsPage() {
             <div>
               <div className="text-xs text-muted-foreground">关注商品</div>
               <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">
-                {formatNumber(totals?.watches ?? watches.length)}
+                {formatNumber(totalTracked)}
               </div>
             </div>
             <div>
@@ -455,10 +457,10 @@ export function CompetitorsPage() {
               <div
                 className={cn(
                   "mt-1 text-xl font-semibold tabular-nums",
-                  (totals?.price_changes ?? 0) > 0 ? "text-warning" : "text-foreground",
+                  totalPriceChanges > 0 ? "text-warning" : "text-foreground",
                 )}
               >
-                {formatNumber(totals?.price_changes ?? 0)}
+                {formatNumber(totalPriceChanges)}
               </div>
             </div>
           </div>
@@ -631,7 +633,7 @@ export function CompetitorsPage() {
         <div className="sm:pr-6">
           <div className="text-xs text-muted-foreground">关注商品</div>
           <div className="mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none text-foreground">
-            {formatNumber(totals?.watches ?? watches.length)}
+            {formatNumber(totalTracked)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground tabular-nums">
             监控中 {activeCount} · 已暂停 {pausedCount}
@@ -663,10 +665,10 @@ export function CompetitorsPage() {
           <div
             className={cn(
               "mt-1.5 text-[32px] font-semibold tracking-tight tabular-nums leading-none",
-              (totals?.price_changes ?? 0) > 0 ? "text-warning" : "text-foreground",
+              totalPriceChanges > 0 ? "text-warning" : "text-foreground",
             )}
           >
-            {formatNumber(totals?.price_changes ?? 0)}
+            {formatNumber(totalPriceChanges)}
           </div>
           <div className="mt-1.5 text-xs text-muted-foreground">
             {statusQuery.data?.market_source
@@ -727,7 +729,7 @@ export function CompetitorsPage() {
                       {g.product_type}
                     </td>
                     <td className="py-2.5 px-4 text-right tabular-nums text-foreground-secondary">
-                      {formatNumber(g.watches)}
+                      {formatNumber(g.tracked ?? g.watches)}
                     </td>
                     <td className="py-2.5 px-4 text-right tabular-nums text-foreground-secondary">
                       {formatNumber(g.compared)}
@@ -736,10 +738,13 @@ export function CompetitorsPage() {
                       {formatNumber(g.changed)}
                     </td>
                     <td className="py-2.5 px-4 text-right tabular-nums text-foreground-secondary">
-                      {formatNumber(g.price_changes)}
+                      {formatNumber(g.fields?.price ?? g.price_changes ?? 0)}
                     </td>
                     <td className="py-2.5 pl-4 text-right tabular-nums text-foreground-secondary">
-                      {formatNumber((g.promo_changes ?? 0) + (g.title_changes ?? 0))}
+                      {formatNumber(
+                        (g.fields?.promotion ?? g.promo_changes ?? 0) +
+                          (g.fields?.title ?? g.title_changes ?? 0),
+                      )}
                     </td>
                   </tr>
                 ))}

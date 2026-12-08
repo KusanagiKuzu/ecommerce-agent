@@ -26,11 +26,25 @@ export interface SearchProductResult {
   product_id?: string;
 }
 
+export interface AnalysisFieldCounts {
+  price?: number;
+  promotion?: number;
+  main_image?: number;
+  selling_points?: number;
+  title?: number;
+  sales?: number;
+  good_ratio?: number;
+  shop_name?: number;
+}
+
 export interface AnalysisGroupRow {
   product_type: string;
+  tracked?: number;
+  observed?: number;
   watches?: number;
   compared?: number;
   changed?: number;
+  fields?: AnalysisFieldCounts;
   price_changes?: number;
   promo_changes?: number;
   title_changes?: number;
@@ -42,9 +56,12 @@ export interface CompetitorAnalysisResponse {
   days?: number;
   product_type?: string;
   totals: {
+    tracked?: number;
+    observed?: number;
     watches?: number;
     compared?: number;
     changed?: number;
+    fields?: AnalysisFieldCounts;
     price_changes?: number;
     promo_changes?: number;
     title_changes?: number;

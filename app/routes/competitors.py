@@ -210,13 +210,28 @@ async def _run_watch_search(db, search, *, read_only=False):
             operation, inputs, key, credits=credits, digest=approval_digest(quote)
         )
         if is_failover_error(result) and backup_providers:
+            failover_key = uuid4().hex
             provider, result = await run_with_failover(
                 backup_providers,
                 operation,
                 inputs,
-                uuid4().hex,
+                failover_key,
                 credits=credits,
             )
+            if approval_requested(result):
+                fb_upper = approval_upper_bound(result)
+                fb_digest = approval_digest(result)
+                if fb_upper is not None and 0 < fb_upper <= MCP_QUERY_CREDIT_LIMIT and fb_digest:
+                    result = await provider.run(
+                        operation, inputs, failover_key, credits=fb_upper, digest=fb_digest
+                    )
+            key = failover_key
+            reference = {**reference, **provider.reference}
+            begin_immediate(db)
+            row_search = db.get(WatchProductSearch, search.id)
+            if row_search is not None:
+                row_search.connection = reference
+            db.commit()
         if quote and approval_requested(result):
             ref = result.get("task_ref") or quote.get("task_ref")
             renewed = await (

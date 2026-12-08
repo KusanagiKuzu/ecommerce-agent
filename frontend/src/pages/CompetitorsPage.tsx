@@ -713,7 +713,7 @@ export function CompetitorsPage() {
           <div className="overflow-x-auto">
             <table className="w-full border-collapse text-sm">
               <thead>
-                <tr className="border-b border-border text-xs font-medium text-muted-foreground">
+                <tr className="border-b border-border text-xs font-medium text-muted-foreground whitespace-nowrap">
                   <th className="py-2 pr-4 text-left font-medium">商品类型</th>
                   <th className="py-2 px-4 text-right font-medium">关注数</th>
                   <th className="py-2 px-4 text-right font-medium">可对比</th>
@@ -796,7 +796,7 @@ export function CompetitorsPage() {
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-sm">
             <thead>
-              <tr className="border-b border-border text-xs font-medium text-muted-foreground">
+              <tr className="border-b border-border text-xs font-medium text-muted-foreground whitespace-nowrap">
                 <th className="py-2.5 pr-4 text-left font-medium">商品名称</th>
                 <th className="py-2.5 px-4 text-left font-medium">商品类型</th>
                 <th className="py-2.5 px-4 text-left font-medium">平台</th>
@@ -823,14 +823,16 @@ export function CompetitorsPage() {
                     key={w.id}
                     className="transition-colors hover:bg-surface-hover/50"
                   >
-                    <td className="py-3 pr-4">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-foreground">{w.name}</span>
+                    <td className="py-3 pr-4 max-w-[360px]">
+                      <div className="flex items-start gap-2">
+                        <span className="font-medium text-foreground line-clamp-2" title={w.name}>
+                          {w.name}
+                        </span>
                         <a
                           href={w.url}
                           target="_blank"
                           rel="noreferrer"
-                          className="text-muted-foreground hover:text-foreground"
+                          className="mt-0.5 shrink-0 text-muted-foreground hover:text-foreground"
                           title="打开商品链接"
                         >
                           <ExternalLink className="h-3.5 w-3.5" />
@@ -840,17 +842,17 @@ export function CompetitorsPage() {
                         {w.product_id}
                       </div>
                     </td>
-                    <td className="py-3 px-4 text-foreground-secondary">
+                    <td className="py-3 px-4 whitespace-nowrap text-foreground-secondary">
                       {w.product_type}
                     </td>
-                    <td className="py-3 px-4 text-foreground-secondary">
+                    <td className="py-3 px-4 whitespace-nowrap text-foreground-secondary">
                       {PLATFORM_LABELS[w.platform] || w.platform}
                     </td>
-                    <td className="py-3 px-4">
-                      <span className="inline-flex items-center gap-1.5 text-xs">
+                    <td className="py-3 px-4 whitespace-nowrap">
+                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-xs">
                         <i
                           className={cn(
-                            "h-1.5 w-1.5 rounded-full",
+                            "h-1.5 w-1.5 shrink-0 rounded-full",
                             w.active ? "bg-success" : "bg-muted-foreground",
                           )}
                         />
@@ -859,16 +861,16 @@ export function CompetitorsPage() {
                         </span>
                       </span>
                     </td>
-                    <td className="py-3 px-4 text-xs">
+                    <td className="py-3 px-4 whitespace-nowrap text-xs">
                       {w.last_error ? (
                         <span className="inline-flex items-center gap-1 text-warning">
                           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                          <span className="max-w-[280px] truncate" title={w.last_error}>
+                          <span className="max-w-[240px] truncate" title={w.last_error}>
                             {w.last_error}
                           </span>
                         </span>
                       ) : (
-                        <span className="text-muted-foreground">正常</span>
+                        <span className="whitespace-nowrap text-muted-foreground">正常</span>
                       )}
                     </td>
                     <td className="py-3 pl-4 text-right whitespace-nowrap">

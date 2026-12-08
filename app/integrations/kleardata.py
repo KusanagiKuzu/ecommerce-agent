@@ -203,7 +203,8 @@ async def run_with_failover(
     if not providers:
         raise ProviderError("暂无可用的市场数据源连接")
     first_empty: tuple["KlearData", dict] | None = None
-    last_error: tuple["KlearData", dict] | None = None
+    first_service_error: tuple["KlearData", dict] | None = None
+    last_credit_error: tuple["KlearData", dict] | None = None
     last_exc: Exception | None = None
     for idx, provider in enumerate(providers):
         attempt_key = key if idx == 0 else uuid4().hex
@@ -236,7 +237,10 @@ async def run_with_failover(
             return provider, result
 
         if is_failover_error(result):
-            last_error = (provider, result)
+            if _is_credit_exhausted(result):
+                last_credit_error = (provider, result)
+            elif first_service_error is None:
+                first_service_error = (provider, result)
             err = result.get("error") or result.get("read_error") or (result.get("completion") or {})
             if idx + 1 < len(providers):
                 logger.warning(
@@ -261,8 +265,10 @@ async def run_with_failover(
 
     if first_empty is not None:
         return first_empty
-    if last_error is not None:
-        return last_error
+    if first_service_error is not None:
+        return first_service_error
+    if last_credit_error is not None:
+        return last_credit_error
     if last_exc is not None:
         raise last_exc
     raise ProviderError("所有已启用的市场数据源连接均调用失败")

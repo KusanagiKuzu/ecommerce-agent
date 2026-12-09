@@ -1170,9 +1170,19 @@ async def execute_chat_tool(
             raw_limit = inputs.get("limit")
             safe_limit = max(1, min(12, int(raw_limit))) if isinstance(raw_limit, int) else 10
             ds = str(inputs.get("dataset") or "").strip().lower()
+            query_text = str(inputs["query"]).strip()
             if ds == "taobao":
                 operation = "commerce.taobao.product.search"
-                inputs = {"keyword": str(inputs["query"]).strip(), "tmall": False}
+                inputs = {"keyword": query_text, "tmall": False}
+            elif ds == "amazon":
+                operation = "commerce.amazon.product.search"
+                inputs = {"country": "US", "query": query_text}
+            elif ds == "shopee":
+                operation = "commerce.shopee.product.search"
+                inputs = {"country": "TW", "query": query_text}
+            elif ds == "xianyu":
+                operation = "commerce.xianyu.product.search"
+                inputs = {"keyword": query_text}
             else:
                 inputs["dataset"] = ds
                 inputs["limit"] = safe_limit

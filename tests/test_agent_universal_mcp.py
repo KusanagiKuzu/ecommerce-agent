@@ -541,6 +541,103 @@ class TestAgentUniversalMcp(unittest.TestCase):
         gathered_local = graph.gather(local_state)
         self.assertTrue(any("日报" in str(s.get("ref", "")) for s in gathered_local["sources"]))
 
+    def test_search_products_routes_cross_platform_operations_and_cache_hit_refunds_budget(self):
+        """search_products 支持 amazon/shopee/xianyu 等平台通用路由，且命中本地缓存不扣外部调用次数。"""
+        with self.sessions.begin() as db:
+            c1 = McpConnection(
+                name="kleardata",
+                transport="streamable_http",
+                endpoint="https://api.kleardata.ai/mcp",
+                enabled=True,
+                priority=10,
+                market_source=True,
+                revision="rev-k",
+            )
+            db.add(c1)
+            db.flush()
+            c1_id = c1.id
+
+        klear_tools = [
+            _tool("run", {"operation": {"type": "string"}, "input": {"type": "object"}, "idempotency_key": {"type": "string"}}),
+            _tool("task", {"task_ref": {"type": "string"}, "view": {"type": "string"}}),
+        ]
+        seen_ops: list[tuple[str, dict]] = []
+
+        @asynccontextmanager
+        async def fake_session(client_self, timeout=None):
+            async def handler(name, args):
+                seen_ops.append((args["operation"], args["input"]))
+                return _call_result({"state": "finished", "results": [{"title": "iPhone 17", "price": "799"}]})
+            yield _FakeSession(klear_tools, handler)
+
+        search_tool = ChatTool(
+            connection_id=c1_id,
+            revision="rev-k",
+            source="kleardata",
+            name="run",
+            description="search",
+            schema=PRODUCT_SEARCH_SCHEMA,
+            market_query=True,
+            operation="search_products",
+        )
+        with patch("app.integrations.mcp_client.McpClient.session", new=fake_session):
+            for plat in ("amazon", "shopee", "xianyu"):
+                txt, ev = asyncio.run(
+                    execute_chat_tool(
+                        self.sessions,
+                        search_tool,
+                        json.dumps({"dataset": plat, "query": "手机"}, ensure_ascii=False),
+                        request_key=f"req-{plat}",
+                    )
+                )
+                self.assertTrue(ev)
+                self.assertIn("iPhone 17", txt)
+
+        self.assertEqual(
+            [op for op, _ in seen_ops],
+            [
+                "commerce.amazon.product.search",
+                "commerce.shopee.product.search",
+                "commerce.xianyu.product.search",
+            ],
+        )
+
+        # 验证 ChatGraph.tools 命中 cache_hit=True 时不扣 remaining 额度
+        graph = ChatGraph(self.sessions, _StubLLM([]))
+        cached_tool = ChatTool(
+            connection_id=c1_id,
+            revision="rev-k",
+            source="kleardata",
+            name="run",
+            description="search_values",
+            schema={"type": "object", "properties": {}},
+            market_query=True,
+            operation="search_values",
+        )
+        state = {
+            "message": "查手机",
+            "payload": {"sources": []},
+            "sources": [],
+            "messages": [],
+            "observations": {},
+            "remaining": 8,
+            "directory_calls": 0,
+            "rounds": 1,
+            "tool_results": [],
+            "tool_bindings": {"mcp_sv": cached_tool},
+            "reply": {
+                "tool_calls": [
+                    {"id": "c1", "function": {"name": "mcp_sv", "arguments": "{}"}}
+                ]
+            },
+        }
+        with patch(
+            "app.agents.chat_graph.execute_chat_tool",
+            new=AsyncMock(return_value=(json.dumps({"values": [{"value": "手机"}], "cache_hit": True}), True)),
+        ):
+            out = asyncio.run(graph.tools(state))
+        self.assertEqual(out["remaining"], 8)
+
 
 if __name__ == "__main__":
     unittest.main()

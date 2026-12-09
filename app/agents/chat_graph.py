@@ -50,6 +50,7 @@ CHAT_PROMPT = (
     "- 当用户想把一个大品牌或大品类拆成旗下具体子系列/小产品（如把「联想笔记本」拆成「小新 / 拯救者 / YOGA」，或把「便携风扇」拆成「挂脖 / 手持 / 桌面」）看销量与价格时：先核对品牌或类目名，再用 query_metrics 传 group_by=['product_id', 'title']、metrics=['units', 'gmv', 'asp']、limit=10 拉取头部热销单品（含商品标题、销量、销售额、均价），然后根据商品标题自动归类汇总成各子系列/小产品的销量与均价对比。\n"
     "- 综合全面查商品：当用户想全面了解某个产品/品牌时，可按需组合调用多种工具：先确认类目/品牌，再用 query_metrics 看销量/销售额/均价及拆解热销子系列（group_by=['product_id', 'title']），结合 search_products 查在售款式与标价、search_social_content 看小红书/抖音真实口碑痛点，必要时按商品 ID 调 product_detail 和 product_reviews 看具体规格与买家评价。\n"
     "- 当用户询问外部平台市场行情、哪个品类/哪款商品卖得好时，直接调用已启用的外部 MCP 工具查询真实平台数据，绝不要拿无关的本地店铺日报商品充数或转移话题。\n"
+    "- 跨平台多源查询与故障降级：当用户询问多个平台的行情或热销商品时，除了月度大盘（query_metrics）外，也应结合已启用的全平台商品搜索（search_products）、社媒热度（search_social_content）及其它已接入的外部 MCP 工具覆盖更多平台；若某一平台的月度大盘接口报上游故障（如数据执行器执行失败），不要对同一报错接口反复重试浪费轮次，应立即改用该平台的商品搜索或社媒工具补充数据，并在回复末尾如实说明哪些平台暂缺或上游维护中。\n"
     "- 严禁在回复中提及系统积分、额度、费用或计费字段。"
 )
 
@@ -685,6 +686,9 @@ class ChatGraph:
                     content = f"{label}：{exc}"
                 else:
                     trace_meta = _extract_tool_trace_meta(data)
+                    if trace_meta.get("cache_hit") is True:
+                        # 命中本地只读缓存（0 外部消耗）不占用外部 MCP 调用额度，避免多平台查询中途被提前截断
+                        remaining += 1
                     if is_evidence:
                         prefix = "MCP" if tool.connection_id else "本地"
                         ref = f"{prefix}{len(sources) - len(state['payload']['sources']) + 1}"
@@ -728,7 +732,7 @@ class ChatGraph:
 
     @staticmethod
     def after_tools(state: ChatState) -> str:
-        return "agent" if state["remaining"] and state["rounds"] < MAX_MCP_CALLS else "answer"
+        return "agent" if state["remaining"] and state["rounds"] < MAX_MCP_CALLS + 4 else "answer"
 
     async def answer(self, state: ChatState) -> dict:
         cancel_event = state.get("cancel_event")

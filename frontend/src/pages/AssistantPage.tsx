@@ -24,6 +24,7 @@ import { aiWorkspaceApi, type ChatMessage } from "@/api/aiWorkspace";
 import { competitorsApi } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
+import { PermissionsButton } from "@/components/chat/ToolPermissions";
 import { useSkills } from "@/components/skills/useSkills";
 import { skillsApi } from "@/api/skills";
 import { SkillCenter } from "@/components/skills/SkillCenter";
@@ -889,6 +890,7 @@ export function AssistantPage() {
                     附加上下文
                   </button>
                   {skills.controls}
+                  <PermissionsButton />
                   {streaming && streamStatus && (
                     <span className="text-xs text-muted-foreground">
                       {streamStatus}

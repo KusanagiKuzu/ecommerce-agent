@@ -37,7 +37,10 @@ import {
 } from "@/components/ui/select";
 import { cn, formatNumber } from "@/lib/utils";
 
+import { PermissionSettings } from "@/components/chat/ToolPermissions";
+
 export function SettingsPage() {
+  const [reviewConnection, setReviewConnection] = React.useState(0);
   const qc = useQueryClient();
   const [modalOpen, setModalOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<McpConnectionItem | null>(null);
@@ -127,7 +130,8 @@ export function SettingsPage() {
         ? settingsApi.updateMcp(editing.id, payload)
         : settingsApi.createMcp(payload);
     },
-    onSuccess: () => {
+    onSuccess: (connection) => {
+      if (connection.enabled) setReviewConnection(connection.id);
       setModalOpen(false);
       setNotice({ type: "ok", text: editing ? "MCP 连接已更新" : "MCP 连接已创建" });
       qc.invalidateQueries({ queryKey: ["mcp-connections"] });
@@ -753,6 +757,7 @@ export function SettingsPage() {
           </form>
         </DialogContent>
       </Dialog>
+      {reviewConnection > 0 && <PermissionSettings initialConnection={reviewConnection} close={() => setReviewConnection(0)} />}
     </AppShell>
   );
 }

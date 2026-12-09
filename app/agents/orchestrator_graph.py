@@ -26,6 +26,7 @@ from app.agents.product_research_agent import research_context
 from app.db.models import DailyReport, Research, Watch
 from app.integrations.market_platforms import load_market_platforms
 from app.services.competitors import history_items, product_identity
+from app.services.tool_policy import PermissionDenied, authorize, descriptor
 
 
 class OrchestratorState(TypedDict, total=False):
@@ -989,6 +990,11 @@ class OrchestratorGraph:
         }
 
     async def _mcp_raw(self, state: dict[str, Any]) -> dict[str, Any]:
+        args = {"conversation": state["conversation_id"]}
+        try:
+            await authorize(descriptor(None, "read_mcp_cache", args), args)
+        except PermissionDenied as exc:
+            return {"summary": str(exc), "sources": []}
         with self.sessions() as db:
             raw = self.memory_service.get_mcp_raw(db, state["conversation_id"])
         return {
@@ -1041,6 +1047,11 @@ class OrchestratorGraph:
         return result
 
     async def _ops_diagnosis(self, state: dict[str, Any]) -> dict[str, Any]:
+        args = {"date": str(state.get("date") or "latest")}
+        try:
+            await authorize(descriptor(None, "read_daily_report", args), args)
+        except PermissionDenied as exc:
+            return {"summary": str(exc), "sources": []}
         with self.sessions() as db:
             query = select(DailyReport).order_by(DailyReport.day.desc()).limit(1)
             row = db.scalar(
@@ -1066,6 +1077,11 @@ class OrchestratorGraph:
         return {"summary": result["report"], "sources": sources}
 
     async def _competitor_review(self, state: dict[str, Any]) -> dict[str, Any]:
+        args = {"watch_id": state.get("watch_id")}
+        try:
+            await authorize(descriptor(None, "query_competitor_watches", args), args)
+        except PermissionDenied as exc:
+            return {"summary": str(exc), "sources": []}
         with self.sessions() as db:
             watch = db.get(Watch, state["watch_id"])
             rows = history_items(db, watch.id, limit=25) if watch else []

@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.db.models import CategoryAlias, McpConnection, McpQueryCache
+from app.services.tool_policy import authorize, descriptor
 from app.integrations.kleardata import (
     DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
@@ -1137,6 +1138,8 @@ async def execute_chat_tool(
                 else None
             )
             if cached_payload is not None:
+                cache_scope = {"operation": operation, **inputs}
+                await authorize(descriptor(None, "read_mcp_cache", cache_scope), cache_scope)
                 data = dict(cached_payload)
                 data["cache_hit"] = True
                 data["credits_used"] = 0

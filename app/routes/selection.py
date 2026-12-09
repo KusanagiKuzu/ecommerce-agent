@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from app.agents.product_research_agent import research_context
 from app.analysis.research import build_query, compact_fallback_query, research_summary
+from app.routes.permissions import research_permissions
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
 from app.db.models import Evidence, McpConnection, Research, utc_now
@@ -209,7 +210,7 @@ def show_research(
     return research_payload(row, evidence_rows(db, research_id))
 
 
-@router.post("/{research_id}/sources/mcp")
+@router.post("/{research_id}/sources/mcp", dependencies=[Depends(research_permissions)])
 async def query_mcp_source(
     research_id: int,
     body: McpSource,
@@ -402,7 +403,7 @@ def delete_source(
     db.commit()
 
 
-@router.post("/{research_id}/sources")
+@router.post("/{research_id}/sources", dependencies=[Depends(research_permissions)])
 async def query_source(
     research_id: int,
     body: SourceQuery,
@@ -663,7 +664,7 @@ async def query_source(
     return update_result(db, item, result)
 
 
-@router.post("/{research_id}/sources/{evidence_id}/approve")
+@router.post("/{research_id}/sources/{evidence_id}/approve", dependencies=[Depends(research_permissions)])
 async def approve_source(
     research_id: int,
     evidence_id: int,
@@ -748,7 +749,7 @@ async def approve_source(
     raise HTTPException(409, "该任务无需确认")
 
 
-@router.post("/{research_id}/sources/{evidence_id}/refresh")
+@router.post("/{research_id}/sources/{evidence_id}/refresh", dependencies=[Depends(research_permissions)])
 async def refresh_source(
     research_id: int,
     evidence_id: int,

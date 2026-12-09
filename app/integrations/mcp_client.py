@@ -364,8 +364,13 @@ def _build_mcp_error(
     )
 
 
+from app.services.mcp_permissions import CheckedSession, connection_ref
+from app.services.tool_policy import PermissionDenied, current as permission_context
+
+
 class McpClient:
     def __init__(self, connection):
+        self.permission_connection = connection_ref(connection)
         self.endpoint = getattr(connection, "endpoint", "") or ""
         self.transport = connection.transport
         self.command = (getattr(connection, "command", "") or "").strip()
@@ -381,6 +386,9 @@ class McpClient:
         api_key = getattr(connection, "api_key", "") or ""
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
+
+    def _checked_session(self, session, timer):
+        return CheckedSession(session, self.permission_connection, timer) if permission_context.get() else session
 
     @asynccontextmanager
     async def session(self, timeout: float | None = None):
@@ -411,7 +419,7 @@ class McpClient:
                     args=list(self.args),
                     env=self.env or None,
                 )
-                async with asyncio.timeout(session_timeout):
+                async with asyncio.timeout(session_timeout) as timer:
                     async with stdio_client(params) as (reader, writer):
                         state["stage"] = "initialize"
                         async with self._setup(
@@ -419,10 +427,10 @@ class McpClient:
                         ) as session:
                             state["stage"] = "session"
                             state["yielded"] = True
-                            yield session
+                            yield self._checked_session(session, timer)
                 return
 
-            async with asyncio.timeout(session_timeout):
+            async with asyncio.timeout(session_timeout) as timer:
                 for attempt in range(HANDSHAKE_RETRY_LIMIT + 1):
                     try:
                         if self.transport == "sse":
@@ -440,7 +448,7 @@ class McpClient:
                                 ) as session:
                                     state["stage"] = "session"
                                     state["yielded"] = True
-                                    yield session
+                                    yield self._checked_session(session, timer)
                             return
                         else:
                             http_timeout = httpx.Timeout(
@@ -461,7 +469,7 @@ class McpClient:
                                     ) as session:
                                         state["stage"] = "session"
                                         state["yielded"] = True
-                                        yield session
+                                        yield self._checked_session(session, timer)
                             return
                     except BaseException as exc:
                         if isinstance(exc, (KeyboardInterrupt, SystemExit)) or _is_pure_cancellation(exc):
@@ -482,6 +490,9 @@ class McpClient:
                 raise
             if _is_pure_cancellation(exc):
                 raise
+            for leaf in _leaf_exceptions(exc):
+                if isinstance(leaf, PermissionDenied):
+                    raise leaf from None
             raise _build_mcp_error(
                 exc,
                 transport=self.transport,

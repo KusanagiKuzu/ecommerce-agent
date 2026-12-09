@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from app.services.tool_policy import Approval, permission_turn
+
 import asyncio
 import json
 import logging
@@ -21,6 +23,7 @@ from app.db.models import (
     DailyReport,
     Research,
     Watch,
+    utc_now,
 )
 from app.deps import get_db
 from app.memory.service import MARKDOWN, _has_tool_markup, reference
@@ -128,7 +131,11 @@ def get_chat_session_status(
     """查询指定会话是否仍有后台生成任务在运行及已缓冲事件数。"""
     conv_id = str(conversation_id)
     _require_visible_session(db, request.app.state.memory, conv_id, current_user.username)
-    return get_chat_task_manager(request.app).get_status(conv_id)
+    status = get_chat_task_manager(request.app).get_status(conv_id)
+    status["pending_approval_id"] = db.scalar(select(Approval.id).where(
+        Approval.owner == current_user.username, Approval.conversation == conv_id,
+        Approval.status == "pending", Approval.expires > utc_now()).limit(1))
+    return status
 
 
 @router.get("/chat/sessions/{conversation_id}/stream")
@@ -365,7 +372,8 @@ async def update_pending(
     db.commit()
     if not job:
         return {"pending": False}
-    result = await app.chat.amazon_research.followup(job)
+    with permission_turn(app.sessions, current_user.username, conversation_id):
+        result = await app.chat.amazon_research.followup(job)
     if "retry_after" in result:
         return {"pending": True, "retry_after": result["retry_after"]}
     app.memory.finish_pending(db, conversation_id, body.message_id, result)
@@ -450,6 +458,10 @@ async def chat(
         )
 
         async def runner(emit, cancel_event: asyncio.Event):
+            with permission_turn(app.sessions, user_id, conversation_id, emit):
+                return await run_authorized(emit, cancel_event)
+
+        async def run_authorized(emit, cancel_event: asyncio.Event):
             if selected:
                 emit({"type": "skill", "skill": selected})
             return await app.chat.ainvoke(
@@ -480,7 +492,8 @@ async def chat(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    result = await app.chat.ainvoke(build_invoke_context(conversation_id))
+    with permission_turn(app.sessions, user_id, conversation_id):
+        result = await app.chat.ainvoke(build_invoke_context(conversation_id))
     if selected:
         result["skill"] = selected
     with app.sessions() as session:

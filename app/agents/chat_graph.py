@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
 from app.agents.mcp_tools import ChatTool, execute_chat_tool, load_chat_tools, tool_arguments
+from app.services.tool_policy import PermissionDenied, authorize, current as permission_context, descriptor, execution
 from app.agents.tools import (
     CATEGORY_ALIAS_TOOLS,
     LOCAL_TOOLS,
@@ -331,6 +332,13 @@ class ChatGraph:
                 pass
 
         if is_raw_data_request(message):
+            args = {"conversation": conversation_id}
+            try:
+                await authorize(descriptor(None, "read_mcp_cache", args), args)
+            except PermissionDenied as exc:
+                yield {"type": "token", "content": str(exc)}
+                yield {"type": "done", "conversation_id": conversation_id}
+                return
             raw_data = self._get_cached_raw(conversation_id)
             if raw_data:
                 yield {"type": "token", "content": raw_data}
@@ -671,7 +679,16 @@ class ChatGraph:
                     normalized = raw_args
                 result_key = (name, normalized)
 
-            if result_key in observations:
+            denied = None
+            permission_id = None
+            if tool and result_key and not tool.connection_id:
+                try:
+                    permission_id = await authorize(descriptor(None, tool.name, parsed_args), parsed_args)
+                except PermissionDenied as exc:
+                    denied = str(exc)
+            if denied:
+                content = denied
+            elif result_key in observations and not (permission_context.get() and tool and tool.connection_id):
                 content = observations[result_key]
             elif not tool or not result_key:
                 content = "模型选择了不可用的工具或参数无效。"
@@ -681,12 +698,13 @@ class ChatGraph:
                 remaining -= 1
                 directory_calls += int(tool.directory)
                 label = f"{tool.source} · {tool.operation or tool.name}"
-                if callable(emit):
+                if callable(emit) and not (tool.connection_id and permission_context.get()):
                     emit({"type": "tool_start", "tool": label, "args": parsed_args})
                 trace_meta: dict[str, Any] = {}
                 try:
                     if tool.connection_id == 0:
-                        data, is_evidence = await self._execute_local(tool.name, raw_args)
+                        with execution(permission_id):
+                            data, is_evidence = await self._execute_local(tool.name, raw_args)
                     else:
                         data, is_evidence = await execute_chat_tool(
                             self.sessions,
@@ -697,7 +715,7 @@ class ChatGraph:
                             quote_only=state.get("quote_only", False),
                             inferred_scope=bool(state.get("assumed_platform")),
                         )
-                except McpError as exc:
+                except (McpError, PermissionDenied) as exc:
                     content = f"{label}：{exc}"
                 else:
                     trace_meta = _extract_tool_trace_meta(data)

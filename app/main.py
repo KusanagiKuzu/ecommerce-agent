@@ -39,6 +39,7 @@ from app.rag.rag_engine import RAGEngine
 from app.rag.vector_store import VectorStore
 from app.routes import (
     automation,
+    permissions,
     chat,
     competitors,
     operations,
@@ -179,6 +180,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     for router in (
         auth_router,
         chat.router,
+        permissions.router,
         competitors.router,
         operations.router,
         rag.router,

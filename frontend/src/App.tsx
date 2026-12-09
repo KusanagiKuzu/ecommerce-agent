@@ -1,5 +1,6 @@
 import * as React from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
+import { PendingApprovals } from "@/components/chat/ToolPermissions";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { getStoredUser } from "@/api/client";
 import { AssistantPage } from "@/pages/AssistantPage";
@@ -28,7 +29,7 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
     const target = location.pathname + location.search;
     return <Navigate to={`/login?redirect=${encodeURIComponent(target)}`} replace />;
   }
-  return <>{children}</>;
+  return <>{children}<PendingApprovals /></>;
 }
 
 export function App() {

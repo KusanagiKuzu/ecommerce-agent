@@ -26,6 +26,7 @@ from app.integrations.kleardata import (
     DETAIL_OPERATIONS,
     MCP_QUERY_CREDIT_LIMIT,
     KlearData,
+    _summarize_exception,
     approval_requested,
     is_failover_error,
     run_detail_with_escalation,
@@ -204,8 +205,12 @@ class AutomationScheduler:
 
     async def _handle_competitor_task(self, _config: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now(SHANGHAI)
-        await self._poll_day_watches(now.date())
-        return {"day": now.date().isoformat(), "polled": True}
+        summary = await self._poll_day_watches(now.date())
+        if summary["failed"] > 0 and summary["succeeded"] == 0 and summary["pending"] == 0:
+            raise RuntimeError(
+                f"关注商品定时采集全部失败（共 {summary['failed']} 个商品采集异常）"
+            )
+        return {"day": now.date().isoformat(), "polled": True, **summary}
 
     async def run(self) -> None:
         while True:
@@ -286,25 +291,32 @@ class AutomationScheduler:
             try:
                 if key not in self.detail_capabilities:
                     self.detail_capabilities[key] = await provider.supports_detail_requests()
-            except McpError as exc:
-                problem = str(exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                problem = str(exc) or type(exc).__name__
+                logger.warning("检测 MCP 连接 id=%s 详情能力失败，已跳过：%s", source.id, problem)
                 continue
             if self.detail_capabilities[key]:
                 compatible_providers.append(provider)
 
         if compatible_providers:
-            await self.poll_watches(day, compatible_providers, work)
+            summary = await self.poll_watches(day, compatible_providers, work)
             if comp_task:
                 comp_task.last_run = now
-                comp_task.status = TaskStatus.SUCCESS
-                comp_task.run_count += 1
-                comp_task.last_result = {"day": day.isoformat(), "watches": len(work)}
+                if summary["failed"] > 0 and summary["succeeded"] == 0 and summary["pending"] == 0:
+                    comp_task.status = TaskStatus.FAILED
+                    comp_task.error_count += 1
+                else:
+                    comp_task.status = TaskStatus.SUCCESS
+                    comp_task.run_count += 1
+                comp_task.last_result = {"day": day.isoformat(), "watches": len(work), **summary}
             return
 
         with self.sessions.begin() as db:
             db.execute(update(Watch).where(*pending).values(last_error=problem))
 
-    async def _poll_day_watches(self, day) -> None:
+    async def _poll_day_watches(self, day) -> dict[str, int]:
         pending = (
             Watch.active.is_(True),
             Watch.id.not_in(
@@ -329,24 +341,35 @@ class AutomationScheduler:
                 else []
             )
         compatible_providers: list[KlearData] = []
+        problem = "已启用的 MCP 中暂无已适配的商品详情工具"
         for source in sources:
             provider = KlearData(source)
             try:
                 if await provider.supports_detail_requests():
                     compatible_providers.append(provider)
-            except McpError:
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                problem = str(exc) or type(exc).__name__
+                logger.warning("检测 MCP 连接 id=%s 详情能力失败，已跳过：%s", source.id, problem)
                 continue
         if compatible_providers:
-            await self.poll_watches(day, compatible_providers, work)
+            return await self.poll_watches(day, compatible_providers, work)
+        if work:
+            with self.sessions.begin() as db:
+                db.execute(update(Watch).where(*pending).values(last_error=problem[:500]))
+            return {"total": len(work), "succeeded": 0, "pending": 0, "failed": len(work), "skipped": 0}
+        return {"total": 0, "succeeded": 0, "pending": 0, "failed": 0, "skipped": 0}
 
     def _diagnose_daily(self, day, report) -> None:
         with self.sessions() as db:
             diagnose_daily_report(db, day, report, self.operations_agent)
 
-    async def poll_watches(self, day, provider, work) -> None:
+    async def poll_watches(self, day, provider, work) -> dict[str, int]:
         providers = provider if isinstance(provider, list) else [provider]
+        summary = {"total": len(work), "succeeded": 0, "pending": 0, "failed": 0, "skipped": 0}
         if not providers:
-            return
+            return summary
         for watch in work:
             claim = utc_now()
             with self.sessions.begin() as db:
@@ -357,19 +380,22 @@ class AutomationScheduler:
                     if source is not None and source.enabled and source.revision == p.reference["revision"]:
                         live_providers.append(p)
                 if not live_providers:
-                    return
+                    return summary
                 primary = live_providers[0]
                 poll = db.get(WatchPoll, (day, watch.id))
                 current = db.get(Watch, watch.id)
                 if not current or not current.active:
+                    summary["skipped"] += 1
                     continue
                 if poll is None:
                     poll = WatchPoll(day=day, watch_id=watch.id)
                     db.add(poll)
                     db.flush()
                 if poll.done:
+                    summary["skipped"] += 1
                     continue
                 if poll.claimed_at and claim - poll.claimed_at < timedelta(minutes=2):
+                    summary["skipped"] += 1
                     continue
                 task = db.get(WatchProviderTask, (day, watch.id))
                 if task is None:
@@ -396,6 +422,7 @@ class AutomationScheduler:
             key = sha256(
                 f"{self.engine.url.database}:{active_provider.reference}:watch:{watch.platform}:{watch.product_id}:{day}".encode()
             ).hexdigest()
+            pending = False
             try:
                 if not payload:
                     active_provider, payload, _used_op = await run_detail_with_escalation(
@@ -415,8 +442,10 @@ class AutomationScheduler:
                             and "results" not in payload
                         ):
                             payload = await active_provider.refresh(payload)
-                    except McpError as exc:
-                        payload = {"error": {"code": "mcp_error", "message": str(exc)}}
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        payload = {"error": {"code": "mcp_error", "message": str(exc) or type(exc).__name__}}
                     # 若原异步任务失败或完成但无有效商品字段，自动顺延其余连接重试
                     refreshed_pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                     refreshed_fields = (
@@ -452,16 +481,41 @@ class AutomationScheduler:
                     if code == "insufficient_credits" or error.get("status") == 402:
                         problem = "外部数据源可用额度不足（请补充额度或启用备用数据源）"
                     else:
-                        problem = error.get("code") or error.get("message")
+                        problem = error.get("message") or error.get("code")
                 elif error:
                     problem = "市场数据 MCP 返回错误"
                 elif pending:
                     problem = "MCP 正在采集，下次定时检查时续查"
                 else:
                     problem = None
-                done = approval_required or (not pending and not payload.get("read_error"))
-            except McpError as exc:
-                fields, problem, done = {}, str(exc), False
+                failed_result = bool(error) or is_failover_error(payload)
+                done = bool(fields) or approval_required or (
+                    not pending and not failed_result and not payload.get("read_error")
+                )
+            except asyncio.CancelledError:
+                with self.sessions.begin() as db:
+                    begin_immediate(db)
+                    poll = db.get(WatchPoll, (day, watch.id))
+                    if poll and poll.claimed_at == claim:
+                        poll.claimed_at = None
+                raise
+            except Exception as exc:
+                err_text = _summarize_exception(exc)
+                logger.warning(
+                    "关注商品 %s/%s (watch_id=%s) 定时采集异常，已记录错误并继续采集其余商品：%s",
+                    watch.platform,
+                    watch.product_id,
+                    watch.id,
+                    err_text,
+                )
+                fields, problem, done, pending = {}, err_text, False, False
+
+            if fields:
+                summary["succeeded"] += 1
+            elif pending:
+                summary["pending"] += 1
+            else:
+                summary["failed"] += 1
 
             with self.sessions.begin() as db:
                 begin_immediate(db)
@@ -487,3 +541,4 @@ class AutomationScheduler:
                     )
                 poll.claimed_at = None
                 poll.done = done
+        return summary

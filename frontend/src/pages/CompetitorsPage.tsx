@@ -83,7 +83,7 @@ export function CompetitorsPage() {
   const [historyWatch, setHistoryWatch] = React.useState<WatchItem | null>(null);
   const [watchReport, setWatchReport] = React.useState<string | null>(null);
   const [bannerMsg, setBannerMsg] = React.useState<{
-    type: "ok" | "err";
+    type: "ok" | "warn" | "err";
     text: string;
   } | null>(null);
   const unmountedRef = React.useRef(false);
@@ -206,6 +206,7 @@ export function CompetitorsPage() {
 
   const collectWatchMutation = useMutation({
     mutationFn: async (watchId: number) => {
+      setBannerMsg(null);
       setCollectingId(watchId);
       try {
         return await competitorsApi.collectWatch(watchId);
@@ -214,6 +215,27 @@ export function CompetitorsPage() {
       }
     },
     onSuccess: (res, watchId) => {
+      if (res.status === "pending") {
+        setBannerMsg({
+          type: "warn",
+          text: res.detail || "数据源仍在采集中，暂未生成新快照，请稍等几秒后重试",
+        });
+        qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+        return;
+      }
+      if (
+        res.ok === false ||
+        res.status === "failed" ||
+        res.status === "error" ||
+        !res.snapshot_id
+      ) {
+        setBannerMsg({
+          type: "err",
+          text: res.detail || "本次商品快照采集失败，未获取到可保存的商品数据",
+        });
+        qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+        return;
+      }
       setBannerMsg({
         type: "ok",
         text: res.detail || "已完成本次商品快照采集",
@@ -222,11 +244,13 @@ export function CompetitorsPage() {
       qc.invalidateQueries({ queryKey: ["competitor-analysis"] });
       qc.invalidateQueries({ queryKey: ["competitor-history", watchId] });
     },
-    onError: (err) =>
+    onError: (err) => {
       setBannerMsg({
         type: "err",
         text: err instanceof Error ? err.message : "立即采集失败",
-      }),
+      });
+      qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+    },
   });
 
   const watchReportMutation = useMutation({
@@ -376,7 +400,9 @@ export function CompetitorsPage() {
             "mb-5 flex items-center justify-between rounded-lg border px-3.5 py-2 text-xs",
             bannerMsg.type === "ok"
               ? "border-success-border bg-success-soft text-success"
-              : "border-danger-border bg-danger-soft text-danger",
+              : bannerMsg.type === "warn"
+                ? "border-warning-border bg-warning-soft text-warning"
+                : "border-danger-border bg-danger-soft text-danger",
           )}
         >
           <span>{bannerMsg.text}</span>

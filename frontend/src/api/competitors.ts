@@ -107,7 +107,15 @@ export const competitorsApi = {
   getHistory: (watchId: number) =>
     apiFetch<WatchHistoryResponse>(`/api/competitors/${watchId}/history`),
   collectWatch: (watchId: number) =>
-    apiFetch<{ ok: boolean; status: string; snapshot?: WatchHistorySnapshot; detail?: string }>(
+    apiFetch<{
+      ok: boolean;
+      status: "completed" | "pending" | "failed" | string;
+      snapshot_id?: number;
+      fields?: Record<string, unknown>;
+      field_count?: number;
+      snapshot?: WatchHistorySnapshot;
+      detail?: string;
+    }>(
       `/api/competitors/${watchId}/collect`,
       { method: "POST" },
     ),

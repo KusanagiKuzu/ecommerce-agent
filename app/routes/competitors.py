@@ -4,6 +4,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
@@ -399,6 +400,18 @@ def watch_history(watch_id: int, db=Depends(get_db)):
     return {"watch": watch_payload(row), "history": items}
 
 
+def _record_watch_error(db, watch_id: int, message: str) -> None:
+    try:
+        db.rollback()
+        begin_immediate(db)
+        target = db.get(Watch, watch_id)
+        if target is not None:
+            target.last_error = str(message)[:500]
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 @router.post("/{watch_id}/collect")
 async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     row = _get_watch(db, watch_id)
@@ -411,36 +424,54 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     db.commit()
 
     key = uuid4().hex
-    provider, payload, _used_op = await run_detail_with_escalation(
-        providers,
-        platform,
-        product_id,
-        key,
-    )
+    try:
+        provider, payload, _used_op = await run_detail_with_escalation(
+            providers,
+            platform,
+            product_id,
+            key,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        err_msg = str(exc).strip() or f"外部数据源连接异常（{type(exc).__name__}）"
+        _record_watch_error(db, watch_id, err_msg)
+        status_code = 503 if isinstance(exc, McpError) else 502
+        raise HTTPException(status_code, f"本次商品快照采集失败：{err_msg}") from None
 
     error = payload.get("error") or payload.get("read_error")
     if approval_requested(payload):
-        raise HTTPException(409, "本次采集数据范围过大或需要额外确认。")
-    if payload.get("state") in {"queued", "running"}:
-        raise HTTPException(202, "数据源仍在采集中，请稍等几秒后再次点击「立即采集」。")
+        msg = "本次采集数据范围过大或需要额外确认。"
+        _record_watch_error(db, watch_id, msg)
+        raise HTTPException(409, msg)
+    if payload.get("state") in {"queued", "running", "cancel_requested"}:
+        pending_msg = "数据源仍在采集中，暂未生成新快照，请稍等几秒后再次点击「立即采集」。"
+        _record_watch_error(db, watch_id, pending_msg)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "ok": False,
+                "status": "pending",
+                "detail": pending_msg,
+                "field_count": 0,
+            },
+        )
 
     fields = detail_snapshot(payload)
     if not fields:
         if isinstance(error, dict):
             code = str(error.get("code") or "").lower()
             if code == "insufficient_credits" or error.get("status") == 402:
-                raise HTTPException(502, "所有已启用的外部数据源当前可用额度均不足，请检查账户状态。")
-            raise HTTPException(
-                502,
-                f"外部数据源暂未返回该商品详情（{error.get('message') or code or '上游失败'}），请稍后重试。",
-            )
-        if error:
-            raise HTTPException(502, f"外部数据源暂未返回该商品详情（{error}），请稍后重试。")
-        comp_kind = (payload.get("completion") or {}).get("kind")
-        raise HTTPException(
-            502,
-            f"数据源未返回可保存的商品字段（状态：{payload.get('state')}/{comp_kind or 'empty'}），请稍后重试。",
-        )
+                msg = "所有已启用的外部数据源当前可用额度均不足，请检查账户状态。"
+            else:
+                msg = f"外部数据源暂未返回该商品详情（{error.get('message') or code or '上游失败'}），请稍后重试。"
+        elif error:
+            msg = f"外部数据源暂未返回该商品详情（{error}），请稍后重试。"
+        else:
+            comp_kind = (payload.get("completion") or {}).get("kind")
+            msg = f"数据源未返回可保存的商品字段（状态：{payload.get('state')}/{comp_kind or 'empty'}），请稍后重试。"
+        _record_watch_error(db, watch_id, msg)
+        raise HTTPException(502, msg)
 
     begin_immediate(db)
     target = _get_watch(db, watch_id)
@@ -454,7 +485,14 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     )
     db.add(snap)
     db.commit()
-    return {"snapshot_id": snap.id, "fields": fields, "field_count": len(fields)}
+    return {
+        "ok": True,
+        "status": "completed",
+        "snapshot_id": snap.id,
+        "fields": fields,
+        "field_count": len(fields),
+        "detail": f"已完成本次商品快照采集（共保存 {len(fields)} 项商品字段）",
+    }
 
 
 @router.post("/{watch_id}/report")

@@ -463,6 +463,67 @@ class TestMcpClientRobustness(unittest.TestCase):
             self.assertEqual(err.diagnostic["retry_count"], 0)
             self.assertIn(expected_substr, str(err))
 
+    def test_exception_group_with_cancelled_context_retries_and_converts_to_mcp_error(self):
+        """模拟 anyio TaskGroup 真实场景：内部协程被 CancelledError 取消后抛出带 __context__=CancelledError 的 ExceptionGroup([httpx.ConnectError])。"""
+        base_env = _clean_mcp_env()
+        attempts = {"count": 0}
+
+        @asynccontextmanager
+        async def fake_streamable_http_client(url, *, http_client=None, terminate_on_close=True):
+            attempts["count"] += 1
+            try:
+                raise asyncio.CancelledError()
+            except asyncio.CancelledError:
+                raise ExceptionGroup(
+                    "unhandled errors in a TaskGroup (1 sub-exception)",
+                    [httpx.ConnectError("TLS handshake failed")],
+                )
+            yield  # pragma: no cover
+
+        async def _run():
+            conn = _make_connection(transport="streamable_http")
+            async with McpClient(conn).session():
+                pass
+
+        with (
+            patch.dict(os.environ, base_env, clear=True),
+            patch("app.integrations.mcp_client.streamable_http_client", side_effect=fake_streamable_http_client),
+            patch("app.integrations.mcp_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            with self.assertRaises(McpError) as ctx:
+                asyncio.run(_run())
+
+        self.assertEqual(attempts["count"], 2)
+        mock_sleep.assert_awaited_once_with(0.2)
+        self.assertEqual(ctx.exception.error_code, "mcp_connect_timeout")
+        self.assertIn("ConnectError", ctx.exception.diagnostic["exception_types"])
+
+    def test_pure_cancelled_error_still_propagates_without_retry(self):
+        base_env = _clean_mcp_env()
+        attempts = {"count": 0}
+
+        @asynccontextmanager
+        async def fake_cancelled_client(url, *, http_client=None, terminate_on_close=True):
+            attempts["count"] += 1
+            raise asyncio.CancelledError()
+            yield  # pragma: no cover
+
+        async def _run():
+            conn = _make_connection(transport="streamable_http")
+            async with McpClient(conn).session():
+                pass
+
+        with (
+            patch.dict(os.environ, base_env, clear=True),
+            patch("app.integrations.mcp_client.streamable_http_client", side_effect=fake_cancelled_client),
+            patch("app.integrations.mcp_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(_run())
+
+        self.assertEqual(attempts["count"], 1)
+        mock_sleep.assert_not_called()
+
     def test_mcp_error_backward_compatibility(self):
         err = McpError("普通错误")
         self.assertIsInstance(err, RuntimeError)

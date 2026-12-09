@@ -293,8 +293,10 @@ class AmazonResearch:
             try:
                 provider = self._saved_provider(quote)
                 data, spent_cap = await self._submit_confirmed(provider, quote, quote["credits"] + ceiling)
-            except McpError as exc:
-                primary_exc = exc
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                primary_exc = exc if isinstance(exc, McpError) else McpError(str(exc) or type(exc).__name__)
                 data = {"error": {"code": "mcp_error", "message": str(exc)}}
 
             if should_try_next_provider(data):
@@ -335,7 +337,9 @@ class AmazonResearch:
                                 "connection_id": fb_provider.reference["id"],
                                 "revision": fb_provider.reference["revision"],
                             }
-                    except McpError:
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
                         pass
 
             if primary_exc is not None and is_failover_error(data):
@@ -466,7 +470,9 @@ class AmazonResearch:
                         continue
                     missing = "、".join(_label(operation) for operation in operations if operation not in contracts)
                     issues.append(f"{source.name} 的目录未确认以下任务可用：{missing}。")
-            except McpError as exc:
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
                 issues.append(f"{source.name}：{exc}")
         return matched, issues[:5]
 

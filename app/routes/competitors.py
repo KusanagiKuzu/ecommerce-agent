@@ -124,17 +124,35 @@ async def _create_watch_search(db, body, search_id):
         raise HTTPException(409, "请先启用支持商品搜索的 MCP 连接。")
     operation, inputs = _watch_search_input(body.platform, body.keyword)
     is_task = body.platform == "taobao"
+    adapted_fallback_source = None
     for source in sources:
         provider = KlearData(source)
         try:
-            if not await provider.supports_detail_requests():
-                continue
+            is_native = await provider.is_native_kleardata()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+        if not is_native:
+            try:
+                if adapted_fallback_source is None and await provider.supports_operation(
+                    operation, inputs
+                ):
+                    adapted_fallback_source = provider
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            continue
+        try:
             quote = await provider.run(
                 operation,
                 inputs if is_task else {**inputs, "dry_run": True},
                 f"watch-search-{search_id}" if is_task else f"watch-preview-{search_id}",
                 credits=0 if is_task else None,
             )
+        except asyncio.CancelledError:
+            raise
         except (McpError, ProviderError, Exception):
             continue
         if not isinstance(quote, dict) or is_failover_error(quote):
@@ -167,6 +185,26 @@ async def _create_watch_search(db, body, search_id):
                 keyword=body.keyword,
                 connection=reference,
                 credits=credits,
+            )
+            .on_conflict_do_nothing(index_elements=["id"])
+        )
+        db.execute(statement)
+        search = db.get(WatchProductSearch, search_id)
+        db.commit()
+        return search
+    if adapted_fallback_source is not None:
+        reference = {
+            **adapted_fallback_source.reference,
+            "platform": body.platform,
+            "quote": None,
+        }
+        statement = (
+            dialect_insert(db, WatchProductSearch)
+            .values(
+                id=search_id,
+                keyword=body.keyword,
+                connection=reference,
+                credits=0,
             )
             .on_conflict_do_nothing(index_elements=["id"])
         )
@@ -244,7 +282,9 @@ async def _run_watch_search(db, search, *, read_only=False):
     if task_ref:
         try:
             result = await provider.refresh({"task_ref": task_ref})
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
         if should_try_next_provider(result) and backup_providers:
             result = await _try_backups(backup_providers)
@@ -270,7 +310,9 @@ async def _run_watch_search(db, search, *, read_only=False):
                     )
             if result.get("task_ref") and result.get("state") == "finished" and "result_pages" not in result:
                 result = await provider.refresh(result)
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
         pending_now = result.get("state") in {"queued", "running", "cancel_requested"} and bool(
             result.get("task_ref")

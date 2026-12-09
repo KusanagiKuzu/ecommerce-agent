@@ -6,6 +6,7 @@ from sqlalchemy import select
 
 from app.db.models import McpConnection
 from app.integrations.kleardata import supports_market_tools
+from app.integrations.mcp_adapter import infer_platforms_from_tools
 from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
 
 
@@ -48,6 +49,8 @@ async def _read_platforms(connection):
                 ):
                     for value in _platform_values(tool):
                         platforms[PLATFORM_LABELS.get(value.lower(), value)] = value
+            for label, code in infer_platforms_from_tools(tools).items():
+                platforms.setdefault(label, code)
             discovery = next((tool for tool in tools if tool.name == "discover"
                               and (not tool.annotations or tool.annotations.readOnlyHint is not False)
                               and {"platform", "operation_id", "offset", "limit"}.issubset(

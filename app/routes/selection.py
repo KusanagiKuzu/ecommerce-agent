@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC
 import hashlib
 import json
@@ -32,6 +33,7 @@ from app.integrations.kleardata import (
     run_with_failover,
     should_try_next_provider,
 )
+from app.integrations.mcp_adapter import fetch_apify_items_if_needed
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -243,45 +245,24 @@ async def query_mcp_source(
                         primary_error_msg = detail
                     last_error_msg = detail
                     continue
-                # 若是 Apify Actor 返回了已完成的 datasetId（且有数据条目），在同一会话内自动拉取真实条目明细，避免只存空壳 runId
-                parsed_obj = tool_object(res)
-                if isinstance(parsed_obj, dict):
-                    ds = (
-                        ((parsed_obj.get("storages") or {}).get("datasets") or {}).get("default")
-                        if isinstance(parsed_obj.get("storages"), dict)
-                        else None
-                    )
-                    ds_id = ds.get("id") if isinstance(ds, dict) else parsed_obj.get("defaultDatasetId")
-                    ds_count = ds.get("itemCount") if isinstance(ds, dict) else None
-                    if ds_id and (ds_count is None or ds_count > 0) and body.tool != "get-dataset-items":
-                        try:
-                            if tools is None:
-                                tools = await listed_tools(session)
-                            if any(t.name == "get-dataset-items" for t in tools):
-                                ds_res = await session.call_tool(
-                                    "get-dataset-items", {"datasetId": str(ds_id), "limit": 50}
-                                )
-                                if not ds_res.isError:
-                                    ds_obj = tool_object(ds_res)
-                                    if isinstance(ds_obj, dict) and isinstance(ds_obj.get("items"), list):
-                                        dataset_items = ds_obj["items"]
-                                    elif isinstance(ds_obj, list):
-                                        dataset_items = ds_obj
-                                    else:
-                                        for blk in ds_res.content or []:
-                                            if getattr(blk, "type", "") == "text" and getattr(blk, "text", "").strip():
-                                                try:
-                                                    loaded = json.loads(blk.text)
-                                                    if isinstance(loaded, list) and loaded:
-                                                        dataset_items = loaded
-                                                        break
-                                                    if isinstance(loaded, dict) and isinstance(loaded.get("items"), list):
-                                                        dataset_items = loaded["items"]
-                                                        break
-                                                except ValueError:
-                                                    continue
-                        except Exception:
-                            pass
+                # 若是 Apify Actor 返回了 runId / datasetId，自动轮询完成并拉取真实条目明细，避免只存空壳 runId
+                if tools is None:
+                    try:
+                        tools = await listed_tools(session)
+                    except Exception:
+                        tools = []
+                _, apify_items, apify_err = await fetch_apify_items_if_needed(
+                    session, tools or [], body.tool, res
+                )
+                if apify_err:
+                    if idx == 0 or primary_error_msg is None:
+                        primary_error_msg = apify_err
+                    last_error_msg = apify_err
+                    continue
+                if apify_items:
+                    dataset_items = apify_items
+        except asyncio.CancelledError:
+            raise
         except (McpError, Exception) as exc:
             err_text = str(exc).strip() or last_error_msg
             if idx == 0 or primary_error_msg is None:
@@ -607,7 +588,9 @@ async def query_source(
                 pages=pages,
                 extra_run_args=item.request.get("extra_run") or extra_run,
             )
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
         if should_try_next_provider(result):
             remaining_providers = [p for p in providers if p.reference != provider.reference]
@@ -639,7 +622,9 @@ async def query_source(
     ):
         try:
             result = await provider.refresh(result)
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
         if should_try_next_provider(result):
             remaining_providers = [p for p in providers if p.reference != provider.reference]
@@ -701,7 +686,9 @@ async def approve_source(
                 pages=params.get("pages"),
                 extra_run_args=params.get("extra_run"),
             )
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             updated = {"error": {"code": "mcp_error", "message": str(exc)}}
         if should_try_next_provider(updated) and backup_providers:
             active_provider, updated = await run_with_failover(
@@ -782,7 +769,9 @@ async def refresh_source(
                 and not approval_digest(result)
             ):
                 result = await provider.refresh(result)
-        except (McpError, ProviderError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             result = {"error": {"code": "mcp_error", "message": str(exc)}}
     else:
         result = {"error": {"code": "connection_unavailable", "message": "原 MCP 连接已停用"}}

@@ -37,6 +37,7 @@ from app.integrations.kleardata import (
     run_with_failover,
     supports_market_tools,
 )
+from app.integrations.mcp_adapter import fetch_apify_items_if_needed
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -751,8 +752,10 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         try:
             async with McpClient(connection).session(12) as session:
                 return await listed_tools(session), None
-        except McpError as exc:
-            return [], str(exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return [], str(exc) or type(exc).__name__
 
     tools: dict[str, ChatTool] = {}
     notices: list[str] = []
@@ -1368,20 +1371,30 @@ async def execute_chat_tool(
                     continue
             try:
                 async with McpClient(cand).session(timeout_sec) as session:
-                    if idx > 0:
-                        remote = await listed_tools(session)
-                        if not any(t.name == tool.name for t in remote):
-                            continue
+                    remote = await listed_tools(session)
+                    if idx > 0 and not any(t.name == tool.name for t in remote):
+                        continue
                     response = await session.call_tool(tool.name, call_args)
-            except McpError as exc:
-                last_exc = exc
+                    if response.isError:
+                        last_exc = McpError(tool_error_message(response))
+                        continue
+                    parsed_obj, apify_items, apify_err = await fetch_apify_items_if_needed(
+                        session, remote, tool.name, response
+                    )
+                    if apify_err:
+                        last_exc = McpError(apify_err)
+                        continue
+                    if apify_items:
+                        cand_data = {"items": apify_items, "meta": {"tool": tool.name, "source": cand.name}}
+                    else:
+                        cand_data = parsed_obj or [
+                            block.text for block in response.content if block.type == "text"
+                        ]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc if isinstance(exc, McpError) else McpError(str(exc) or type(exc).__name__)
                 continue
-            if response.isError:
-                last_exc = McpError(tool_error_message(response))
-                continue
-            cand_data = tool_object(response) or [
-                block.text for block in response.content if block.type == "text"
-            ]
             if cand_data:
                 data = cand_data
                 break

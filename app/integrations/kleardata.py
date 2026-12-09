@@ -8,6 +8,11 @@ import re
 from typing import Any
 from uuid import uuid4
 from app.db.models import McpConnection
+from app.integrations.mcp_adapter import (
+    execute_adapted_operation,
+    match_adapted_tool,
+    supports_any_detail_tool,
+)
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -376,12 +381,16 @@ async def run_detail_with_escalation(
     first_service_error: tuple["KlearData", dict, str] | None = None
     last_credit_error: tuple["KlearData", dict, str] | None = None
     last_exc: Exception | None = None
+    attempted_non_native: set[tuple[Any, Any]] = set()
 
     for tier_idx, (operation, tier_credits) in enumerate(chain):
         budget = max(MCP_QUERY_CREDIT_LIMIT, tier_credits)
         tier_had_non_credit_attempt = False
 
         for p_idx, provider in enumerate(active_providers):
+            p_key = provider._cap_cache_key() if hasattr(provider, "_cap_cache_key") else (provider.reference.get("id"), provider.reference.get("revision"))
+            if tier_idx > 0 and p_key in attempted_non_native:
+                continue
             attempt_key = key if (tier_idx == 0 and p_idx == 0) else uuid4().hex
             try:
                 payload = await provider.run(
@@ -420,8 +429,12 @@ async def run_detail_with_escalation(
             except asyncio.CancelledError:
                 raise
             except (McpError, ProviderError, Exception) as exc:
-                tier_had_non_credit_attempt = True
-                last_exc = exc
+                is_non_native_skip = isinstance(exc, ProviderError) and "未提供适配" in str(exc)
+                if is_non_native_skip:
+                    attempted_non_native.add(p_key)
+                else:
+                    tier_had_non_credit_attempt = True
+                    last_exc = exc
                 logger.warning(
                     "单品详情 %s/%s (%s) 连接 id=%s 异常（%s），自动顺延下一连接",
                     platform,
@@ -431,6 +444,9 @@ async def run_detail_with_escalation(
                     _summarize_exception(exc),
                 )
                 continue
+
+            if isinstance(payload, dict) and (payload.get("meta") or {}).get("adapter") == "mcp_generic":
+                attempted_non_native.add(p_key)
 
             if not _detail_failed_or_empty(payload) and not approval_requested(payload):
                 return provider, payload, operation
@@ -486,8 +502,8 @@ async def _call(session, tool, arguments):
     raise ProviderError("市场数据 MCP 返回了无法识别的数据")
 
 
-_MARKET_RUN_CAPABILITY_CACHE: dict[tuple, tuple[float, bool]] = {}
-_MARKET_RUN_CAPABILITY_TTL = 600.0
+_MCP_TOOLS_CACHE: dict[tuple, tuple[float, list[Any]]] = {}
+_MCP_TOOLS_CACHE_TTL = 600.0
 
 
 class KlearData:
@@ -495,35 +511,69 @@ class KlearData:
         self.client = McpClient(connection)
         self.client.headers.setdefault("Accept-Language", "zh-CN")
         self.reference = {"id": connection.id, "revision": connection.revision}
+        self.name = getattr(connection, "name", "") or ""
+        self.transport = getattr(connection, "transport", "streamable_http") or "streamable_http"
+        self.capabilities = getattr(connection, "capabilities", None) or {}
 
     def _cap_cache_key(self) -> tuple:
         return (self.reference.get("id"), self.reference.get("revision"))
 
-    def _cached_supports_run(self) -> bool | None:
+    def _cached_tools(self) -> list[Any] | None:
         import time
 
-        entry = _MARKET_RUN_CAPABILITY_CACHE.get(self._cap_cache_key())
+        entry = _MCP_TOOLS_CACHE.get(self._cap_cache_key())
         if entry is None:
             return None
-        ts, supported = entry
-        if time.monotonic() - ts > _MARKET_RUN_CAPABILITY_TTL:
-            _MARKET_RUN_CAPABILITY_CACHE.pop(self._cap_cache_key(), None)
+        ts, tools = entry
+        if time.monotonic() - ts > _MCP_TOOLS_CACHE_TTL:
+            _MCP_TOOLS_CACHE.pop(self._cap_cache_key(), None)
             return None
-        return supported
+        return tools
 
-    def _set_supports_run(self, supported: bool) -> None:
+    def _set_cached_tools(self, tools: list[Any]) -> None:
         import time
 
-        _MARKET_RUN_CAPABILITY_CACHE[self._cap_cache_key()] = (time.monotonic(), supported)
+        _MCP_TOOLS_CACHE[self._cap_cache_key()] = (time.monotonic(), list(tools))
 
-    async def supports_detail_requests(self):
-        cached = self._cached_supports_run()
+    async def _ensure_tools(self, session=None) -> list[Any]:
+        cached = self._cached_tools()
         if cached is not None:
             return cached
-        async with self.client.session(25) as session:
-            supported = supports_market_tools(await listed_tools(session))
-        self._set_supports_run(supported)
-        return supported
+        if session is not None:
+            tools = await listed_tools(session)
+            self._set_cached_tools(tools)
+            return tools
+        async with self.client.session(25) as new_session:
+            tools = await listed_tools(new_session)
+            self._set_cached_tools(tools)
+            return tools
+
+    async def is_native_kleardata(self) -> bool:
+        tools = await self._ensure_tools()
+        return supports_market_tools(tools)
+
+    async def supports_detail_requests(self) -> bool:
+        tools = await self._ensure_tools()
+        return supports_market_tools(tools) or supports_any_detail_tool(
+            tools,
+            transport=self.transport,
+            capabilities=self.capabilities,
+        )
+
+    async def supports_operation(self, operation: str, inputs: dict | None = None) -> bool:
+        tools = await self._ensure_tools()
+        if supports_market_tools(tools):
+            return True
+        return (
+            match_adapted_tool(
+                tools,
+                operation,
+                inputs or {},
+                transport=self.transport,
+                capabilities=self.capabilities,
+            )
+            is not None
+        )
 
     async def run(
         self,
@@ -537,9 +587,22 @@ class KlearData:
         wait_seconds: int = 12,
         extra_run_args: dict | None = None,
     ):
-        cached_support = self._cached_supports_run()
-        if cached_support is False:
-            raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
+        cached_tools = self._cached_tools()
+        if cached_tools is not None and not any(t.name == "run" for t in cached_tools):
+            if (
+                match_adapted_tool(
+                    cached_tools,
+                    operation,
+                    inputs,
+                    transport=self.transport,
+                    capabilities=self.capabilities,
+                    extra_run_args=extra_run_args,
+                )
+                is None
+            ):
+                raise ProviderError(
+                    f"MCP 连接 {self.name or self.reference.get('id')} 未提供适配 {operation} 的工具，已跳过"
+                )
         payload = {
             "operation": operation,
             "input": inputs,
@@ -556,13 +619,24 @@ class KlearData:
         if pages is not None:
             payload["pages"] = pages
         async with self.client.session() as session:
-            if cached_support is None:
-                tools = await listed_tools(session)
-                has_run = any(t.name == "run" for t in tools)
-                self._set_supports_run(has_run)
-                if not has_run:
-                    raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
-            return await _call(session, "run", payload)
+            tools = await self._ensure_tools(session)
+            if any(t.name == "run" for t in tools):
+                return await _call(session, "run", payload)
+            adapted = await execute_adapted_operation(
+                session,
+                tools,
+                operation,
+                inputs,
+                transport=self.transport,
+                capabilities=self.capabilities,
+                extra_run_args=extra_run_args,
+                source_name=self.name,
+            )
+            if adapted is None:
+                raise ProviderError(
+                    f"MCP 连接 {self.name or self.reference.get('id')} 未提供适配 {operation} 的工具，已跳过"
+                )
+            return adapted
 
     async def task_status(self, task_ref):
         async with self.client.session() as session:

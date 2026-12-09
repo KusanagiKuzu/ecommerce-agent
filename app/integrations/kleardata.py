@@ -206,6 +206,24 @@ def should_try_next_provider(payload: Any) -> bool:
     return True
 
 
+def _summarize_exception(exc: BaseException) -> str:
+    """将 ExceptionGroup 展开为可读的根因描述，避免日志与报错只显示 unhandled errors in a TaskGroup。"""
+    if isinstance(exc, BaseExceptionGroup):
+        parts: list[str] = []
+        stack: list[BaseException] = list(reversed(exc.exceptions))
+        while stack:
+            item = stack.pop()
+            if isinstance(item, BaseExceptionGroup):
+                stack.extend(reversed(item.exceptions))
+            else:
+                msg = str(item).strip()
+                parts.append(f"{type(item).__name__}: {msg}" if msg else type(item).__name__)
+        if parts:
+            return "; ".join(dict.fromkeys(parts))
+    msg = str(exc).strip()
+    return msg or type(exc).__name__
+
+
 async def run_with_failover(
     providers: list["KlearData"],
     operation: str,
@@ -260,7 +278,7 @@ async def run_with_failover(
                 logger.warning(
                     "MCP 连接 id=%s 调用异常（%s），自动顺延至下一个连接 id=%s",
                     provider.reference.get("id"),
-                    exc,
+                    _summarize_exception(exc),
                     providers[idx + 1].reference.get("id"),
                 )
                 continue
@@ -303,7 +321,9 @@ async def run_with_failover(
     if last_credit_error is not None:
         return last_credit_error
     if last_exc is not None:
-        raise last_exc
+        if isinstance(last_exc, McpError):
+            raise last_exc
+        raise ProviderError(f"市场数据源连接异常：{_summarize_exception(last_exc)}") from last_exc
     raise ProviderError("所有已启用的市场数据源连接均调用失败")
 
 
@@ -408,7 +428,7 @@ async def run_detail_with_escalation(
                     product_id,
                     operation,
                     provider.reference.get("id"),
-                    exc,
+                    _summarize_exception(exc),
                 )
                 continue
 
@@ -447,7 +467,9 @@ async def run_detail_with_escalation(
     if last_credit_error is not None:
         return last_credit_error
     if last_exc is not None:
-        raise last_exc
+        if isinstance(last_exc, McpError):
+            raise last_exc
+        raise ProviderError(f"市场数据源连接异常：{_summarize_exception(last_exc)}") from last_exc
     raise ProviderError("所有已启用的市场数据源连接均未能采集该商品详情")
 
 

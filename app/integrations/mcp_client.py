@@ -170,6 +170,41 @@ def _iter_exception_chain(exc: BaseException | None) -> list[BaseException]:
     return chain
 
 
+def _leaf_exceptions(exc: BaseException | None) -> list[BaseException]:
+    """展开 BaseExceptionGroup 的叶子异常（不沿 __context__ 追溯，用于区分真实任务取消与内部子任务故障）。"""
+    if exc is None:
+        return []
+    leaves: list[BaseException] = []
+    stack: list[BaseException] = [exc]
+    visited: set[int] = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        if isinstance(current, BaseExceptionGroup):
+            for child in reversed(current.exceptions):
+                stack.append(child)
+        else:
+            leaves.append(current)
+    return leaves
+
+
+def _is_pure_cancellation(exc: BaseException) -> bool:
+    """仅当异常本身为 CancelledError，或 ExceptionGroup 的全部叶子异常均为 CancelledError 时判定为外部取消。
+
+    anyio TaskGroup 在后台网络任务抛出 httpx.ConnectError 等真实异常时，会先取消内部协程再抛出
+    __context__ 为 CancelledError 的 ExceptionGroup；这类情况包含真实网络故障，不应被当作外部取消放行。
+    """
+    if isinstance(exc, asyncio.CancelledError):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        leaves = _leaf_exceptions(exc)
+        return bool(leaves) and all(isinstance(leaf, asyncio.CancelledError) for leaf in leaves)
+    return False
+
+
 def _contains_cancelled_error(exc: BaseException) -> bool:
     return any(isinstance(item, asyncio.CancelledError) for item in _iter_exception_chain(exc))
 
@@ -429,7 +464,7 @@ class McpClient:
                                         yield session
                             return
                     except BaseException as exc:
-                        if isinstance(exc, (KeyboardInterrupt, SystemExit)) or _contains_cancelled_error(exc):
+                        if isinstance(exc, (KeyboardInterrupt, SystemExit)) or _is_pure_cancellation(exc):
                             raise
                         if (
                             state["yielded"]
@@ -445,9 +480,7 @@ class McpClient:
         except BaseException as exc:
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
-            if _contains_cancelled_error(exc) and not any(
-                isinstance(item, TimeoutError) for item in _iter_exception_chain(exc)
-            ):
+            if _is_pure_cancellation(exc):
                 raise
             raise _build_mcp_error(
                 exc,

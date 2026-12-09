@@ -108,6 +108,27 @@ class PermissionsTests(unittest.IsolatedAsyncioTestCase):
                     completed = db.scalars(select(Approval).where(Approval.status == "consumed")).one()
                     self.assertEqual(completed.execution, "finished")
 
+    async def test_dataset_bundle_limit_and_single_use(self):
+        with permission_turn(self.sessions, "alice", "actor-chat"):
+            async with asyncio.timeout(10) as timer:
+                client = CheckedSession(self.raw, self.conn, timer)
+                task = asyncio.create_task(client.call_tool("call-actor", {"actorId": "review-scraper"}))
+                self.decide(await self.wait_request(), "once_allow")
+                await task
+                task = asyncio.create_task(client.call_tool("get-dataset-items", {"datasetId": "ds1", "limit": 51}))
+                self.decide(await self.wait_request(), "once_deny")
+                with self.assertRaises(PermissionDenied):
+                    await task
+                self.assertEqual(self.raw.call_tool.await_count, 1)
+                args = {"datasetId": "ds1", "limit": 50}
+                await client.call_tool("get-dataset-items", args)
+                self.assertEqual(self.raw.call_tool.await_count, 2)
+                task = asyncio.create_task(client.call_tool("get-dataset-items", args))
+                self.decide(await self.wait_request(), "once_deny")
+                with self.assertRaises(PermissionDenied):
+                    await task
+                self.assertEqual(self.raw.call_tool.await_count, 2)
+
     async def test_draft_is_metadata_only_and_definition_change_revokes_allow(self):
         @asynccontextmanager
         async def session():

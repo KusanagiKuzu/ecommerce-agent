@@ -5,11 +5,13 @@ import json
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app.agents.chat_graph import ChatGraph
+from app.agents.orchestrator_graph import OrchestratorGraph
 from app.agents.mcp_tools import (
     MAX_TOOL_RESULT,
     PRODUCT_DETAIL_SCHEMA,
@@ -19,7 +21,7 @@ from app.agents.mcp_tools import (
     execute_chat_tool,
     load_chat_tools,
 )
-from app.db.models import Base, McpConnection
+from app.db.models import Base, DailyReport, McpConnection
 from app.db.session import build_session_factory, ensure_database_schema
 from app.integrations.kleardata import _MCP_TOOLS_CACHE
 from app.integrations.mcp_client import McpError
@@ -509,6 +511,35 @@ class TestAgentUniversalMcp(unittest.TestCase):
                     )
                 )
         self.assertIn("Free plan allows 5 runs", str(ctx.exception))
+
+    def test_external_market_question_does_not_inject_unrelated_local_daily_report(self):
+        """问「各个平台哪种手机卖的好」时应标记为 external，不把无关的本地加湿器/风扇日报塞进 sources 误导模型。"""
+        with self.sessions.begin() as db:
+            db.add(
+                DailyReport(
+                    day=date(2026, 12, 7),
+                    data={
+                        "summary": {"units": 293, "sales": 36307.0},
+                        "alerts": [{"sku": "无雾静音加湿器", "reason": "库存不足"}],
+                        "metrics": [{"sku": "无雾静音加湿器", "units": 85}],
+                    },
+                )
+            )
+
+        graph = ChatGraph(self.sessions, _StubLLM([]))
+        orch = OrchestratorGraph(chat_graph=graph, sessions=self.sessions, llm=_StubLLM([]))
+
+        ext_state = orch._new_state({"message": "你帮我看一下各个平台哪种手机卖的好"})
+        self.assertEqual(ext_state["data_source"], "external")
+        self.assertFalse(ext_state["local_only"])
+        gathered_ext = graph.gather(ext_state)
+        self.assertEqual(gathered_ext["sources"], [])
+
+        # 而真正问本店经营情况时，仍正常加载本地运营日报
+        local_state = orch._new_state({"message": "帮我看一下本店最近的经营日报和库存预警"})
+        self.assertTrue(local_state["use_local_tools"])
+        gathered_local = graph.gather(local_state)
+        self.assertTrue(any("日报" in str(s.get("ref", "")) for s in gathered_local["sources"]))
 
 
 if __name__ == "__main__":

@@ -49,6 +49,7 @@ CHAT_PROMPT = (
     "- 当通过 product_to_category 反推或模糊匹配得到候选类目且用户确认后，调用 confirm_category_alias 固化口语词到平台标准类目的同义词映射。\n"
     "- 当用户想把一个大品牌或大品类拆成旗下具体子系列/小产品（如把「联想笔记本」拆成「小新 / 拯救者 / YOGA」，或把「便携风扇」拆成「挂脖 / 手持 / 桌面」）看销量与价格时：先核对品牌或类目名，再用 query_metrics 传 group_by=['product_id', 'title']、metrics=['units', 'gmv', 'asp']、limit=10 拉取头部热销单品（含商品标题、销量、销售额、均价），然后根据商品标题自动归类汇总成各子系列/小产品的销量与均价对比。\n"
     "- 综合全面查商品：当用户想全面了解某个产品/品牌时，可按需组合调用多种工具：先确认类目/品牌，再用 query_metrics 看销量/销售额/均价及拆解热销子系列（group_by=['product_id', 'title']），结合 search_products 查在售款式与标价、search_social_content 看小红书/抖音真实口碑痛点，必要时按商品 ID 调 product_detail 和 product_reviews 看具体规格与买家评价。\n"
+    "- 当用户询问外部平台市场行情、哪个品类/哪款商品卖得好时，直接调用已启用的外部 MCP 工具查询真实平台数据，绝不要拿无关的本地店铺日报商品充数或转移话题。\n"
     "- 严禁在回复中提及系统积分、额度、费用或计费字段。"
 )
 
@@ -431,13 +432,19 @@ class ChatGraph:
         _check_cancelled(state.get("cancel_event"))
         if state.get("data_source") == "external" or self.sessions is None:
             return {"sources": []}
+        include_daily_report = bool(
+            state.get("date")
+            or state.get("local_only")
+            or state.get("use_local_tools")
+            or state.get("data_source") == "local"
+        )
         with self.sessions() as db:
             sources = [] if state.get("skill") else retrieve(db, state["message"])
             day = state.get("date")
-            query = select(DailyReport).order_by(DailyReport.day.desc()).limit(1)
-            report = None if state.get("skill") and not day else db.scalar(
-                query.where(DailyReport.day == day) if day else query
-            )
+            report = None
+            if include_daily_report and not (state.get("skill") and not day):
+                query = select(DailyReport).order_by(DailyReport.day.desc()).limit(1)
+                report = db.scalar(query.where(DailyReport.day == day) if day else query)
             if report and report.data:
                 sources.append(
                     {

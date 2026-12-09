@@ -813,6 +813,7 @@ class OrchestratorGraph:
             "final_answer": "",
             "errors": [],
             "research_context": workflow.get("research", {}),
+            "data_source": source or ("external" if (external and not internal and not context.get("date")) else None),
             "local_only": bool(local and not external),
             "use_local_tools": bool(local),
             "quote_only": _has(message, "先估价", "付费调用前", "付费前", "征得我确认", "报价后确认"),

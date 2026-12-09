@@ -46,7 +46,9 @@ def match(message: str, items: list[dict]) -> dict | None:
         if not (item["enabled"] and item["auto_select"]):
             continue
         terms = [item["display_name"], item["name"], item["role"], *item["triggers"], *item["examples"]]
-        terms += re.split(r"[，。；、,;]", item["description"])
+        # Keep enumerations intact. Isolated nouns such as 卖点 in a competitor
+        # description must not outweigh an explicit request to extract selling points.
+        terms += re.split(r"[，。；,;]", item["description"])
         hits = [t for term in terms if len(t := normalize(term)) >= 2 and t in text]
         pattern = _INTENTS.get(item["name"]) if item["origin"] == "builtin" else None
         if hits or (pattern and re.search(pattern, text)):

@@ -11,9 +11,11 @@ from unittest.mock import AsyncMock, patch
 
 from app.agents.chat_graph import ChatGraph
 from app.agents.mcp_tools import (
+    MAX_TOOL_RESULT,
     PRODUCT_DETAIL_SCHEMA,
     PRODUCT_SEARCH_SCHEMA,
     ChatTool,
+    _serialize_tool_payload,
     execute_chat_tool,
     load_chat_tools,
 )
@@ -418,6 +420,95 @@ class TestAgentUniversalMcp(unittest.TestCase):
             )
             self.assertTrue(ev2)
             self.assertIn("1688 源头工厂洗衣液", txt2)
+
+    def test_generic_compaction_preserves_all_ten_heavy_items(self):
+        """多条超长记录（每条自带几千字 skus/attributes）先通用瘦身，10 条商品全部完整保留，不再被砍成 1 条。"""
+        heavy_items = [
+            {
+                "product_id": str(10000 + i),
+                "title": f"品牌{i} 香氛洗衣液 3kg 家庭装",
+                "price": f"{29 + i}.90",
+                "sales": 10000 * (i + 1),
+                "sales_signal": "10万+",
+                "shop_name": f"品牌{i}官方旗舰店",
+                "skus": [{"skuId": f"s{i}_{j}", "props": "超长规格描述" * 25} for j in range(15)],
+                "attributes": [{"name": f"属性{j}", "value": "超长属性值" * 20} for j in range(15)],
+            }
+            for i in range(10)
+        ]
+        raw_payload = {"state": "finished", "results": heavy_items}
+        self.assertGreater(len(json.dumps(raw_payload, ensure_ascii=False)), MAX_TOOL_RESULT * 4)
+
+        serialized = _serialize_tool_payload(raw_payload, MAX_TOOL_RESULT)
+        self.assertLessEqual(len(serialized), MAX_TOOL_RESULT)
+        parsed = json.loads(serialized)
+        self.assertEqual(len(parsed["results"]), 10)
+        self.assertEqual(parsed["results"][9]["title"], "品牌9 香氛洗衣液 3kg 家庭装")
+        self.assertEqual(parsed["results"][9]["sales_signal"], "10万+")
+
+    def test_generic_error_only_items_triggers_failover_and_surfaces_reason(self):
+        """任意 MCP 返回仅含错误对象的列表（如 free_tier_exhausted）应被识别为失败并透传真实报错，而非当作正常商品。"""
+        with self.sessions.begin() as db:
+            c1 = McpConnection(
+                name="mcp-exhausted",
+                transport="streamable_http",
+                endpoint="https://mcp-a.example.com/",
+                enabled=True,
+                priority=10,
+                market_source=False,
+                revision="rev-1",
+            )
+            db.add(c1)
+            db.flush()
+            c1_id = c1.id
+
+        tools_a = [
+            _tool("get-dataset-items", {"datasetId": {"type": "string"}}, read_only=True),
+            _tool("zen-studio--taobao-search-scraper", {"keyword": {"type": "string"}}, read_only=False),
+        ]
+
+        @asynccontextmanager
+        async def fake_session(client_self, timeout=None):
+            async def handler(name, args):
+                if name == "zen-studio--taobao-search-scraper":
+                    return _call_result({"defaultDatasetId": "ds-err"})
+                if name == "get-dataset-items":
+                    return _call_result(
+                        {
+                            "items": [
+                                {
+                                    "error": "free_tier_exhausted",
+                                    "message": "Free plan allows 5 runs. You have used all 5.",
+                                }
+                            ]
+                        }
+                    )
+                raise AssertionError(f"Unexpected call {name}")
+
+            yield _FakeSession(tools_a, handler)
+
+        search_tool = ChatTool(
+            connection_id=c1_id,
+            revision="rev-1",
+            source="mcp-exhausted",
+            name="run",
+            description="search",
+            schema=PRODUCT_SEARCH_SCHEMA,
+            market_query=True,
+            operation="search_products",
+        )
+
+        with patch("app.integrations.mcp_client.McpClient.session", new=fake_session):
+            with self.assertRaises(McpError) as ctx:
+                asyncio.run(
+                    execute_chat_tool(
+                        self.sessions,
+                        search_tool,
+                        json.dumps({"dataset": "taobao", "query": "洗衣液"}, ensure_ascii=False),
+                        request_key="req-err-item",
+                    )
+                )
+        self.assertIn("Free plan allows 5 runs", str(ctx.exception))
 
 
 if __name__ == "__main__":

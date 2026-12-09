@@ -971,6 +971,27 @@ def _normalize_detail_item(raw: dict[str, Any], platform: str, item_id: str) -> 
     return out
 
 
+def _extract_error_from_items(items: list[dict[str, Any]]) -> tuple[str, str] | None:
+    """通用错误条目识别：若任意 MCP 返回的列表全部是错误对象（无业务字段），提取 (code, message)。"""
+    if not items:
+        return None
+    business_keys = ("title", "name", "price", "content", "text", "product_id", "item_id", "sku_id", "url")
+    for row in items:
+        if not isinstance(row, dict) or not row.get("error"):
+            return None
+        if any(row.get(k) not in (None, "", [], {}) for k in business_keys):
+            return None
+    first = items[0]
+    raw_err = first.get("error")
+    if isinstance(raw_err, dict):
+        code = str(raw_err.get("code") or "mcp_tool_error").strip()
+        msg = str(raw_err.get("message") or first.get("message") or code).strip()
+    else:
+        code = str(raw_err or "mcp_tool_error").strip()
+        msg = str(first.get("message") or code).strip()
+    return code, msg
+
+
 def _normalize_search_item(raw: dict[str, Any], platform: str) -> dict[str, Any]:
     out = dict(raw)
     pid = _pick(raw, "product_id", "item_id", "sku_id", "productId", "itemId", "skuId", "id")
@@ -986,6 +1007,18 @@ def _normalize_search_item(raw: dict[str, Any], platform: str) -> dict[str, Any]
         price = _pick(price, "amount", "value", "price")
     if price is not None and out.get("price") is None:
         out["price"] = price
+    orig_price = _pick(raw, "originalPrice", "original_price", "priceFromSearch", "marketPrice")
+    if orig_price is not None and out.get("original_price") is None:
+        out["original_price"] = orig_price
+    sales = _pick(raw, "sales", "totalSold", "monthlySales", "salesCount", "soldCount")
+    if sales is not None and out.get("sales") is None:
+        out["sales"] = sales
+    sales_signal = _pick(raw, "salesSignal", "sales_signal", "dealCnt", "realSales")
+    if sales_signal is not None and not out.get("sales_signal"):
+        out["sales_signal"] = sales_signal
+    brand = _pick(raw, "brand", "brandName", "brand_name")
+    if brand and not out.get("brand"):
+        out["brand"] = brand
     shop = _pick(raw, "shop_name", "shopName", "sellerName", "shop", "storeName")
     if isinstance(shop, dict):
         shop = _pick(shop, "name", "shopName", "title")
@@ -1141,6 +1174,16 @@ async def execute_adapted_operation(
             "state": "finished",
             "completion": {"kind": "empty", "reason": "未返回有效条目"},
             "results": [],
+            "meta": {"adapter": "mcp_generic", "tool": tool_name, "source": source_name},
+        }
+
+    err_item = _extract_error_from_items(items)
+    if err_item is not None:
+        err_code, err_msg = err_item
+        return {
+            "state": "finished",
+            "completion": {"kind": "failed", "reason": err_msg},
+            "error": {"code": err_code, "message": err_msg},
             "meta": {"adapter": "mcp_generic", "tool": tool_name, "source": source_name},
         }
 

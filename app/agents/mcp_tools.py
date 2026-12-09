@@ -42,6 +42,7 @@ from app.integrations.kleardata import (
     supports_market_tools,
 )
 from app.integrations.mcp_adapter import (
+    _extract_error_from_items,
     fetch_apify_items_if_needed,
     infer_operation_from_tool_call,
     is_remote_tool_safe_for_chat,
@@ -51,6 +52,7 @@ from app.integrations.mcp_client import (
     McpError,
     create_mcp_http_client,
     ensure_stdio_tool_allowed,
+    get_mcp_read_timeout,
     is_stdio_tool_allowed,
     listed_tools,
     market_connections,
@@ -1045,14 +1047,71 @@ def tool_arguments(schema: dict, arguments: str | dict) -> dict[str, Any]:
     return values
 
 
+_HEAVY_NESTED_KEYS = frozenset(
+    {
+        "skus",
+        "variants",
+        "attributes",
+        "specs",
+        "specifications",
+        "props",
+        "images",
+        "main_imgs",
+        "item_imgs",
+        "gallery",
+        "imageUrls",
+        "image_urls",
+        "source_data",
+        "extended_data",
+        "raw",
+        "html",
+        "descriptionHtml",
+        "detailHtml",
+        "categoryCrumbs",
+        "reviews",
+        "comments",
+    }
+)
+
+
+def _compact_list_entry(item: Any) -> Any:
+    """对多条列表中的单条超长记录做通用瘦身：优先剥离体积庞大的嵌套明细，完整保留全部标量与核心业务字段。"""
+    if not isinstance(item, dict):
+        return item
+    compacted: dict[str, Any] = {}
+    for k, v in item.items():
+        if v in (None, "", [], {}):
+            continue
+        if k in _HEAVY_NESTED_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            raw_v = json.dumps(v, ensure_ascii=False, default=str)
+            if len(raw_v) > 260:
+                continue
+        elif isinstance(v, str) and len(v) > 360:
+            v = v[:360] + "…"
+        compacted[k] = v
+    return compacted or item
+
+
 def _serialize_tool_payload(data: Any, max_len: int) -> str:
-    """将工具返回序列化为 JSON；超长时优先按列表条数裁剪以保持合法 JSON 及 cache_hit/credits_used 元信息。"""
+    """将工具返回序列化为 JSON；超长时先通用瘦身每条记录的冗长嵌套明细以保住全部条数，仍超长时再按条数裁剪。"""
     payload = json.dumps(data, ensure_ascii=False, default=str)
     if len(payload) <= max_len:
         return payload
     if isinstance(data, dict):
         trimmed = dict(data)
-        for key in ("results", "items", "data", "rows", "result_pages", "values", "matches"):
+        list_keys = ("results", "items", "data", "rows", "result_pages", "values", "matches")
+        # 第一步：不丢任何条目，先对多条列表中的超长嵌套字段做通用瘦身
+        for key in list_keys:
+            val = trimmed.get(key)
+            if isinstance(val, list) and len(val) > 1:
+                trimmed[key] = [_compact_list_entry(entry) for entry in val]
+        candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+        if len(candidate) <= max_len:
+            return candidate
+        # 第二步：若瘦身后仍超长，再按条数逐步缩减并标记 total_count
+        for key in list_keys:
             val = trimmed.get(key)
             if isinstance(val, list) and len(val) > 1:
                 keep = len(val)
@@ -1113,7 +1172,7 @@ async def execute_chat_tool(
             ds = str(inputs.get("dataset") or "").strip().lower()
             if ds == "taobao":
                 operation = "commerce.taobao.product.search"
-                inputs = {"keyword": str(inputs["query"]).strip(), "tmall": False, "limit": safe_limit}
+                inputs = {"keyword": str(inputs["query"]).strip(), "tmall": False}
             else:
                 inputs["dataset"] = ds
                 inputs["limit"] = safe_limit
@@ -1566,7 +1625,7 @@ async def execute_chat_tool(
         mapping = tool.mapping or {}
         names = mapping.get("argument_map") or {}
         call_args = {names.get(key, key): value for key, value in values.items()}
-        timeout_sec = mapping.get("timeout") or 30
+        timeout_sec = mapping.get("timeout") or get_mcp_read_timeout()
         candidates = [connection, *backup_connections]
         data = None
         last_exc: Exception | None = None
@@ -1594,6 +1653,10 @@ async def execute_chat_tool(
                         last_exc = McpError(apify_err)
                         continue
                     if apify_items:
+                        err_item = _extract_error_from_items(apify_items)
+                        if err_item is not None:
+                            last_exc = McpError(err_item[1])
+                            continue
                         cand_data = {"items": apify_items, "meta": {"tool": tool.name, "source": cand.name}}
                     else:
                         cand_data = parsed_obj or [

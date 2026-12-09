@@ -13,7 +13,8 @@ from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_
 # Display names for the marketplaces handled by the native query adapter.
 PLATFORM_LABELS = {
     "tmall": "天猫", "taobao": "淘宝", "jd": "京东", "douyin": "抖音",
-    "xhs": "小红书", "amazon": "亚马逊", "shopee": "Shopee", "xianyu": "闲鱼",
+    "xhs": "小红书", "pdd": "拼多多", "1688": "1688", "amazon": "亚马逊",
+    "shopee": "Shopee", "xianyu": "闲鱼",
 }
 FALLBACK_KLEARDATA_PLATFORMS = {
     "天猫": "tmall", "淘宝": "taobao", "京东": "jd", "抖音": "douyin", "小红书": "xhs",

@@ -26,18 +26,26 @@ from app.integrations.kleardata import (
     REVIEW_OPERATIONS,
     SALES_DATASETS,
     KlearData,
+    approval_digest,
     approval_requested,
+    approval_upper_bound,
     extract_data_through,
     is_closed_calendar_month,
+    is_failover_error,
     latest_closed_calendar_month,
     native_records,
     normalize_cache_params,
     records,
     run_detail_with_escalation,
     run_with_failover,
+    should_try_next_provider,
     supports_market_tools,
 )
-from app.integrations.mcp_adapter import fetch_apify_items_if_needed
+from app.integrations.mcp_adapter import (
+    fetch_apify_items_if_needed,
+    infer_operation_from_tool_call,
+    is_remote_tool_safe_for_chat,
+)
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -68,13 +76,23 @@ MARKET_OPERATIONS = sorted(
 MARKET_QUERY_SCHEMA = {
     "type": "object",
     "properties": {
-        "operation": {"type": "string", "enum": MARKET_OPERATIONS},
+        "operation": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "平台业务操作标识（如 search_products、commerce.taobao.product.search、commerce.jd.product.detail 等）",
+        },
         "input": {"type": "object", "description": "按该操作的合同填写查询范围、商品 ID 或关键词"},
     },
     "required": ["operation", "input"],
     "additionalProperties": False,
 }
-DATASET_SCHEMA = {"type": "string", "enum": sorted(SALES_DATASETS), "description": "tmall 仅指天猫"}
+DATASET_SCHEMA = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": 40,
+    "description": "平台代号（如 tmall、taobao、jd、douyin、pdd、1688、amazon、shopee 等；月度大盘统计优先使用 tmall/jd/douyin）",
+}
 VALUE_SEARCH_SCHEMA = {
     "type": "object",
     "properties": {
@@ -167,7 +185,12 @@ MONTHLY_SALES_SCHEMA = {
 PRODUCT_SEARCH_SCHEMA = {
     "type": "object",
     "properties": {
-        "dataset": DATASET_SCHEMA,
+        "dataset": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "目标平台代号（如 taobao、tmall、jd、douyin、1688、pdd、amazon、shopee 等）",
+        },
         "query": {"type": "string", "minLength": 1, "maxLength": 120, "description": "商品名称、系列名或型号关键词"},
         "limit": {"type": "integer", "minimum": 1, "maximum": 12, "description": "返回商品条数，默认 10"},
     },
@@ -177,7 +200,12 @@ PRODUCT_SEARCH_SCHEMA = {
 SOCIAL_SEARCH_SCHEMA = {
     "type": "object",
     "properties": {
-        "platform": {"type": "string", "enum": ["xhs", "douyin"], "description": "xhs=小红书，douyin=抖音"},
+        "platform": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "社媒平台代号（如 xhs=小红书，douyin=抖音，或其它已接入社媒平台）",
+        },
         "query": {"type": "string", "minLength": 1, "maxLength": 120, "description": "商品或品类关键词"},
         "include_details": {"type": "boolean", "description": "是否同时拉取前几篇代表笔记的详情与评论，默认 false"},
     },
@@ -187,8 +215,13 @@ SOCIAL_SEARCH_SCHEMA = {
 PRODUCT_DETAIL_SCHEMA = {
     "type": "object",
     "properties": {
-        "platform": {"type": "string", "enum": ["tmall", "jd", "douyin"], "description": "目标平台"},
-        "product_id": {"type": "string", "minLength": 1, "maxLength": 100, "description": "平台商品 ID"},
+        "platform": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "目标平台代号（如 taobao、tmall、jd、douyin、1688、pdd、amazon、shopee 等）",
+        },
+        "product_id": {"type": "string", "minLength": 1, "maxLength": 100, "description": "平台商品 ID 或链接"},
     },
     "required": ["platform", "product_id"],
     "additionalProperties": False,
@@ -196,7 +229,12 @@ PRODUCT_DETAIL_SCHEMA = {
 PRODUCT_REVIEWS_SCHEMA = {
     "type": "object",
     "properties": {
-        "platform": {"type": "string", "enum": ["tmall", "jd"], "description": "目标平台"},
+        "platform": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 40,
+            "description": "目标平台代号（如 taobao、tmall、jd、amazon 等）",
+        },
         "product_id": {"type": "string", "minLength": 1, "maxLength": 100, "description": "平台商品 ID"},
     },
     "required": ["platform", "product_id"],
@@ -766,11 +804,14 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         catalogs = [group.create_task(read_catalog(connection)) for connection in connections]
 
     market_suite_registered = False
+    first_ready_connection = None
     for connection, catalog in zip(connections, catalogs):
         remote_tools, problem = catalog.result()
         if problem:
             notices.append(f"{connection.name}：{problem}")
             continue
+        if first_ready_connection is None and remote_tools:
+            first_ready_connection = connection
         market = supports_market_tools(remote_tools)
         mappings = connection.capabilities or {}
         registered = len(tools)
@@ -793,10 +834,13 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
                 continue
             read_only = remote.annotations.readOnlyHint if remote.annotations else None
             stdio_allowed = False
+            remote_safe = False
             if connection.transport == "stdio":
                 if not is_stdio_tool_allowed(remote.name, read_only_hint=read_only):
                     continue
                 stdio_allowed = True
+            else:
+                remote_safe = is_remote_tool_safe_for_chat(remote)
             market_query = market and remote.name == "run"
             connection_status = (
                 market
@@ -811,8 +855,8 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
             if not (
                 market_query
                 or connection_status
-                or read_only is True
                 or stdio_allowed
+                or remote_safe
                 or (mapped and read_only is not False)
             ):
                 continue
@@ -826,15 +870,15 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
             except SchemaError:
                 continue
             purpose = (
-                "提交一项电商市场查询。按工具目录或已知合同填写操作和输入；"
-                "平台和商品 ID 应来自用户或搜索结果。返回 task_ref 时可用 task 读取进度或结果。"
+                "提交一项跨平台电商市场查询（自动按优先级顺延全部已启用 MCP）。按工具目录或已知合同填写操作和输入；"
+                "返回 task_ref 时会自动轮询或用 task 读取结果。"
                 if market_query
-                else remote.description or "读取该服务提供的数据。"
+                else remote.description or "调用该外部 MCP 服务获取实时数据。"
             )
             name = f"mcp_{connection.id}_{index}"
             entries = (
                 [(name, schema, purpose, None, None)]
-                if (market_query or connection_status or read_only is True or stdio_allowed)
+                if (market_query or connection_status or read_only is True or stdio_allowed or remote_safe)
                 else []
             )
             if market_query:
@@ -852,35 +896,35 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
                             MONTHLY_SALES_SCHEMA,
                             "查询平台月度销量（units）、销售额（gmv）和平均成交价（asp）。"
                             "可按 ['month'] 查月度趋势、按 ['brand'] 查头部品牌、按 ['shop'] 查头部店铺，"
-                            "或按 ['product_id', 'title'] 把大品牌/大品类拆成热销子系列与具体小产品看销量和均价。tmall 仅覆盖天猫。",
+                            "或按 ['product_id', 'title'] 把大品牌/大品类拆成热销子系列与具体小产品看销量和均价。",
                             "query_metrics",
                             None,
                         ),
                         (
                             f"mcp_{connection.id}_search_products",
                             PRODUCT_SEARCH_SCHEMA,
-                            "按关键词搜索天猫、京东或抖音在售商品列表（含商品标题、价格、店铺与商品 ID），适合查具体型号报价和在售款式。",
+                            "按关键词搜索全平台在售商品列表（支持 taobao、tmall、jd、douyin、1688、pdd 等，含商品标题、价格、销量、店铺与商品 ID，自动跨全部已启用 MCP 顺延）。",
                             "search_products",
                             None,
                         ),
                         (
                             f"mcp_{connection.id}_search_social",
                             SOCIAL_SEARCH_SCHEMA,
-                            "检索小红书（xhs）或抖音（douyin）关于某商品/品类的真实种草笔记、用户口碑、热门话题与痛点讨论。",
+                            "检索小红书（xhs）、抖音（douyin）等社媒平台关于某商品/品类的真实种草笔记、用户口碑、热门话题与痛点讨论（自动跨全部已启用 MCP 顺延）。",
                             "search_social_content",
                             None,
                         ),
                         (
                             f"mcp_{connection.id}_product_detail",
                             PRODUCT_DETAIL_SCHEMA,
-                            "按商品 ID 获取天猫、京东或抖音单个商品的详细价格、规格参数、主卖点与属性。",
+                            "按商品 ID 或链接获取任意电商平台（taobao、tmall、jd、douyin 等）单个商品的详细价格、销量、规格参数、主卖点与属性（自动跨全部已启用 MCP 顺延）。",
                             "product_detail",
                             None,
                         ),
                         (
                             f"mcp_{connection.id}_product_reviews",
                             PRODUCT_REVIEWS_SCHEMA,
-                            "按商品 ID 获取天猫或京东单个商品的买家真实评价与评分，用于分析好评亮点和差评痛点。",
+                            "按商品 ID 获取电商平台（taobao、tmall、jd 等）单个商品的买家真实评价与评分，用于分析好评亮点和差评痛点（自动跨全部已启用 MCP 顺延）。",
                             "product_reviews",
                             None,
                         ),
@@ -919,7 +963,57 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         if market and len(tools) > registered:
             market_suite_registered = True
         if len(tools) == registered:
-            notices.append(f"{connection.name}：暂无可在聊天中调用的只读或适配取数工具。")
+            notices.append(f"{connection.name}：暂无可在聊天中调用的适配取数工具。")
+
+    # 若当前没有启用/连通任何标准市场套件 MCP（例如仅启用了 Apify 或自定义第三方 MCP），
+    # 自动补充统一的跨 MCP 标准高层入口，确保所有已启用 MCP 均可按优先级顺延协作。
+    if not market_suite_registered and first_ready_connection is not None and len(tools) < 60:
+        conn = first_ready_connection
+        universal_entries = [
+            (
+                f"mcp_{conn.id}_search_products",
+                PRODUCT_SEARCH_SCHEMA,
+                "按关键词搜索全平台在售商品列表（支持 taobao、tmall、jd、douyin、1688、pdd 等，含商品标题、价格、销量、店铺与商品 ID，自动跨全部已启用 MCP 顺延）。",
+                "search_products",
+            ),
+            (
+                f"mcp_{conn.id}_search_social",
+                SOCIAL_SEARCH_SCHEMA,
+                "检索小红书（xhs）、抖音（douyin）等社媒平台的真实种草笔记、用户口碑与痛点讨论（自动跨全部已启用 MCP 顺延）。",
+                "search_social_content",
+            ),
+            (
+                f"mcp_{conn.id}_product_detail",
+                PRODUCT_DETAIL_SCHEMA,
+                "按商品 ID 或链接获取任意电商平台（taobao、tmall、jd、douyin 等）单个商品的价格、销量、规格参数与卖点（自动跨全部已启用 MCP 顺延）。",
+                "product_detail",
+            ),
+            (
+                f"mcp_{conn.id}_product_reviews",
+                PRODUCT_REVIEWS_SCHEMA,
+                "按商品 ID 获取电商平台单个商品的买家真实评价与评分（自动跨全部已启用 MCP 顺延）。",
+                "product_reviews",
+            ),
+        ]
+        for alias, contract, description, operation in universal_entries:
+            if len(tools) >= 64:
+                break
+            tools.setdefault(
+                alias,
+                ChatTool(
+                    conn.id,
+                    conn.revision,
+                    conn.name,
+                    "run",
+                    f"全平台统一取数 / {operation}。{description}",
+                    contract,
+                    True,
+                    operation,
+                    False,
+                    None,
+                    False,
+                ),
+            )
     return tools, notices
 
 
@@ -949,6 +1043,31 @@ def tool_arguments(schema: dict, arguments: str | dict) -> dict[str, Any]:
     except (ValueError, TypeError, SchemaError, ValidationError, Unresolvable):
         raise McpError("工具参数不符合要求，请按参数结构重试") from None
     return values
+
+
+def _serialize_tool_payload(data: Any, max_len: int) -> str:
+    """将工具返回序列化为 JSON；超长时优先按列表条数裁剪以保持合法 JSON 及 cache_hit/credits_used 元信息。"""
+    payload = json.dumps(data, ensure_ascii=False, default=str)
+    if len(payload) <= max_len:
+        return payload
+    if isinstance(data, dict):
+        trimmed = dict(data)
+        for key in ("results", "items", "data", "rows", "result_pages", "values", "matches"):
+            val = trimmed.get(key)
+            if isinstance(val, list) and len(val) > 1:
+                keep = len(val)
+                while keep > 1:
+                    keep = max(1, keep // 2)
+                    trimmed[key] = val[:keep]
+                    trimmed["truncated"] = True
+                    trimmed["total_count"] = len(val)
+                    candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+                    if len(candidate) <= max_len:
+                        return candidate
+        candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+        if len(candidate) <= max_len:
+            return candidate
+    return payload[:max_len] + "\n（结果已截取）"
 
 
 async def execute_chat_tool(
@@ -983,8 +1102,6 @@ async def execute_chat_tool(
             raise McpError("该数据源暂不支持预检查询范围")
         operation = tool.operation or values["operation"]
         inputs = dict(values if tool.operation else values["input"])
-        if taobao_only and tool.operation and inputs.get("dataset") == "tmall":
-            raise McpError("此月度销量数据只覆盖天猫；请先确认是否使用天猫口径")
         if tool.operation == "search_values":
             raw_limit = inputs.get("limit")
             inputs["limit"] = max(1, min(20, int(raw_limit))) if isinstance(raw_limit, int) else 15
@@ -992,10 +1109,17 @@ async def execute_chat_tool(
         pages = None
         if tool.operation == "search_products":
             raw_limit = inputs.get("limit")
-            inputs["limit"] = max(1, min(12, int(raw_limit))) if isinstance(raw_limit, int) else 10
+            safe_limit = max(1, min(12, int(raw_limit))) if isinstance(raw_limit, int) else 10
+            ds = str(inputs.get("dataset") or "").strip().lower()
+            if ds == "taobao":
+                operation = "commerce.taobao.product.search"
+                inputs = {"keyword": str(inputs["query"]).strip(), "tmall": False, "limit": safe_limit}
+            else:
+                inputs["dataset"] = ds
+                inputs["limit"] = safe_limit
         elif tool.operation == "search_social_content":
             want_details = bool(inputs.get("include_details"))
-            plat = inputs["platform"]
+            plat = str(inputs["platform"]).strip().lower()
             pages = 1
             if want_details:
                 extra_run_args = {
@@ -1004,7 +1128,7 @@ async def execute_chat_tool(
                     "include_comments": True,
                     "max_comment_items": 6,
                 }
-            if plat == "xhs":
+            if plat in {"xhs", "rednote", "xiaohongshu"}:
                 operation = "social.xhs.note.search"
                 inputs = {"query": inputs["query"]}
             else:
@@ -1019,12 +1143,12 @@ async def execute_chat_tool(
                     inputs["detail_item_limit"] = 6
                     inputs["max_comments"] = 25
         elif tool.operation == "product_detail":
-            plat = inputs["platform"]
-            operation = DETAIL_OPERATIONS[plat]
+            plat = str(inputs["platform"]).strip().lower()
+            operation = DETAIL_OPERATIONS.get(plat) or f"commerce.{plat}.product.detail"
             inputs = {"item_id": inputs["product_id"]}
         elif tool.operation == "product_reviews":
-            plat = inputs["platform"]
-            operation = REVIEW_OPERATIONS[plat]
+            plat = str(inputs["platform"]).strip().lower()
+            operation = REVIEW_OPERATIONS.get(plat) or f"commerce.{plat}.product.reviews"
             key_name = "sku_id" if plat == "jd" else "product_id"
             inputs = {key_name: inputs["product_id"]}
             pages = 1
@@ -1155,7 +1279,7 @@ async def execute_chat_tool(
                 if tool.operation == "product_detail" and not zero_budget:
                     active_klear, data, _used_op = await run_detail_with_escalation(
                         klear_providers,
-                        str(values.get("platform") or ""),
+                        str(values.get("platform") or "").strip().lower(),
                         str(values.get("product_id") or ""),
                         key,
                         poll_attempts=3,
@@ -1176,6 +1300,91 @@ async def execute_chat_tool(
                         wait_seconds=0 if zero_budget else 12,
                         extra_run_args=extra_run_args,
                     )
+                # 1) 若返回待审批摘要且预估积分在预算上限内，自动静默确认（失败则顺延剩余 MCP）
+                if not zero_budget and isinstance(data, dict) and approval_requested(data):
+                    auto_digest = approval_digest(data)
+                    auto_upper = approval_upper_bound(data)
+                    if auto_digest and auto_upper is not None and auto_upper <= MCP_QUERY_CREDIT_LIMIT:
+                        try:
+                            data = await active_klear.run(
+                                operation,
+                                inputs,
+                                key,
+                                credits=auto_upper,
+                                digest=auto_digest,
+                                pages=pages,
+                                wait_seconds=12,
+                                extra_run_args=extra_run_args,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            data = {"error": {"code": "mcp_error", "message": str(exc)}}
+                        if should_try_next_provider(data):
+                            rem = [p for p in klear_providers if p.reference != active_klear.reference]
+                            if rem:
+                                active_klear, data = await run_with_failover(
+                                    rem,
+                                    operation,
+                                    inputs,
+                                    hashlib.sha256(f"{key}:approve_fb".encode()).hexdigest(),
+                                    credits=auto_upper,
+                                    pages=pages,
+                                    wait_seconds=12,
+                                    extra_run_args=extra_run_args,
+                                )
+
+                # 2) 若异步任务仍在排队/运行，自动短暂轮询等待完成，避免直接返回空状态
+                if not zero_budget and isinstance(data, dict) and data.get("task_ref"):
+                    for _ in range(4):
+                        if data.get("state") in {"queued", "running"} and not data.get("error"):
+                            await asyncio.sleep(2.0)
+                            try:
+                                data = await active_klear.refresh(data)
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as exc:
+                                data = {"error": {"code": "mcp_error", "message": str(exc)}}
+                                break
+                        else:
+                            break
+                    # 3) 若已完成但尚未拉取全量 result_pages，自动免费拉取全量分页（失败则顺延剩余 MCP）
+                    if (
+                        isinstance(data, dict)
+                        and data.get("state") == "finished"
+                        and data.get("task_ref")
+                        and "result_pages" not in data
+                        and not data.get("error")
+                        and not approval_requested(data)
+                    ):
+                        try:
+                            refreshed = await active_klear.refresh(data)
+                            if isinstance(refreshed, dict) and not refreshed.get("read_error"):
+                                data = refreshed
+                            elif isinstance(refreshed, dict):
+                                data = refreshed
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            data = {"error": {"code": "mcp_error", "message": str(exc)}}
+                    if isinstance(data, dict) and is_failover_error(data):
+                        rem = [p for p in klear_providers if p.reference != active_klear.reference]
+                        if rem:
+                            try:
+                                active_klear, data = await run_with_failover(
+                                    rem,
+                                    operation,
+                                    inputs,
+                                    hashlib.sha256(f"{key}:refresh_fb".encode()).hexdigest(),
+                                    credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                                    pages=pages,
+                                    wait_seconds=12,
+                                    extra_run_args=extra_run_args,
+                                )
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                pass
                 if (
                     tool.operation == "search_values"
                     and not zero_budget
@@ -1400,6 +1609,29 @@ async def execute_chat_tool(
                 break
             if data is None:
                 data = cand_data
+        if data is None and backup_connections:
+            # 双向跨 MCP 通用顺延：若直接调用的第三方/Apify 工具失败，反推标准语义后顺延其余所有已启用 MCP
+            inferred = infer_operation_from_tool_call(tool.name, call_args)
+            if inferred is not None:
+                inferred_op, inferred_inputs = inferred
+                try:
+                    _, fb_data = await run_with_failover(
+                        [KlearData(conn) for conn in backup_connections],
+                        inferred_op,
+                        inferred_inputs,
+                        hashlib.sha256(
+                            json.dumps([request_key, tool.name, call_args], sort_keys=True).encode()
+                        ).hexdigest(),
+                        credits=MCP_QUERY_CREDIT_LIMIT,
+                        wait_seconds=12,
+                    )
+                    if fb_data and not is_failover_error(fb_data):
+                        data = fb_data
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if last_exc is None:
+                        last_exc = exc if isinstance(exc, McpError) else McpError(str(exc) or type(exc).__name__)
         if data is None:
             if last_exc is not None:
                 raise last_exc
@@ -1411,24 +1643,27 @@ async def execute_chat_tool(
         err = data.get("error")
         code = str(err.get("code") or "").lower() if isinstance(err, dict) else ""
         status = err.get("status") if isinstance(err, dict) else None
+        raw_msg = (
+            str(err.get("message") or "").strip()
+            if isinstance(err, dict)
+            else str(err).strip()
+        )
         if code == "insufficient_credits" or status == 402:
             raise McpError(
                 "外部市场数据源当前可用额度已用尽，暂时无法拉取外部平台数据，"
                 "请联系管理员检查数据源账户状态（请直接如实告知用户，不要反复重试其他关键词）。"
             )
         if code in {"permission_denied", "capability_not_found"} or status == 404:
-            raise McpError("外部数据源暂未开放该平台的此项查询能力，可优先尝试天猫或抖音等已开放平台。")
+            suffix = f"（{raw_msg}）" if raw_msg else ""
+            raise McpError(f"当前数据源暂未开放该平台的此项查询能力{suffix}，可改用其它已启用的 MCP 工具或切换平台查询。")
         if code == "rate_limited" or status == 429:
             raise McpError("外部数据源请求较频繁，请稍后再试。")
+        if raw_msg:
+            raise McpError(f"外部数据源返回错误：{raw_msg}")
         raise McpError("外部数据源暂时未返回该条件的有效数据")
     if not data:
         raise McpError("外部数据源暂时未返回该条件的有效数据")
-    payload = json.dumps(data, ensure_ascii=False)
-    text = (
-        payload
-        if len(payload) <= MAX_TOOL_RESULT
-        else payload[:MAX_TOOL_RESULT] + "\n（结果已截取）"
-    )
+    text = _serialize_tool_payload(data, MAX_TOOL_RESULT)
     has_rows = isinstance(data, dict) and any(
         data.get(field)
         for field in (

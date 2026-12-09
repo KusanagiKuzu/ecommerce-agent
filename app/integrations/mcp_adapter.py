@@ -25,7 +25,65 @@ _PRODUCT_URL_TEMPLATES = {
     "tmall": "https://detail.tmall.com/item.htm?id={}",
     "taobao": "https://item.taobao.com/item.htm?id={}",
     "douyin": "https://haohuo.jinritemai.com/views/product/item2?id={}",
+    "1688": "https://detail.1688.com/offer/{}.html",
+    "pdd": "https://mobile.yangkeduo.com/goods.html?goods_id={}",
 }
+
+_DESTRUCTIVE_TOOL_EXACT = frozenset(
+    {
+        "cancel",
+        "export",
+        "abort-actor-run",
+        "abort_actor_run",
+        "list_plans",
+        "get_subscription",
+        "get_pricing",
+        "get_usage",
+    }
+)
+_DESTRUCTIVE_TOOL_PREFIXES = (
+    "delete_",
+    "remove_",
+    "drop_",
+    "destroy_",
+    "abort_",
+    "cancel_",
+    "kill_",
+    "terminate_",
+    "purge_",
+    "wipe_",
+)
+
+_PLATFORM_KEYWORDS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "taobao": ("淘宝", ("taobao",)),
+    "tmall": ("天猫", ("tmall", "taobao")),
+    "jd": ("京东", ("jd", "jingdong")),
+    "douyin": ("抖音", ("douyin", "tiktok")),
+    "xhs": ("小红书", ("rednote", "xhs", "xiaohongshu")),
+    "pdd": ("拼多多", ("pdd", "pinduoduo")),
+    "1688": ("1688", ("1688", "alibaba")),
+    "amazon": ("亚马逊", ("amazon", "amzn")),
+    "shopee": ("Shopee", ("shopee",)),
+    "xianyu": ("闲鱼", ("xianyu", "goofish")),
+}
+
+
+def is_remote_tool_safe_for_chat(tool: Any) -> bool:
+    """判断远程 HTTP/SSE MCP 工具是否可暴露给聊天 Agent。
+
+    全平台通用原则：MCP 规范中非只读工具的 destructiveHint 默认即为 True（如所有 Apify Actor 爬虫），
+    因此不能按 readOnlyHint 或默认 destructiveHint 一刀切丢弃数据采集工具，
+    仅屏蔽明确的删除/终止/计费管理类操作。
+    """
+    name = getattr(tool, "name", "") or ""
+    norm = _norm_name(name)
+    if not norm:
+        return False
+    if name.lower() in _DESTRUCTIVE_TOOL_EXACT or norm in _DESTRUCTIVE_TOOL_EXACT:
+        return False
+    if any(norm.startswith(prefix) for prefix in _DESTRUCTIVE_TOOL_PREFIXES):
+        return False
+    return True
 
 
 def _norm_name(name: str) -> str:
@@ -58,38 +116,107 @@ def _filter_by_schema(args: dict[str, Any], props: dict[str, Any]) -> dict[str, 
 
 
 def infer_platforms_from_tools(tools: list[Any]) -> dict[str, str]:
-    """从非 KlearData MCP 工具名称推断其可支持的国内电商/社媒平台。"""
+    """从任意非 KlearData MCP 工具名称与 Schema 推断其可支持的平台（全平台通用）。"""
     found: dict[str, str] = {}
+    label_by_code = {code: label for code, (label, _) in _PLATFORM_KEYWORDS.items()}
     for tool in tools or []:
         norm = _norm_name(getattr(tool, "name", ""))
         if not norm:
             continue
-        if "taobao" in norm or "tmall" in norm:
-            found.setdefault("淘宝", "taobao")
-            found.setdefault("天猫", "tmall")
-        if re.search(r"(^|_)jd(_|$)", norm):
-            found.setdefault("京东", "jd")
-        if "rednote" in norm or re.search(r"(^|_)xhs(_|$)", norm) or "xiaohongshu" in norm:
-            found.setdefault("小红书", "xhs")
-        if "douyin" in norm:
-            found.setdefault("抖音", "douyin")
-        if norm in {"product_detail", "search_products", "product_reviews"}:
-            # 通用电商工具按 schema 中的 platform/dataset 枚举进一步推断
-            props = _tool_props(tool)
-            for key in ("platform", "dataset", "marketplace"):
-                spec = props.get(key)
-                if isinstance(spec, dict) and isinstance(spec.get("enum"), list):
-                    labels = {
-                        "taobao": "淘宝",
-                        "tmall": "天猫",
-                        "jd": "京东",
-                        "douyin": "抖音",
-                        "xhs": "小红书",
-                    }
-                    for val in spec["enum"]:
-                        if isinstance(val, str) and val.lower() in labels:
-                            found.setdefault(labels[val.lower()], val.lower())
+        tokens = set(norm.split("_"))
+        for code, (label, aliases) in _PLATFORM_KEYWORDS.items():
+            if any(
+                (alias in tokens) if len(alias) <= 3 else (alias in norm)
+                for alias in aliases
+            ):
+                found.setdefault(label, code)
+        props = _tool_props(tool)
+        for key in ("platform", "dataset", "marketplace", "site"):
+            spec = props.get(key)
+            if isinstance(spec, dict) and isinstance(spec.get("enum"), list):
+                for val in spec["enum"]:
+                    if isinstance(val, str) and val.strip():
+                        low = val.strip().lower()
+                        found.setdefault(label_by_code.get(low, val.strip()), low)
     return found
+
+
+def infer_operation_from_tool_call(
+    tool_name: str, arguments: dict[str, Any]
+) -> tuple[str, dict[str, Any]] | None:
+    """将直接调用的第三方/Apify 工具反推为标准业务 (operation, inputs)，支持双向跨 MCP 顺延。"""
+    norm = _norm_name(tool_name)
+    args = arguments if isinstance(arguments, dict) else {}
+
+    def _first_str(*keys: str) -> str:
+        for k in keys:
+            v = args.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+            if isinstance(v, list) and v:
+                first = v[0]
+                if isinstance(first, str) and first.strip():
+                    return first.strip()
+        return ""
+
+    def _extract_id(raw: str) -> str:
+        if not raw:
+            return ""
+        m = re.search(r"[?&](?:id|product_id|goods_id)=(\d+)", raw)
+        if m:
+            return m.group(1)
+        m = re.search(r"/(\d{5,})(?:\.html)?", raw)
+        if m:
+            return m.group(1)
+        return raw
+
+    if ("taobao" in norm or "tmall" in norm) and "detail" in norm:
+        item_id = _extract_id(_first_str("items", "urls", "startUrls", "url", "item_id", "product_id"))
+        if item_id:
+            if args.get("fetchReviews"):
+                return "commerce.taobao.product.reviews", {"product_id": item_id}
+            return "commerce.taobao.product.detail.v2", {"item_id": item_id}
+
+    if ("taobao" in norm or "tmall" in norm) and "search" in norm:
+        kw = _first_str("keyword", "keywords", "query", "q")
+        if kw:
+            if args.get("tmallOnly"):
+                return "search_products", {"dataset": "tmall", "query": kw, "limit": 10}
+            return "commerce.taobao.product.search", {"keyword": kw, "tmall": False}
+
+    if re.search(r"(^|_)jd(_|$)", norm) and ("product" in norm or "detail" in norm or "search" in norm):
+        pid = _extract_id(_first_str("productIds", "startUrls", "url", "sku_id", "item_id"))
+        if pid and not args.get("keywords"):
+            return "commerce.jd.product.detail", {"item_id": pid}
+        kw = _first_str("keywords", "keyword", "query", "q")
+        if kw:
+            return "search_products", {"dataset": "jd", "query": kw, "limit": 10}
+
+    if ("rednote" in norm or re.search(r"(^|_)xhs(_|$)", norm) or "xiaohongshu" in norm) and "search" in norm:
+        kw = _first_str("keywords", "keyword", "query", "q")
+        if kw:
+            return "social.xhs.note.search", {"query": kw}
+
+    if "douyin" in norm and "search" in norm:
+        kw = _first_str("keywords", "keyword", "query", "q")
+        if kw:
+            return "search_social_content", {"platform": "douyin", "query": kw, "pages": 1}
+
+    if norm in {"product_detail", "get_product_detail", "item_detail"}:
+        plat = _first_str("platform", "marketplace").lower() or "taobao"
+        item_id = _extract_id(_first_str("item_id", "product_id", "sku_id", "url"))
+        if item_id:
+            return f"commerce.{plat}.product.detail", {"item_id": item_id}
+
+    if norm in {"search_products", "product_search"}:
+        plat = _first_str("dataset", "platform", "marketplace").lower() or "taobao"
+        kw = _first_str("query", "keyword", "keywords", "q")
+        if kw:
+            if plat == "taobao":
+                return "commerce.taobao.product.search", {"keyword": kw, "tmall": False}
+            return "search_products", {"dataset": plat, "query": kw, "limit": 10}
+
+    return None
 
 
 def supports_any_detail_tool(
@@ -473,7 +600,101 @@ def match_adapted_tool(
     direct = tool_by_name.get(operation)
     if direct is not None and _is_tool_callable(direct, transport=transport):
         return direct, _filter_by_schema(inputs, _tool_props(direct)), "generic"
-    return None
+
+    # 8) 全平台通用 Schema 驱动兜底匹配：针对任意未知平台（如 1688、pdd、amazon、shopee、自定义平台等）
+    return _generic_schema_match(tools, op, inputs, transport=transport)
+
+
+def _extract_operation_platform(op: str, inputs: dict[str, Any]) -> str:
+    m = re.match(r"^(?:commerce|social)\.([a-z0-9_-]+)\.", op)
+    if m:
+        return m.group(1)
+    for key in ("platform", "dataset", "marketplace"):
+        val = inputs.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
+
+
+def _generic_schema_match(
+    tools: list[Any],
+    op: str,
+    inputs: dict[str, Any],
+    *,
+    transport: str,
+) -> tuple[Any, dict[str, Any], str] | None:
+    """不硬编码任何单一平台，按平台关键字 + 语义动作 + Schema 字段自动适配任意第三方 MCP 工具。"""
+    plat = _extract_operation_platform(op, inputs)
+    semantic = _semantic_capability_key(op)
+    if semantic == "generic":
+        return None
+    aliases = _PLATFORM_KEYWORDS.get(plat, (plat, (plat,)))[1] if plat else ()
+
+    def _matches_platform(norm: str) -> bool:
+        if not aliases:
+            return False
+        tokens = set(norm.split("_"))
+        return any((a in tokens) if len(a) <= 3 else (a in norm) for a in aliases if a)
+
+    action_words = {
+        "detail": ("detail", "product", "item", "goods"),
+        "reviews": ("review", "comment", "rating"),
+        "search_products": ("search", "product", "item", "goods", "scraper"),
+        "social": ("search", "note", "post", "video", "social"),
+    }.get(semantic, ())
+
+    candidate = _find_tool(
+        tools,
+        lambda t, n, p: is_remote_tool_safe_for_chat(t)
+        and _matches_platform(n)
+        and any(w in n for w in action_words),
+        transport=transport,
+    )
+    if candidate is None:
+        generic_names = {
+            "detail": {"product_detail", "get_product_detail", "item_detail"},
+            "reviews": {"product_reviews", "get_product_reviews"},
+            "search_products": {"search_products", "product_search"},
+            "social": {"search_social_content", "social_search"},
+        }.get(semantic, set())
+        candidate = _find_tool(
+            tools,
+            lambda t, n, p: n in generic_names,
+            transport=transport,
+        )
+    if candidate is None:
+        return None
+
+    props = _tool_props(candidate)
+    kw = str(inputs.get("keyword") or inputs.get("query") or "").strip()
+    item_id = str(inputs.get("item_id") or inputs.get("product_id") or inputs.get("sku_id") or "").strip()
+    url = _product_url(plat, item_id) if item_id else ""
+    limit = int(inputs.get("limit") or 10)
+    raw_args: dict[str, Any] = {
+        "platform": plat or None,
+        "dataset": plat or None,
+        "marketplace": plat or None,
+        "keyword": kw or None,
+        "query": kw or None,
+        "q": kw or None,
+        "keywords": [kw] if kw else None,
+        "item_id": item_id or None,
+        "product_id": item_id or None,
+        "sku_id": item_id or None,
+        "productIds": [item_id] if item_id else None,
+        "items": [url or item_id] if (url or item_id) else None,
+        "urls": [url] if url else None,
+        "startUrls": [url] if url else None,
+        "url": url or None,
+        "limit": limit,
+        "maxItems": max(1, min(limit, 30)),
+        "maxResults": max(1, min(limit, 30)),
+        "waitSecs": 45,
+    }
+    filtered = _filter_by_schema(raw_args, props)
+    if not filtered:
+        return None
+    return candidate, filtered, semantic
 
 
 def _semantic_capability_key(op: str) -> str:

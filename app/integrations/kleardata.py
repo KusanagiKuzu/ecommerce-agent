@@ -368,9 +368,11 @@ async def run_detail_with_escalation(
 
     chain = DETAIL_OPERATION_ESCALATION.get(platform)
     if not chain:
-        op = DETAIL_OPERATIONS.get(platform)
+        op = DETAIL_OPERATIONS.get(platform) or (
+            f"commerce.{platform}.product.detail" if platform else ""
+        )
         if not op:
-            raise ProviderError(f"暂不支持采集该平台商品：{platform}")
+            raise ProviderError("缺少目标平台标识，无法采集商品详情")
         chain = [(op, MCP_QUERY_CREDIT_LIMIT)]
 
     if not providers:

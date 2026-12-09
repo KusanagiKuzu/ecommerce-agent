@@ -641,9 +641,14 @@ class OrchestratorGraph:
             )
 
         if result.get("try_generic_search"):
-            platform = state["assumed_platform"]
+            platform = state.get("assumed_platform") or state.get("search_platform") or ""
+            next_msg = (
+                f"{state['message']}\n默认查询平台：{platform}"
+                if platform
+                else state["message"]
+            )
             return await self._chat(
-                {**state, "message": f"{state['message']}\n默认查询平台：{platform}"},
+                {**state, "message": next_msg},
                 cancel_event=effective_cancel,
             )
 

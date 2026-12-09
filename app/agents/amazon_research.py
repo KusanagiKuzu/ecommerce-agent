@@ -192,7 +192,7 @@ class AmazonResearch:
         matched_sources, issues = await self._find_sources([operation], message)
         if not matched_sources:
             return {"summary": "\n".join([f"当前 MCP 未返回可用的{_label(operation)}能力。", *issues]),
-                    "try_generic_search": bool(state.get("assumed_platform"))}
+                    "try_generic_search": True}
         connection, contracts = matched_sources[0]
         assumed = False
         update = {}

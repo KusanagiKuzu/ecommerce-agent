@@ -1454,6 +1454,95 @@ async def execute_chat_tool(
                                 raise
                             except Exception:
                                 pass
+                # 4) 通用类目层级自动纠偏：若 query_metrics 按某个 category_l1/l2/l3 报错（非额度耗尽）或查到 0 条，
+                #    自动在同一次调用内切换其余类目层级补查（优先查本地缓存 0 消耗），解决不同平台同名大类层级不一致问题。
+                if (
+                    tool.operation == "query_metrics"
+                    and not zero_budget
+                    and isinstance(data, dict)
+                    and not approval_requested(data)
+                    and not (
+                        isinstance(data.get("error"), dict)
+                        and (
+                            str(data["error"].get("code") or "").lower() == "insufficient_credits"
+                            or data["error"].get("status") == 402
+                        )
+                    )
+                    and (is_failover_error(data) or not records(data))
+                    and isinstance(inputs.get("filters"), list)
+                ):
+                    cat_filter_idx = next(
+                        (
+                            i
+                            for i, f in enumerate(inputs["filters"])
+                            if isinstance(f, dict)
+                            and f.get("field") in _CATEGORY_FIELDS
+                            and f.get("op") == "eq"
+                            and isinstance(f.get("value"), str)
+                            and f.get("value").strip()
+                        ),
+                        None,
+                    )
+                    if cat_filter_idx is not None:
+                        orig_field = str(inputs["filters"][cat_filter_idx]["field"])
+                        alt_order = {
+                            "category_l2": ("category_l1", "category_l3"),
+                            "category_l3": ("category_l2", "category_l1"),
+                            "category_l1": ("category_l2", "category_l3"),
+                        }.get(orig_field, ())
+                        for alt_field in alt_order:
+                            alt_filters = [dict(f) if isinstance(f, dict) else f for f in inputs["filters"]]
+                            alt_filters[cat_filter_idx]["field"] = alt_field
+                            alt_inputs = {**inputs, "filters": alt_filters}
+                            alt_ds, alt_hash = normalize_cache_params(operation, alt_inputs)
+                            alt_data = (
+                                _lookup_mcp_query_cache(
+                                    sessions,
+                                    dataset=alt_ds,
+                                    normalized_params_hash=alt_hash,
+                                    data_through=expected_data_through,
+                                )
+                                if cache_eligible and expected_data_through
+                                else None
+                            )
+                            if alt_data is not None:
+                                alt_data = dict(alt_data)
+                                alt_data["cache_hit"] = True
+                                alt_data["credits_used"] = 0
+                            elif is_failover_error(data):
+                                alt_key = hashlib.sha256(
+                                    json.dumps(
+                                        [request_key, tool.connection_id, operation, "cat_level_fb", alt_inputs],
+                                        sort_keys=True,
+                                    ).encode()
+                                ).hexdigest()
+                                try:
+                                    _, alt_data = await run_with_failover(
+                                        klear_providers,
+                                        operation,
+                                        alt_inputs,
+                                        alt_key,
+                                        credits=MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None,
+                                        pages=pages,
+                                        wait_seconds=12,
+                                        extra_run_args=extra_run_args,
+                                    )
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception:
+                                    alt_data = None
+                            if (
+                                isinstance(alt_data, dict)
+                                and not approval_requested(alt_data)
+                                and not is_failover_error(alt_data)
+                                and records(alt_data)
+                            ):
+                                data = dict(alt_data)
+                                data["resolved_category_field"] = alt_field
+                                inputs = alt_inputs
+                                cache_dataset, cache_params_hash = alt_ds, alt_hash
+                                break
+
                 if (
                     tool.operation == "search_values"
                     and not zero_budget

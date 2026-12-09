@@ -638,6 +638,78 @@ class TestAgentUniversalMcp(unittest.TestCase):
             out = asyncio.run(graph.tools(state))
         self.assertEqual(out["remaining"], 8)
 
+    def test_query_metrics_auto_falls_back_across_category_levels(self):
+        """当 query_metrics 按 category_l2 报错（如天猫「手机」实际在 category_l1）时，自动切换 category_l1 补查成功。"""
+        with self.sessions.begin() as db:
+            c1 = McpConnection(
+                name="kleardata",
+                transport="streamable_http",
+                endpoint="https://api.kleardata.ai/mcp",
+                enabled=True,
+                priority=10,
+                market_source=True,
+                revision="rev-k",
+            )
+            db.add(c1)
+            db.flush()
+            c1_id = c1.id
+
+        klear_tools = [
+            _tool("run", {"operation": {"type": "string"}, "input": {"type": "object"}, "idempotency_key": {"type": "string"}}),
+            _tool("task", {"task_ref": {"type": "string"}, "view": {"type": "string"}}),
+        ]
+        tried_fields: list[str] = []
+
+        @asynccontextmanager
+        async def fake_session(client_self, timeout=None):
+            async def handler(name, args):
+                field = args["input"]["filters"][0]["field"]
+                tried_fields.append(field)
+                if field == "category_l2":
+                    return _call_result({"error": {"code": "data_executor_execution_failed", "message": "数据执行器执行失败"}})
+                if field == "category_l1":
+                    return _call_result(
+                        {"data": [{"brand": "Apple/苹果", "units": 725187, "gmv": 6590393710, "asp": 9088}]}
+                    )
+                return _call_result({"data": []})
+            yield _FakeSession(klear_tools, handler)
+
+        from app.agents.mcp_tools import MONTHLY_SALES_SCHEMA
+
+        metrics_tool = ChatTool(
+            connection_id=c1_id,
+            revision="rev-k",
+            source="kleardata",
+            name="run",
+            description="monthly",
+            schema=MONTHLY_SALES_SCHEMA,
+            market_query=True,
+            operation="query_metrics",
+        )
+        with patch("app.integrations.mcp_client.McpClient.session", new=fake_session):
+            txt, ev = asyncio.run(
+                execute_chat_tool(
+                    self.sessions,
+                    metrics_tool,
+                    json.dumps(
+                        {
+                            "dataset": "tmall",
+                            "metrics": ["units", "gmv", "asp"],
+                            "time": {"last_complete_months": 1},
+                            "group_by": ["brand"],
+                            "filters": [{"field": "category_l2", "op": "eq", "value": "手机"}],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    request_key="req-cat-fb",
+                )
+            )
+        self.assertTrue(ev)
+        self.assertEqual(tried_fields, ["category_l2", "category_l1"])
+        parsed = json.loads(txt)
+        self.assertEqual(parsed["resolved_category_field"], "category_l1")
+        self.assertEqual(parsed["data"][0]["brand"], "Apple/苹果")
+
 
 if __name__ == "__main__":
     unittest.main()

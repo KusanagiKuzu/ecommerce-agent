@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-18 · 广告复盘离线评测](handoff/2026-12-18/02-ad-review.md)
+**当前交接**　[2026-12-18 · 接续广告复盘开发](handoff/2026-12-18/03-continuity.md)
+
+[什么时候换对话、如何接手](handoff/README.md)
 
 **执行进度**　[路线图与 A/B/C 清单](aura_agent_roadmap.md) · [项目约定](../AGENTS.md)
 

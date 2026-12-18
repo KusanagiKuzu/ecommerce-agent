@@ -1,5 +1,7 @@
 # AURA Agent · 本地启动
 
+团队开发请先看[文档导航与当前交接](docs/README.md)和[项目约定](AGENTS.md)。
+
 以下命令适用于 Windows PowerShell。在项目根目录执行，即包含 `app`、`frontend` 和 `requirements.txt` 的文件夹。
 
 ## 日常启动

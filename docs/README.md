@@ -1,0 +1,24 @@
+# AURA 团队文档导航
+
+**当前交接**　[2026-12-18 · 设计与开发基线](handoff/2026-12-18/01-design.md)
+
+**执行进度**　[路线图与 A/B/C 清单](aura_agent_roadmap.md) · [项目约定](../AGENTS.md)
+
+## 按任务找资料
+
+| 要解决的问题 | 优先阅读 | 再核对 |
+|---|---|---|
+| 产品要交付什么 | [01 产品需求](design/2026-12-18/01-product.md) | [视频时间线](video_reference_notes.md) |
+| 哪些能力保留或重构 | [02 总体架构](design/2026-12-18/02-architecture.md) | [架构评审](architecture_review_2026-12-18.md) |
+| 数据隔离、迁移、任务恢复 | [03 数据实体](design/2026-12-18/03-data.md) | [模型](../app/db/models.py) |
+| Agent Loop 如何逐步用工具 | [04 智能体与技能](design/2026-12-18/04-agent-loop.md) | [技能验收](skill_scenarios.md) · [审批验收](approval_scenarios.md) |
+| 本轮开发与测试顺序 | [05 重构计划](design/2026-12-18/05-delivery.md) | [验证记录](verification/2026-12-18/baseline.md) |
+| 前端设计、原型、可用性 | [06 界面设计](design/2026-12-18/06-frontend.md) | [样式变量](../frontend/src/index.css) |
+| 查行业案例和来源 | [研究目录](research/README.md) | [固定版本资源与技能索引](../references/README.md) |
+
+## 维护方式
+
+- 新材料用 `用途/YYYY-MM-DD/主题.md`，日期采用上海本地日期。同日多次交接用 01、02 顺序编号。design 存设计，research 存调研，decisions 存取舍，verification 存实测，handoff 存接力信息。保留原路径的历史文档由索引分类。
+- [决策记录](decisions/2026-12-18/001-documentation.md)解释当前约定。设计标注草案、采用或已替代。改变方向时新建决策，链接旧稿与替代稿，同步本页对应入口。按主题选最新有效版本，不能仅按文件时间判定。
+- 交接按[模板](handoff/template.md)写入。换班时更新本页顶部唯一当前交接链接，新交接链接前一份。路线图维护勾选状态，实测结果归验证目录，避免多处复制进度。
+- 检索示例：在仓库根执行 `rg -n "审批|幂等" docs/design docs/decisions`，再定位代码和测试。资料冲突时用当前代码与可复现实验说明现状，设计表达预期，差异写入交接。

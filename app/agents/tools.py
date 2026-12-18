@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 
 from app.db.models import AlertTask, CategoryAlias, DailyReport, StoreDaily, Watch, utc_now
+from app.metrics.ad_review import compare_ad_periods
 from app.metrics.calculator import (
     calculate_daily_metrics,
     calculate_finance_metrics,
@@ -26,7 +27,7 @@ LOCAL_TOOLS = {
     "query_alerts": "按日期范围与处理状态读取本地经营告警任务（转化、退款、库存、销量异常）。",
     "query_returns": "查询已导入的退款订单、退款率和商品真实评价摘要。",
     "query_profit": "按店铺、SKU、平台与周期确定性核算毛利、毛利率、净利、净利率，缺失成本字段时不估算并提示缺失项。",
-    "query_finance": "按店铺、SKU、平台与周期确定性核算完整财务指标（毛利、净利、推广 ROI、ACOS、退款损耗率）及按日/按平台明细。",
+    "query_finance": "按店铺、SKU、平台与周期核算财务及推广费占总销售额比例。compare_ads=true 可对比两期推广费占比与总订单，无广告归因数据。",
     "query_competitor_watches": "查询当前关注的外部市场商品及其最近快照变动记录。",
 }
 
@@ -80,9 +81,14 @@ def tool_schema(name: str) -> dict[str, Any]:
             "additionalProperties": False,
         }
     if name in {"query_profit", "query_finance"}:
+        extra = {"compare_ads": {
+            "type": "boolean",
+            "description": "仅做两期复盘时启用。days 是两期合计天数，例如前后各7天传14。限定同店同SKU同平台。",
+        }} if name == "query_finance" else {}
         return {
             "type": "object",
             "properties": {
+                **extra,
                 "store": {"type": "string", "maxLength": 100},
                 "sku": {"type": "string", "maxLength": 100},
                 "days": {"type": "integer", "minimum": 1, "maximum": 365},
@@ -266,6 +272,7 @@ class ChatTools:
         sku: str = "",
         days: int = 30,
         platform: str = "",
+        compare_ads: bool = False,
     ) -> dict[str, Any]:
         norm_platform = str(platform or "").strip().lower()
         raw_scope, rows = self._get_rows(
@@ -372,14 +379,16 @@ class ChatTools:
         )
         return {
             "scope": scope,
+            "metric_basis": "本地 acos 为推广费占总销售额比例，ad_roi 为总销售额/推广费。没有广告归因销售额，无法计算广告 ACOS 或 ROAS。",
+            **({"ad_comparison": compare_ad_periods(rows, scope["start"], days)} if compare_ads else {}),
             "summary": summary,
             "missing_fields": overall["missing_fields"],
             "missing_row_counts": overall["missing_row_counts"],
             "is_complete": overall["is_complete"],
             "notice": notice,
             "anti_hallucination_rule": (
-                "严禁将缺失的成本或费用字段按 0 估算或自行补全；凡值为 null/None 的财务指标均因缺失对应字段无法计算，"
-                "必须明确告知用户缺失字段并建议补齐导入。"
+                "严禁将缺失的成本或费用字段按 0 估算或自行补全。按缺失清单说明缺项，"
+                "零分母及无广告归因数据的情况应分别解释。"
             ),
             "daily": daily_items,
             "by_platform": platform_items,
@@ -393,10 +402,11 @@ class ChatTools:
         )
 
     def query_finance(
-        self, store: str = "", sku: str = "", days: int = 30, platform: str = ""
+        self, store: str = "", sku: str = "", days: int = 30, platform: str = "",
+        compare_ads: bool = False,
     ) -> dict[str, Any]:
         return self._build_finance_report(
-            store=store, sku=sku, days=days, platform=platform
+            store=store, sku=sku, days=days, platform=platform, compare_ads=compare_ads
         )
 
     def query_alerts(
@@ -626,11 +636,13 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
 
     @tool
     def query_finance(
-        store: str = "", sku: str = "", days: int = 30, platform: str = ""
+        store: str = "", sku: str = "", days: int = 30, platform: str = "",
+        compare_ads: bool = False,
     ) -> str:
-        """确定性核算本地经营数据的完整财务指标（毛利/净利、推广 ROI、ACOS、退款损耗率）及按日/按平台明细。缺失字段时不估算。参数: store, sku, days(1-365), platform。"""
+        """核算毛利、净利、推广费占总销售额比例等。compare_ads=True 按同店同SKU同平台对比两期，days 为两期合计偶数天数，无广告归因数据。"""
         return _json_str(
             chat_tools.query_finance(
+                compare_ads=compare_ads,
                 store=store,
                 sku=sku,
                 days=max(1, min(365, days)),

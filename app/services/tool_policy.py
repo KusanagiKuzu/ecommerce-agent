@@ -73,7 +73,7 @@ def forbidden(name, args):
 
 def preview(args):
     # Only display bounded business selectors. Arbitrary payloads can contain secrets.
-    safe = {"sku", "store", "days", "platform", "limit", "maxItems", "actor", "actorId",
+    safe = {"sku", "store", "days", "platform", "compare_ads", "limit", "maxItems", "actor", "actorId",
             "operation", "dataset", "datasetId", "field", "date", "watch_id", "max_credits"}
     fields = {k: str(v)[:120] for k, v in args.items() if k in safe and isinstance(v, (str, int))}
     hosts = set()

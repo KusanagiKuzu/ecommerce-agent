@@ -131,6 +131,8 @@ class SkillTests(unittest.TestCase):
         for message in ("你好", "不用技能，做利润分析", "用 MCP 查询退款率"):
             self.assertIsNone(match(message, items))
         self.assertEqual(match("帮我优化这件连衣裙的商品标题", items)["name"], "title-optimize")
+        self.assertEqual(match("请复盘 JKT01 最近两周的推广费占比和订单", items)["name"], "ad-audit")
+        self.assertIsNone(match("不用技能，广告复盘", items))
         self.assertEqual(match("帮我分析一下这款冲锋衣为什么卖不动", items)["name"], "store-review")
         self.assertIsNone(match("先估价再做竞品分析", items))
         self.assertIsNone(match("分析退款率", [dict(item, enabled=False) for item in items]))

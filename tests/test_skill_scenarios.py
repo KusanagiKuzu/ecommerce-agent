@@ -44,6 +44,9 @@ class SkillScenarioTests(unittest.IsolatedAsyncioTestCase):
                         state = await graph.prepare({
                             "message": question, "skill": skill.model_dump(), "use_local_tools": True,
                         })
+                        if code in {"10A", "11A", "12A"}:
+                            for attribute in ("独立电脑隔层", "水杯侧袋"):
+                                self.assertIn(attribute, state["payload"]["question"])
                         self.assertEqual(state["payload"]["skill"], {
                             "role": skill.role, "instructions": skill.instructions,
                         })

@@ -3,8 +3,10 @@ from decimal import Decimal
 import unittest
 
 from app.agents.mcp_tools import tool_arguments
-from app.agents.tools import tool_schema
-from app.db.models import StoreDaily
+from app.agents.tools import ChatTools, create_chat_tools, tool_schema
+from app.db.models import Base, StoreDaily
+from app.db.session import build_session_factory
+import json
 from app.integrations.mcp_client import McpError
 from app.metrics.ad_review import compare_ad_periods
 
@@ -23,6 +25,47 @@ class AdReviewTests(unittest.TestCase):
 
     def review(self):
         return compare_ad_periods(self.rows, self.start, 4)
+
+    def test_explicit_bounds_exclude_newer_data_and_never_fall_back(self):
+        sessions = build_session_factory("sqlite:///:memory:")
+        engine = sessions.kw["bind"]
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        with sessions() as db:
+            db.add_all(self.rows)
+            db.add(StoreDaily(store="A", platform="tmall", sku="A1", day=date(2026, 12, 4),
+                              orders=900, sales=Decimal("9999"), ad_spend=Decimal("999")))
+            db.commit()
+        args = dict(store="A", sku="A1", start_date="2026-11-26", end_date="2026-11-29",
+                    compare_ads=True)
+        tools = ChatTools(sessions)
+        report = tools.query_finance(**args)
+        wrapper = next(t for t in create_chat_tools(tools) if t.name == "query_finance")
+        self.assertEqual(json.loads(wrapper.invoke(args))["scope"]["end"], "2026-11-29")
+        self.assertEqual(report["scope"]["sample_days"], 4)
+        self.assertEqual(report["scope"]["latest_data_date"], date(2026, 11, 29))
+        self.assertEqual(report["ad_comparison"]["current"]["orders"], 3)
+        self.assertEqual(report["summary"]["sales"], Decimal("2000"))
+        self.assertEqual(report["summary"]["spend_share"], report["summary"]["acos"])
+        partial = tools.query_finance(**{**args, "end_date": "2026-12-01"})
+        self.assertEqual(partial["scope"]["missing_days"], ["2026-11-30", "2026-12-01"])
+        self.assertEqual(partial["ad_comparison"]["status"], "insufficient_data")
+        empty = tools.query_finance(start_date="2026-10-01", end_date="2026-10-14", compare_ads=True)
+        self.assertEqual(empty["scope"]["sample_days"], 0)
+        self.assertIsNone(empty["scope"]["latest_data_date"])
+        self.assertEqual(empty["scope"]["days"], 14)
+        self.assertEqual(tools.query_finance(days=1)["scope"]["end"], date(2026, 12, 4))
+
+    def test_bad_windows_rejected_before_opening_a_session(self):
+        tools = ChatTools(lambda: self.fail("unexpected database access"))
+        for start, end, days in [
+            ("2026-01-01", None, None), (None, "2026-01-02", None),
+            ("2026-01-01", "2026-01-02", 2), ("2026-02-29", "2026-03-02", None),
+            ("20260201", "2026-02-02", None), ("2026-03-03", "2026-03-02", None),
+            ("2024-01-01", "2024-12-31", None), ("2026-02-01", "2026-02-03", None),
+        ]:
+            with self.subTest(start=start, end=end, days=days), self.assertRaises(ValueError):
+                tools.query_finance(start_date=start, end_date=end, days=days, compare_ads=True)
 
     def test_weighted_share_and_order_tradeoff(self):
         result = self.review()

@@ -32,7 +32,9 @@ export interface FinanceSummary {
   breakeven_roi: number | null;
   loss_making_ad_warning: boolean;
   ad_roi_status: "loss_making" | "healthy" | "insufficient_data";
+  /** @deprecated 本地历史字段，分母为总销售额。 */
   acos: number | null;
+  spend_share?: number | null;
   refund_rate: number | null;
   missing_fields: string[];
   missing_row_counts: Record<string, number>;

@@ -33,6 +33,7 @@ FINANCE_FORMULAS: dict[str, str] = {
     "ad_roi": "sales / ad_spend",
     "breakeven_roi": "1 / gross_margin",
     "acos": "ad_spend / sales",
+    "spend_share": "ad_spend / sales",
     "refund_rate": "refund_amount / sales",
 }
 
@@ -225,6 +226,7 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
             "loss_making_ad_warning": False,
             "ad_roi_status": "insufficient_data",
             "acos": None,
+            "spend_share": None,
             "refund_rate": None,
             "missing_fields": [],
             "missing_row_counts": {},
@@ -290,7 +292,7 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
         loss_making_ad_warning = False
         ad_roi_status = "insufficient_data"
 
-    acos = ratio(ad_spend, sales)
+    spend_share = ratio(ad_spend, sales)
     refund_rate = ratio(refund_amount, sales)
 
     is_complete = len(missing_fields) == 0
@@ -322,7 +324,8 @@ def calculate_finance_metrics(rows: list[Any]) -> dict[str, Any]:
         "breakeven_roi": breakeven_roi,
         "loss_making_ad_warning": loss_making_ad_warning,
         "ad_roi_status": ad_roi_status,
-        "acos": acos,
+        "acos": spend_share,  # Legacy field for clients reading total sales.
+        "spend_share": spend_share,
         "refund_rate": refund_rate,
         "missing_fields": missing_fields,
         "missing_row_counts": missing_row_counts,

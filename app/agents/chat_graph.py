@@ -22,6 +22,7 @@ from app.agents.tools import (
     LOCAL_TOOLS,
     ChatTools,
     create_chat_tools,
+    finance_window,
     tool_schema,
 )
 from app.analysis.research import research_summary
@@ -684,8 +685,12 @@ class ChatGraph:
             permission_id = None
             if tool and result_key and not tool.connection_id:
                 try:
+                    if tool.name == "query_finance":
+                        values = tool_arguments(tool_schema(tool.name), raw_args)
+                        finance_window(values.get("days"), values.get("start_date"),
+                                       values.get("end_date"), values.get("compare_ads", False))
                     permission_id = await authorize(descriptor(None, tool.name, parsed_args), parsed_args)
-                except PermissionDenied as exc:
+                except (PermissionDenied, McpError, ValueError) as exc:
                     denied = str(exc)
             if denied:
                 content = denied

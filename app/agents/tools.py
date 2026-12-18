@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
@@ -81,10 +81,16 @@ def tool_schema(name: str) -> dict[str, Any]:
             "additionalProperties": False,
         }
     if name in {"query_profit", "query_finance"}:
-        extra = {"compare_ads": {
-            "type": "boolean",
-            "description": "仅做两期复盘时启用。days 是两期合计天数，例如前后各7天传14。限定同店同SKU同平台。",
-        }} if name == "query_finance" else {}
+        extra = {
+            "start_date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                           "description": "指定历史区间的首日，须同时传 end_date，不能传 days。"},
+            "end_date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+                         "description": "含当日，区间最多365天。两期复盘总天数须为偶数。"},
+            "compare_ads": {
+                "type": "boolean",
+                "description": "仅做两期复盘时启用。最近两期传总天数 days，历史两期仅传起止日期。限定同店同SKU同平台。",
+            },
+        } if name == "query_finance" else {}
         return {
             "type": "object",
             "properties": {
@@ -116,6 +122,29 @@ def tool_schema(name: str) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "additionalProperties": False}
 
 
+def finance_window(days=None, start_date=None, end_date=None, compare_ads=False):
+    """Return duration and optional inclusive bounds before approval or data access."""
+    bounds = None
+    if start_date is not None or end_date is not None:
+        if days is not None or not all(isinstance(v, str) for v in (start_date, end_date)):
+            raise ValueError("历史查询须同时提供 start_date 和 end_date，不能混用 days。")
+        try:
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+            if (start.isoformat(), end.isoformat()) != (start_date, end_date):
+                raise ValueError
+        except ValueError:
+            raise ValueError("请使用有效的 YYYY-MM-DD 日期。") from None
+        days = (end - start).days + 1
+        bounds = start, end
+    elif days is None:
+        days = 30
+    if type(days) is not int or not 1 <= days <= 365:
+        raise ValueError("查询范围须为正序的 1 至 365 天。")
+    if compare_ads and days % 2:
+        raise ValueError("两期复盘的总天数须为偶数。")
+    return days, bounds
+
+
 class ChatTools:
     """本地经营与关注商品数据库查询工具集合。"""
 
@@ -143,7 +172,8 @@ class ChatTools:
         }
 
     def _get_rows(
-        self, sku: str = "", days: int = 30, store: str = "", platform: str = ""
+        self, sku: str = "", days: int = 30, store: str = "", platform: str = "",
+        bounds: tuple[date, date] | None = None,
     ):
         query = select(StoreDaily)
         if sku:
@@ -154,10 +184,13 @@ class ChatTools:
         if norm_platform:
             query = query.where(func.lower(StoreDaily.platform) == norm_platform)
         with self.sessions() as db:
-            end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
-            if end is None:
-                return {}, []
-            start = end - timedelta(days=days - 1)
+            if bounds:
+                start, end = bounds
+            else:
+                end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
+                if end is None:
+                    return {}, []
+                start = end - timedelta(days=days - 1)
             rows = db.scalars(
                 query.where(StoreDaily.day.between(start, end)).order_by(
                     StoreDaily.day, StoreDaily.id
@@ -273,10 +306,11 @@ class ChatTools:
         days: int = 30,
         platform: str = "",
         compare_ads: bool = False,
+        bounds: tuple[date, date] | None = None,
     ) -> dict[str, Any]:
         norm_platform = str(platform or "").strip().lower()
         raw_scope, rows = self._get_rows(
-            sku=sku, days=days, store=store, platform=norm_platform
+            sku=sku, days=days, store=store, platform=norm_platform, bounds=bounds
         )
         overall = calculate_finance_metrics(rows)
 
@@ -309,6 +343,7 @@ class ChatTools:
                     "loss_making_ad_warning": day_metrics["loss_making_ad_warning"],
                     "ad_roi_status": day_metrics["ad_roi_status"],
                     "acos": day_metrics["acos"],
+                    "spend_share": day_metrics["acos"],
                     "refund_rate": day_metrics["refund_rate"],
                     "missing_fields": day_metrics["missing_fields"],
                     "is_complete": day_metrics["is_complete"],
@@ -337,6 +372,7 @@ class ChatTools:
                     "loss_making_ad_warning": plat_metrics["loss_making_ad_warning"],
                     "ad_roi_status": plat_metrics["ad_roi_status"],
                     "acos": plat_metrics["acos"],
+                    "spend_share": plat_metrics["acos"],
                     "refund_rate": plat_metrics["refund_rate"],
                     "missing_fields": plat_metrics["missing_fields"],
                     "missing_row_counts": plat_metrics["missing_row_counts"],
@@ -350,6 +386,12 @@ class ChatTools:
             "store": store or None,
             "sku": sku or None,
             "days": days,
+            "sample_days": len(by_day),
+            "latest_data_date": max(by_day, default=None),
+            "missing_days": [
+                day.isoformat() for i in range(days)
+                if (day := raw_scope["start"] + timedelta(days=i)) not in by_day
+            ] if raw_scope else [],
             "platform": norm_platform or None,
             "row_count": len(rows),
         }
@@ -369,6 +411,7 @@ class ChatTools:
             "loss_making_ad_warning": overall["loss_making_ad_warning"],
             "ad_roi_status": overall["ad_roi_status"],
             "acos": overall["acos"],
+            "spend_share": overall["acos"],
             "refund_rate": overall["refund_rate"],
             "formulas": overall["formulas"],
         }
@@ -377,9 +420,13 @@ class ChatTools:
             if overall["missing_notice"]
             else "参与核算的财务字段完整，指标均为确定性 Decimal 精确计算结果。"
         )
+        if not rows:
+            notice = "查询范围内无经营数据，不能将缺失视为零或改查其他日期。"
+        elif scope["missing_days"]:
+            notice = f"仅有 {len(by_day)}/{days} 天记录，汇总仅含已有数据。" + notice
         return {
             "scope": scope,
-            "metric_basis": "本地 acos 为推广费占总销售额比例，ad_roi 为总销售额/推广费。没有广告归因销售额，无法计算广告 ACOS 或 ROAS。",
+            "metric_basis": "本地 spend_share（旧键 acos）为推广费占总销售额比例，ad_roi 为总销售额/推广费。没有广告归因销售额，无法计算广告 ACOS 或 ROAS。",
             **({"ad_comparison": compare_ad_periods(rows, scope["start"], days)} if compare_ads else {}),
             "summary": summary,
             "missing_fields": overall["missing_fields"],
@@ -402,11 +449,12 @@ class ChatTools:
         )
 
     def query_finance(
-        self, store: str = "", sku: str = "", days: int = 30, platform: str = "",
-        compare_ads: bool = False,
+        self, store: str = "", sku: str = "", days: int | None = None, platform: str = "",
+        compare_ads: bool = False, start_date: str | None = None, end_date: str | None = None,
     ) -> dict[str, Any]:
+        days, bounds = finance_window(days, start_date, end_date, compare_ads)
         return self._build_finance_report(
-            store=store, sku=sku, days=days, platform=platform, compare_ads=compare_ads
+            store=store, sku=sku, days=days, platform=platform, compare_ads=compare_ads, bounds=bounds
         )
 
     def query_alerts(
@@ -636,16 +684,18 @@ def create_chat_tools(chat_tools: ChatTools) -> list[Any]:
 
     @tool
     def query_finance(
-        store: str = "", sku: str = "", days: int = 30, platform: str = "",
-        compare_ads: bool = False,
+        store: str = "", sku: str = "", days: int | None = None, platform: str = "",
+        compare_ads: bool = False, start_date: str | None = None, end_date: str | None = None,
     ) -> str:
-        """核算毛利、净利、推广费占总销售额比例等。compare_ads=True 按同店同SKU同平台对比两期，days 为两期合计偶数天数，无广告归因数据。"""
+        """查询财务。指定历史闭区间传 start_date 和 end_date (YYYY-MM-DD)，与最近 days 天互斥。最多365天。compare_ads=True 需同店同SKU同平台、总天数为偶数，无广告归因数据。"""
         return _json_str(
             chat_tools.query_finance(
                 compare_ads=compare_ads,
+                start_date=start_date,
+                end_date=end_date,
                 store=store,
                 sku=sku,
-                days=max(1, min(365, days)),
+                days=days,
                 platform=platform,
             )
         )

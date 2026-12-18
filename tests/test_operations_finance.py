@@ -132,6 +132,8 @@ class TestOperationsFinanceRoutes(unittest.TestCase):
             self.assertFalse(all_data["summary"]["loss_making_ad_warning"])
             self.assertEqual(all_data["summary"]["ad_roi_status"], "insufficient_data")
             self.assertTrue(all_data["summary"]["missing_notice"])
+            for entry in [all_data["summary"], *all_data["daily"], *all_data["by_platform"]]:
+                self.assertEqual(entry["spend_share"], entry["acos"])
 
             # by_platform 按平台分别计算，tmall 完整且健康，jd 缺失成本
             by_plat = {item["platform"]: item for item in all_data["by_platform"]}

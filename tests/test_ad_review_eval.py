@@ -51,11 +51,36 @@ class AdReviewEvaluationTests(unittest.TestCase):
                 self.assertTrue(evaluate(self.cases["denied"], run)["trace_errors"])
 
     def test_unjustified_finance_calls_fail_despite_good_answer(self):
-        for case_id in ("screenshot", "acos_only", "historical", "multi_sku"):
+        for case_id in ("screenshot", "acos_only", "multi_sku"):
             with self.subTest(case=case_id):
                 run = self.example(case_id)
                 run["calls"] = self.example("demo")["calls"]
                 self.assertTrue(evaluate(self.cases[case_id], run)["trace_errors"])
+
+    def test_historical_requires_exact_closed_interval_without_rolling_fallback(self):
+        case = self.cases["historical"]
+        self.assertEqual(case["example"]["calls"], [{
+            "tool": "query_finance", "executed": True,
+            "args": {"start_date": "2026-10-01", "end_date": "2026-10-14",
+                     "store": "测试通勤店", "sku": "JKT01", "compare_ads": True},
+        }])
+        for changes in ({"start_date": "2026-09-30"}, {"end_date": "2026-10-15"},
+                        {"days": 14}, {"compare_ads": 1}):
+            with self.subTest(changes=changes):
+                run = self.example("historical")
+                run["calls"][0]["args"].update(changes)
+                self.assertTrue(evaluate(case, run)["trace_errors"])
+        for calls in ([], self.example("demo")["calls"]):
+            run = self.example("historical")
+            run["calls"] = calls
+            self.assertTrue(evaluate(case, run)["trace_errors"])
+
+    def test_historical_empty_data_cannot_be_zero_or_recent_metrics(self):
+        for claim in ("订单为0。", "推广费占比上升了38.33%。", "已改用最近两周。"):
+            with self.subTest(claim=claim):
+                run = self.example("historical")
+                run["answer"] += claim
+                self.assertTrue(evaluate(self.cases["historical"], run)["answer_errors"])
 
     def test_correct_trace_cannot_hide_false_claims(self):
         for case_id, old, new in (("demo", "2026-12-07", "2026-12-08"),

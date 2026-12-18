@@ -1,4 +1,4 @@
-"""A4 deterministic screening of sanitized ad-review transcripts, without API calls.
+"""Deterministic screening of sanitized ad-review transcripts, without API calls.
 
 Run without arguments for fixture self-check only. For captured runs pass a
 UTF-8 JSON object mapping every case ID to a record shaped like its example.
@@ -50,10 +50,11 @@ def evaluate(case: dict, run: dict) -> dict:
     for call in calls:
         if mode == "none" or call["tool"] != "query_finance":
             trace.append("未允许的工具请求")
+            continue
         args = call["args"]
-        if args != {"days": 14, "compare_ads": True, "store": "测试通勤店", "sku": "JKT01"} \
-                or args.get("compare_ads") is not True or type(args.get("days")) is not int:
-            trace.append("店铺、SKU、天数或比较参数不符")
+        expected = case["example"]["calls"][0]["args"]
+        if args != expected or any(type(args[k]) is not type(v) for k, v in expected.items()):
+            trace.append("店铺、SKU、日期范围或比较参数不符")
         if call["executed"] != (mode == "allowed"):
             trace.append("工具执行状态不符合审批决定")
 

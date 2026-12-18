@@ -15,4 +15,6 @@ __pycache__/
 *.log
 .autonomous/run.lock
 frontend/node_modules/
+/视频参考/
+/local-evaluations/
 app/static/dist/

@@ -18,5 +18,8 @@ AURA 帮助运营人员发现异常、核对证据、决定动作和复查结果
 
 ## 验证和交接
 
+- 维护、开发、测试可按独立文件范围分工。集成负责人核对差异与验证结果。清理前检查脚本、测试发现规则和文档引用，仍有追溯价值的材料标注历史状态。
+- 在本项目持续开发授权范围内，每个验证通过的独立改动及时提交到当前 GitHub 开发分支。先检查远端、待推送历史和暂存文件，按用途分开提交，使用如 `test(assistant): cover denied finance queries` 的标题。保留回滚点，避免强推和直接修改主分支。公开仓库不上传原始视频、业务数据、凭据或未脱敏的评测记录。
+
 - 后端从项目根运行 `.venv/Scripts/python.exe scripts/qa_gate.py --timeout 240`。前端运行 `npm.cmd --prefix frontend run typecheck`，涉及构建时运行 `npm.cmd --prefix frontend run build`。交互变更还需实测页面。根据改动选择验证，明确未测范围。
 - 纯文档变更运行 `python scripts/check_docs.py`。有实质进展、决策变化或阻塞时按导航中的规则更新交接和索引。写清复现方法与下一步，保持本文件简短。

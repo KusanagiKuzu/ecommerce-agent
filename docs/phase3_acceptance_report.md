@@ -1,5 +1,7 @@
 # Phase 3 视觉升级交付验收报告（商用级前端视觉重设计与全站一致性回归）
 
+> 历史验收记录。原生前端方案及任务进度仅适用于当时的版本。当前 React 界面和交接记录见[文档导航](README.md)。
+
 > 分支：`feat/phase3-ui-redesign`  
 > 范围：`P3-S1` ~ `P3-S6`（注：`P3-S7` 为后续 Epic 17「AI 助手后台异步任务解耦与断线续流」独立切片）  
 > 技术约束：原生 HTML/CSS/JS（`app/static/`，零 Node/npm 构建链）、保留全部既有业务 DOM 钩子、严格 XSS 防护、Python `Decimal` 确定性财务核算、全离线 `unittest` + `scripts/qa_gate.py` 门禁（0 外部付费接口调用）

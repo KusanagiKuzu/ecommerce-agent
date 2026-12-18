@@ -1,5 +1,7 @@
 # Phase 2 交付验收报告（商用级界面美化、AI 助手交互控制与电商业务深化）
 
+> 历史验收记录。本文仅描述阶段二交付时的实现。当前工作请参阅[文档导航](README.md)。
+
 > 分支：`feat/autonomous-dev`  
 > 范围：`P2-S1` ~ `P2-S8`  
 > 技术约束：原生 HTML/CSS/JS（`app/static/`，零 Node/npm 构建链）、Python `Decimal` / SQL 确定性财务核算、全离线 `unittest` + `scripts/qa_gate.py` 门禁（0 外部付费接口调用）

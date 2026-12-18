@@ -42,6 +42,7 @@ from app.routes import (
     permissions,
     chat,
     competitors,
+    investigations,
     operations,
     rag,
     selection,
@@ -190,6 +191,8 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         automation.router,
     ):
         application.include_router(router)
+    if settings.investigations_enabled:
+        application.include_router(investigations.router)
 
     @application.exception_handler(ModelError)
     @application.exception_handler(McpError)
@@ -244,7 +247,10 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         database_dialect = (
             bind.dialect.name if bind is not None else sessions.kw["bind"].dialect.name
         )
+        stores = investigations.allowed_stores(db, user) if settings.investigations_enabled else {}
         return {
+            "investigations_enabled": bool(stores),
+            "investigation_stores": sorted(stores),
             "database": database_dialect,
             "model": bool(settings.deepseek_key),
             "market_source": source.name if source else None,

@@ -136,6 +136,63 @@ class AlertTask(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
+class StoreMembership(Base):
+    """人工核对过的旧店名与平台。未授权的存量记录默认隔离。"""
+
+    __tablename__ = "store_memberships"
+    store: Mapped[str] = mapped_column(String(100), primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    platform: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+
+
+class Investigation(Base):
+    __tablename__ = "investigations"
+    __table_args__ = (
+        UniqueConstraint("store", "date", "sku", "alert_type"),
+        UniqueConstraint("store", "id"),
+    )
+    id: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(100))
+    platform: Mapped[str] = mapped_column(String(32))
+    date: Mapped[date] = mapped_column(Date)
+    sku: Mapped[str] = mapped_column(String(128))
+    alert_type: Mapped[str] = mapped_column(String(64))
+    owner: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24))
+    version: Mapped[int] = mapped_column()
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+
+
+class EvidenceSnapshot(Base):
+    __tablename__ = "evidence_snapshots"
+    __table_args__ = (
+        ForeignKeyConstraint(["store", "investigation_id"], ["investigations.store", "investigations.id"]),
+    )
+    investigation_id: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(100))
+    source: Mapped[str] = mapped_column(String(64))
+    source_id: Mapped[int] = mapped_column()
+    captured_at: Mapped[datetime] = mapped_column(DateTime)
+    severity: Mapped[str] = mapped_column(String(16))
+    reason: Mapped[str] = mapped_column(String(512))
+    rule_context: Mapped[dict] = mapped_column(JSON)
+
+
+class CaseEvent(Base):
+    __tablename__ = "case_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["store", "investigation_id"], ["investigations.store", "investigations.id"]),
+    )
+    investigation_id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    store: Mapped[str] = mapped_column(String(100))
+    actor: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(24))
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+
+
 class DailyReport(Base):
     __tablename__ = "daily_reports"
 

@@ -30,8 +30,8 @@ const proxyConfig = Object.fromEntries(
   ]),
 );
 
-export default defineConfig({
-  base: "/static/dist/",
+export default defineConfig(({ command }) => ({
+  base: command === "build" ? "/static/dist/" : "/",
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -47,4 +47,4 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
   },
-});
+}));

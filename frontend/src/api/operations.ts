@@ -1,6 +1,8 @@
 import { apiFetch, downloadWithAuth } from "./client";
 
 export interface SystemStatus {
+  investigations_enabled?: boolean;
+  investigation_stores?: string[];
   database: string;
   model: boolean;
   market_source: string | null;

@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ArrowRight, Eye, EyeOff, Lock, Moon, Sun, User } from "lucide-react";
@@ -6,6 +7,7 @@ import loginHeroImg from "@/assets/login-hero.jpg";
 import { Button } from "@/components/ui/button";
 
 export function LoginPage() {
+  const client = useQueryClient();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const [theme, setTheme] = React.useState<"light" | "dark">(() =>
@@ -42,6 +44,7 @@ export function LoginPage() {
         method: "POST",
         body: JSON.stringify({ username: username.trim(), password }),
       });
+      client.clear();
       saveAuth(res);
       const redirect = searchParams.get("redirect");
       navigate(redirect && redirect.startsWith("/") ? redirect : "/", {

@@ -34,6 +34,7 @@ import {
   FinanceTrendChart,
 } from "@/components/finance/FinanceTrendChart";
 import { AppShell } from "@/components/layout/AppShell";
+import { ALERT_TYPE_LABELS, useInvestigationPanel } from "@/components/operations/InvestigationPanel";
 import { StructuredDiagnosisView } from "@/components/operations/StructuredDiagnosisView";
 import { Button } from "@/components/ui/button";
 import { DateCalendarPicker } from "@/components/ui/date-calendar-picker";
@@ -85,14 +86,6 @@ const ALERT_STATUS_OPTIONS: { value: AlertItem["status"]; label: string }[] = [
   { value: "ignored", label: "已忽略" },
 ];
 
-const ALERT_TYPE_LABELS: Record<string, string> = {
-  stock: "库存不足",
-  conversion: "转化率下滑",
-  refund_rate: "退款率上升",
-  sales_drop: "销量骤降",
-  sales_declining_3d: "连续销量下滑",
-};
-
 const EMPTY_DATES: string[] = [];
 const EMPTY_DAILY_POINTS: FinanceDailyPoint[] = [];
 const EMPTY_METRICS: DailyMetricRow[] = [];
@@ -128,6 +121,12 @@ export function OverviewPage() {
     queryFn: operationsApi.getStatus,
     staleTime: 30_000,
   });
+
+  const investigation = useInvestigationPanel();
+  const investigationStores = statusQuery.data?.investigations_enabled
+    ? statusQuery.data.investigation_stores ?? []
+    : [];
+  const canInvestigate = investigationStores.length > 0;
 
   const datesQuery = useQuery({
     queryKey: ["report-dates"],
@@ -618,6 +617,7 @@ export function OverviewPage() {
                 </>
               )}
 
+              {activeSubPage === "alerts" && canInvestigate && investigation.archive}
               {activeSubPage === "alerts" && (
                 <Button
                   size="sm"
@@ -783,7 +783,7 @@ export function OverviewPage() {
                     key={item.id}
                     className="flex flex-wrap items-center justify-between gap-4 px-5 py-4 text-sm"
                   >
-                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div className="flex items-start gap-3 min-w-0 basis-full sm:flex-1 [overflow-wrap:anywhere]">
                       <span
                         className={cn(
                           "mt-1.5 h-2 w-2 shrink-0 rounded-full",
@@ -817,6 +817,18 @@ export function OverviewPage() {
                       </div>
                     </div>
 
+                    {investigationStores.includes(item.store) && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {investigation.error && investigation.create.variables?.item.id === item.id && (
+                          <span role="alert" className="text-xs text-danger">{investigation.error}</span>
+                        )}
+                        <Button size="sm" variant="outline"
+                          disabled={!item.id || !selectedDay || investigation.create.isPending}
+                          onClick={() => investigation.create.mutate({ item, date: selectedDay })}>
+                          发起或查看调查
+                        </Button>
+                      </div>
+                    )}
                     <Select
                       value={item.status}
                       onValueChange={(val) =>
@@ -1135,7 +1147,8 @@ export function OverviewPage() {
               {selectedDay || "—"} · 点击任一报告进入独立页面查看
             </span>
           </div>
-          <div className="no-print flex items-center gap-1.5">
+          <div className="no-print flex flex-wrap items-center gap-1.5">
+            {canInvestigate && investigation.archive}
             <Button
               variant="ghost"
               size="sm"
@@ -1258,6 +1271,8 @@ export function OverviewPage() {
       </section>
         </>
       )}
+
+      {canInvestigate && investigation.panel}
 
       {/* Upload Dialog */}
       <Dialog open={importOpen} onOpenChange={setImportOpen}>

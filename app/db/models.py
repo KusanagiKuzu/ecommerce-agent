@@ -569,3 +569,15 @@ class PlanEvent(Base):
     message: Mapped[str] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime)
     detail: Mapped[dict] = mapped_column(JSON)
+
+
+class ReportRead(Base):
+    """计划归属单一发起人。阅读回执绑定不可变的复查事件，不推进计划版本。"""
+    __tablename__ = "business_report_reads"
+    __table_args__ = (ForeignKeyConstraint(
+        ["plan_id", "version"], ["business_plan_events.plan_id", "business_plan_events.version"],
+        ondelete="CASCADE",
+    ),)
+    plan_id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    read_at: Mapped[datetime] = mapped_column(DateTime)

@@ -34,6 +34,7 @@ import {
   FinanceTrendChart,
 } from "@/components/finance/FinanceTrendChart";
 import { AppShell } from "@/components/layout/AppShell";
+import { AdReportsDialog } from "@/components/operations/AdReportsDialog";
 import { ALERT_TYPE_LABELS, useInvestigationPanel } from "@/components/operations/InvestigationPanel";
 import { StructuredDiagnosisView } from "@/components/operations/StructuredDiagnosisView";
 import { Button } from "@/components/ui/button";
@@ -1148,6 +1149,9 @@ export function OverviewPage() {
             </span>
           </div>
           <div className="no-print flex flex-wrap items-center gap-1.5">
+            {canInvestigate && statusQuery.data?.ad_reports_enabled && (
+              <AdReportsDialog stores={investigationStores} />
+            )}
             {canInvestigate && investigation.archive}
             <Button
               variant="ghost"

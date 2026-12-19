@@ -2,7 +2,13 @@ import { apiFetch } from "./client";
 import type { AdPeriod, AdScope } from "./adReports";
 
 export type PlanAction = "approve" | "deny" | "pause" | "resume" | "cancel" | "retry";
-export type PlanCommand = { goal: string; days: number; version?: number } | { version: number; action: PlanAction };
+export type PlanCommand =
+  | { goal: string; days: number; version?: number }
+  | { version: number; action: PlanAction }
+  | { version: number; candidate_id: string }
+  | { version: number; days: number };
+
+export type PlanScope = Omit<AdScope, "first_day" | "last_day">;
 
 interface SalesPeriod {
   orders: number;
@@ -20,7 +26,7 @@ export interface PlanEvidence {
     captured_day: string;
     sources: { id: number; day: string; orders: number | null; sales: string | null; ad_spend: string | null }[];
   };
-  attribution?: { previous?: AdPeriod; current?: AdPeriod; scope?: AdScope | null; reason?: string };
+  attribution?: { previous?: AdPeriod; current?: AdPeriod; scope?: PlanScope | null; reason?: string };
 }
 
 type PlanStep = { status: string; attempts: number } & (
@@ -29,25 +35,40 @@ type PlanStep = { status: string; attempts: number } & (
   | { tool: "assess" | "review"; result: (PlanEvidence & { summary: string }) | null }
 );
 
-export interface BusinessPlan {
+export interface PlanRound {
+  round: number;
+  days: number;
+  steps: PlanStep[];
+  ad_scope: PlanScope | null;
+}
+
+export interface BusinessPlan extends PlanRound {
   goal: string;
   objective: string;
-  days: number;
+  candidates: { id: string; scope: PlanScope }[];
+  history: PlanRound[];
+  can_extend: boolean;
   version: number;
   owner: string;
-  status: "ready" | "running" | "waiting_approval" | "waiting_review" | "paused" | "cancelled" | "denied" | "blocked" | "completed";
+  status: "ready" | "running" | "waiting_scope" | "waiting_approval" | "waiting_review" | "paused" | "cancelled" | "denied" | "blocked" | "completed";
   wake_at: string | null;
-  steps: PlanStep[];
   events: { version: number; actor: string; message: string; created_at: string }[];
   actions: PlanAction[];
 }
 
 const path = (id: number) => `/api/investigations/${id}/plan`;
 
+function endpoint(command: PlanCommand) {
+  if ("action" in command) return "/action";
+  if ("candidate_id" in command) return "/select";
+  if ("goal" in command) return command.version ? "/revise" : "";
+  return "/extend";
+}
+
 export const plansApi = {
   read: (id: number, signal: AbortSignal) => apiFetch<BusinessPlan | null>(path(id), { signal }),
   submit: (id: number, command: PlanCommand) => apiFetch<BusinessPlan>(
-    path(id) + ("action" in command ? "/action" : command.version ? "/revise" : ""),
+    path(id) + endpoint(command),
     { method: "POST", body: JSON.stringify(command) },
   ),
 };

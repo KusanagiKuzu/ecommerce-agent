@@ -5,10 +5,11 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, select
 
 from app.auth.dependencies import get_current_user
@@ -16,6 +17,7 @@ from app.db.models import AdFact, AdImport, StoreMembership, utc_now
 from app.db.session import begin_immediate
 from app.deps import get_db
 from app.importers.ad_report import COLUMNS, parse_report
+from app.metrics.ad_attribution import summarize_period
 from app.routes.investigations import allowed_stores
 
 router = APIRouter(prefix="/api/ad-reports", tags=["模拟广告日报"])
@@ -174,3 +176,79 @@ def history(store: str, user=Depends(get_current_user), db=Depends(get_db)):
         })
         seen.add(fact.key)
     return result
+
+
+SCOPE_FIELDS = ("platform", *(k for k in DIMENSIONS if k != "day"))
+
+
+class ReportScope(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_max_length=100)
+    store: str
+    platform: str
+    account: str
+    site: str
+    timezone: str
+    campaign: str
+    ad_type: str
+    window_days: int = Field(ge=1, le=90, strict=True)
+    currency: str
+    level: Literal["campaign", "product"]
+    object_id: str
+    first_day: date | None = None
+    last_day: date | None = None
+
+
+class ReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope: ReportScope
+    start: date
+    end: date
+    sku: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def business_day(cls, value):
+        if not isinstance(value, str) or len(value) != 10 or value[4] != "-" or value[7] != "-":
+            raise ValueError("经营日须为 YYYY-MM-DD")
+        return value
+
+
+@router.get("/scopes")
+def scopes(store: str, sku: str | None = None, user=Depends(get_current_user), db=Depends(get_db)):
+    platform = _platform(db, user, store)
+    fields = [getattr(AdFact, key) for key in SCOPE_FIELDS]
+    query = select(*fields, func.min(AdFact.day).label("first_day"),
+                   func.max(AdFact.day).label("last_day")).where(
+        AdFact.platform == platform, AdFact.store == store
+    )
+    if sku is not None:
+        query = query.where(AdFact.level == "product", AdFact.object_id == sku)
+    return [dict(row) for row in db.execute(query.group_by(*fields).order_by(*fields)).mappings()]
+
+
+@router.post("/review")
+def review(body: ReviewRequest, user=Depends(get_current_user), db=Depends(get_db)):
+    scope = body.scope
+    count = (body.end - body.start).days + 1
+    if not 1 <= count <= 90 or body.start.toordinal() <= count:
+        raise HTTPException(422, "请选择 1 至 90 天且可向前对比的区间")
+    platform = _platform(db, user, scope.store)
+    if scope.platform != platform or (body.sku is not None and (
+        scope.level != "product" or scope.object_id != body.sku
+    )):
+        raise HTTPException(404, "没有匹配的广告报表")
+    filters = [getattr(AdFact, k) == getattr(scope, k) for k in SCOPE_FIELDS]
+    if db.scalar(select(AdFact.key).where(*filters).limit(1)) is None:
+        raise HTTPException(404, "没有匹配的广告报表")
+    start = body.start - timedelta(days=count)
+    latest = select(AdFact.key, func.max(AdFact.revision).label("rev")).where(
+        *filters, AdFact.day.between(start, body.end)
+    ).group_by(AdFact.key).subquery()
+    rows = db.scalars(select(AdFact).join(
+        latest, (AdFact.key == latest.c.key) & (AdFact.revision == latest.c.rev)
+    )).all()
+    return {
+        "scope": scope.model_dump(exclude={"first_day", "last_day"}),
+        "current": summarize_period(rows, body.start, body.end),
+        "previous": summarize_period(rows, start, body.start - timedelta(days=1)),
+    }

@@ -287,3 +287,123 @@ class AdReportTests(unittest.TestCase):
             self.assertCountEqual([r.status_code for r in results], [200, 409])
         self.assertCountEqual([(r["revision"], r["current"]) for r in self._history()],
                               [(1, False), (2, True)])
+
+    def _scopes(self, store="A", user=None, expected=200, **filters):
+        response = self.client.get(f"{API}/scopes", headers=user or self.admin,
+                                   params={"store": store, **filters})
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    def _review(self, scope, start=ROW["day"], end=ROW["day"], user=None, expected=200, **extra):
+        response = self.client.post(f"{API}/review", headers=user or self.admin,
+                                    json=dict(scope=scope, start=start, end=end, **extra))
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    def test_review_two_period_totals_use_latest_revision(self):
+        # 前期合计 8 / 40、12 点击 4 单；本期修订后合计 10.01 / 32.01、2 点击 1 单。
+        rows = [
+            dict(day="2026-12-07", spend="1.00", attributed_sales="10.00", clicks=2, orders=1),
+            dict(day="2026-12-08", spend="7.00", attributed_sales="30.00", clicks=10, orders=3),
+            dict(day="2026-12-09", spend="2.00", attributed_sales="0", clicks=1, orders=0),
+            dict(spend="99.99"),
+        ]
+        original = self._confirm(self._preview(*[dict(row, as_of="2026-12-18T00:00:00Z") for row in rows]))
+        revised = self._confirm(self._preview(dict(
+            as_of="2026-12-19T00:00:00Z", spend="8.01", attributed_sales="32.01", clicks=1, orders=1,
+        )))
+        scope, = self._scopes()
+        self.assertEqual((scope["first_day"], scope["last_day"]), ("2026-12-07", "2026-12-10"))
+        result = self._review(scope, start="2026-12-09")
+        previous, current = result["previous"], result["current"]
+        self.assertEqual((previous["start"], previous["end"]), ("2026-12-07", "2026-12-08"))
+        self.assertEqual((current["start"], current["end"]), ("2026-12-09", "2026-12-10"))
+        for period, expected in [
+            (previous, {"acos": ("0.200000", "8.00", "40.00"), "cpc": ("0.67", "8.00", "12"),
+                        "conversion": ("0.333333", "4", "12"), "aov": ("10.00", "40.00", "4")}),
+            (current, {"acos": ("0.312715", "10.01", "32.01"), "cpc": ("5.01", "10.01", "2"),
+                       "conversion": ("0.500000", "1", "2"), "aov": ("32.01", "32.01", "1")}),
+        ]:
+            self.assertEqual(period["missing_days"], [])
+            self.assertEqual(period["pending_days"], [])
+            for key, values in expected.items():
+                metric = period["metrics"][key]
+                self.assertEqual((metric["value"], metric["numerator"], metric["denominator"]), values, key)
+                self.assertIsNone(metric["reason"])
+        self.assertCountEqual(
+            [(r["day"], r["as_of"], r["revision"], r["line"], r["batch_id"]) for r in current["sources"]],
+            [("2026-12-09", "2026-12-18T00:00:00Z", 1, 4, original["preview_id"]),
+             ("2026-12-10", "2026-12-19T00:00:00Z", 2, 2, revised["preview_id"])],
+        )
+
+    def test_review_zero_denominators_are_distinct_from_zero_results(self):
+        self._confirm(self._preview(
+            dict(day="2026-12-09", spend="0", attributed_sales="0", clicks=10, orders=0),
+            dict(spend="1", attributed_sales="0", clicks=0, orders=0),
+        ))
+        scope, = self._scopes()
+        result = self._review(scope)
+        previous = result["previous"]["metrics"]
+        self.assertEqual(previous["conversion"]["value"], "0.000000")
+        self.assertEqual(previous["cpc"]["value"], "0.00")
+        for metric in [previous["acos"], previous["aov"], *result["current"]["metrics"].values()]:
+            self.assertEqual(Decimal(metric["denominator"]), 0)
+            self.assertIsNone(metric["value"])
+            self.assertTrue(metric["reason"])
+
+    def test_review_site_midnight_maturity_and_missing_days(self):
+        self._confirm(self._preview(dict(as_of="2026-12-16T15:59:59Z")))
+        scope, = self._scopes()
+        pending = self._review(scope)["current"]
+        self.assertEqual(pending["pending_days"], ["2026-12-10"])
+        self.assertEqual(pending["metrics"]["conversion"]["value"], "0.200000")
+        self._confirm(self._preview(dict(as_of="2026-12-16T16:00:00Z")))
+        self.assertEqual(self._review(scope)["current"]["pending_days"], [])
+        incomplete = self._review(scope, start="2026-12-09", end="2026-12-11")
+        self.assertEqual(incomplete["current"]["missing_days"], ["2026-12-09", "2026-12-11"])
+        self.assertEqual(incomplete["previous"]["missing_days"], ["2026-12-06", "2026-12-07", "2026-12-08"])
+        for period in (incomplete["current"], incomplete["previous"]):
+            self.assertEqual(period["pending_days"], [])
+            for metric in period["metrics"].values():
+                self.assertIsNone(metric["value"])
+                self.assertTrue(metric["reason"])
+
+    def test_review_exact_scope_and_product_filter(self):
+        variants = [
+            dict(account="acc2"), dict(site="HK"), dict(ad_type="SB"),
+            dict(window_days=14), dict(currency="USD"), dict(level="campaign"),
+            dict(campaign="c2"), dict(object_id="c10"),
+        ]
+        self._confirm(self._preview(dict(level="product", spend="2", attributed_sales="10"),
+                                    *[{"level": "product", **row} for row in variants]))
+        self.assertEqual(len(self._scopes()), len(variants) + 1)
+        products = self._scopes(sku="c1")
+        self.assertEqual(len(products), 7)
+        self.assertTrue(all(s["level"] == "product" and s["object_id"] == "c1" for s in products))
+        scope, = [s for s in products if all(s[k] == ROW[k] for k in (
+            "account", "site", "campaign", "window_days", "currency", "ad_type",
+        ))]
+        current = self._review(scope, sku="c1")["current"]
+        self.assertEqual(len(current["sources"]), 1)
+        self.assertEqual(current["metrics"]["acos"]["value"], "0.200000")
+        campaign, = [s for s in self._scopes() if s["level"] == "campaign"]
+        self._review(campaign, sku="c1", expected=404)
+        self._review(scope, sku="c10", expected=404)
+        for override in [dict(account="unknown"), dict(platform="jd"), dict(timezone="UTC")]:
+            self._review({**scope, **override}, expected=404)
+
+    def test_review_cross_store_revocation_and_date_validation(self):
+        self._confirm(self._preview({}))
+        self._confirm(self._preview(dict(store="B", spend="90.00"), user=self.operator), user=self.operator)
+        scope, = self._scopes()
+        other, = self._scopes(store="B", user=self.operator)
+        self._scopes(store="B", expected=404)
+        self._review(other, expected=404)
+        self.assertEqual(self._review(scope)["current"]["metrics"]["acos"]["numerator"], "10.01")
+        for start in ("2026-12-11", "2026-11-31", "2026-09-11", "2026-12-10T00:00:00Z", 1796860800):
+            self._review(scope, start=start, expected=422)
+        self._review(scope, start="2026-09-12")
+        with self.app.state.sessions.begin() as db:
+            db.execute(delete(StoreMembership).where(StoreMembership.user_id == self.admin_id))
+        self._scopes(expected=404)
+        self._review(scope, expected=404)

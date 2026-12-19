@@ -33,6 +33,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { ReportBell } from "./ReportBell";
 
 interface NavItem {
   label: string;
@@ -394,8 +395,8 @@ export function AppShell({
 
       {/* Pure open white main canvas */}
       <div className="flex min-w-0 flex-1 flex-col bg-canvas">
-        <header className="no-print sticky top-0 z-20 flex h-16 items-center justify-between gap-4 border-b border-border-subtle bg-canvas/90 px-6 xl:px-8 backdrop-blur-md">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="no-print sticky top-0 z-20 flex h-16 items-center gap-2 border-b border-border-subtle bg-canvas/90 px-3 sm:gap-4 sm:px-6 xl:px-8 backdrop-blur-md">
+          <div className="mr-auto flex shrink-0 items-center gap-2 sm:gap-3">
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
@@ -409,8 +410,9 @@ export function AppShell({
             </h1>
           </div>
           {headerRight && (
-            <div className="flex shrink-0 flex-wrap items-center gap-2.5">{headerRight}</div>
+            <div className="flex min-w-0 items-center gap-2.5 overflow-x-auto py-1 [&>*]:shrink-0">{headerRight}</div>
           )}
+          {status?.ad_reports_enabled && user && <ReportBell key={user.username} username={user.username} />}
         </header>
 
         <main

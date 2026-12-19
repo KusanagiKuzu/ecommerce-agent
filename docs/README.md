@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-19 · 广告报表与修订](handoff/2026-12-19/01-ad-reports.md)
+**当前交接**　[2026-12-19 · 广告归因复盘](handoff/2026-12-19/02-attribution.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

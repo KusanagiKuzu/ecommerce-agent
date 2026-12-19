@@ -25,6 +25,16 @@
 
 ## 直接测试接口
 
+### B4 只读复盘
+
+GET /scopes?store=店名 返回可选的精确报表范围，追加 sku 参数时仅匹配该商品级对象。POST /review 提交一条完整 scope、含首尾的 start 与 end（YYYY-MM-DD，最多 90 天）和可选 sku。服务端重新校验店铺及范围，返回本期与紧邻的等长上期。调查页默认以告警日为本期，报表页默认使用最新日报日。
+
+[指标计算](../../../app/metrics/ad_attribution.py)先取每个业务键的最高修订，再分别汇总分子分母。缺日整期不出指标，零分母只影响相关指标。模拟约定以来源截至时间在站点当地的日期为准，达到经营日加窗口天数才视为窗口已满。未满列入 pending_days，数值仅供暂估。每行保留批次、来源行、日期、截至时间与修订号。
+
+按[本地工具说明](../2026-12-18/07-investigations.md)启动 MCP 时另设 `AURA_AD_REVIEWS=1` 可使用 list_ad_scopes 与 review_ad_attribution，无需打开写入。该选项仅供开发联调，未给线上聊天助手增加工具。
+
+### 报表导入
+
 复用当前用户登录令牌，在 [API](../../../app/routes/ad_reports.py) 的 `/api/ad-reports` 下调用。
 
 1. GET /template 下载样例，替换为已授权模拟店名。POST /preview 以 multipart 的 file 字段上传。预览保存文件摘要、解析结果、行号和操作计划，不写广告事实。未确认预览 30 分钟失效，后续成功预览时清理。

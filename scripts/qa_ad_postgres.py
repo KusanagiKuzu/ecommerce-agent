@@ -21,6 +21,7 @@ def run_tests(port, password):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from tests.test_ad_reports import AdReportTests
     from tests.test_business_plans import DurableTests
+    from tests.test_task_center import TaskCenterTests
 
     class PostgresAdReports(AdReportTests):
         def database_url(self):
@@ -35,8 +36,12 @@ def run_tests(port, password):
     class PostgresPlans(DurableTests):
         database_url = PostgresAdReports.database_url
 
+    class PostgresTaskCenter(TaskCenterTests):
+        database_url = PostgresAdReports.database_url
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(PostgresAdReports)
     suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PostgresPlans))
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(PostgresTaskCenter))
     return unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
 
 

@@ -41,6 +41,7 @@ from app.routes import (
     ad_reports,
     automation,
     business_plans,
+    task_center,
     permissions,
     chat,
     competitors,
@@ -206,6 +207,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         if settings.ad_reports_enabled:
             application.include_router(ad_reports.router)
             application.include_router(business_plans.router)
+            application.include_router(task_center.router)
 
     @application.exception_handler(ModelError)
     @application.exception_handler(McpError)
@@ -236,6 +238,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @application.get("/", include_in_schema=False)
     @application.get("/login", include_in_schema=False)
     @application.get("/competitors", include_in_schema=False)
+    @application.get("/tasks", include_in_schema=False)
     @application.get("/research", include_in_schema=False)
     @application.get("/market", include_in_schema=False)
     @application.get("/consumer", include_in_schema=False)

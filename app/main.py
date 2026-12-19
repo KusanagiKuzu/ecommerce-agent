@@ -40,6 +40,7 @@ from app.rag.vector_store import VectorStore
 from app.routes import (
     ad_reports,
     automation,
+    business_plans,
     permissions,
     chat,
     competitors,
@@ -51,6 +52,7 @@ from app.routes import (
     skills,
 )
 from app.services.chat_tasks import ChatTaskManager
+from app.services.business_plans import serve as serve_plans
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).with_name("static")
@@ -110,6 +112,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     research_agent = ProductResearchAgent(llm_client=model)
     operations_agent = OperationsAgent(llm_client=model)
     chat_graph = ChatGraph(sessions, model, memory_service=memory)
+    chat_graph.plans_enabled = settings.investigations_enabled and settings.ad_reports_enabled
     orchestrator = OrchestratorGraph(
         chat_graph=chat_graph,
         sessions=sessions,
@@ -128,11 +131,17 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     async def lifespan(application: FastAPI):
         init_session_factory(sessions)
         worker = None
+        stop_plans = asyncio.Event()
+        plan_worker = asyncio.create_task(serve_plans(sessions, stop_plans)) if chat_graph.plans_enabled else None
         try:
             if settings.scheduler_enabled:
                 worker = asyncio.create_task(scheduler.run())
             yield
         finally:
+            if plan_worker:
+                # to_thread 取消后 SQL 线程仍能运行。先等只读事务结束，再释放连接池。
+                stop_plans.set()
+                await plan_worker
             if worker:
                 worker.cancel()
                 with suppress(asyncio.CancelledError):
@@ -196,6 +205,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         application.include_router(investigations.router)
         if settings.ad_reports_enabled:
             application.include_router(ad_reports.router)
+            application.include_router(business_plans.router)
 
     @application.exception_handler(ModelError)
     @application.exception_handler(McpError)

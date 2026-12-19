@@ -542,3 +542,30 @@ class CopyDraft(Base):
     quality_score: Mapped[dict] = mapped_column(JSON, default=dict)
     keyword_coverage: Mapped[dict] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, index=True)
+
+
+class BusinessPlan(Base):
+    """每个成员在每条调查上拥有独立计划，步骤随计划版本原子提交。"""
+    __tablename__ = "business_plans"
+    __table_args__ = (UniqueConstraint("case_id", "owner_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    case_id: Mapped[int] = mapped_column(ForeignKey("investigations.id"))
+    owner_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    owner: Mapped[str] = mapped_column(String(64))
+    conversation: Mapped[str] = mapped_column(String(128))
+    scope: Mapped[dict] = mapped_column(JSON)
+    steps: Mapped[list] = mapped_column(JSON)
+    version: Mapped[int] = mapped_column()
+    status: Mapped[str] = mapped_column(String(24))
+    wake_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
+    approval_id: Mapped[str] = mapped_column(String(36))
+
+
+class PlanEvent(Base):
+    __tablename__ = "business_plan_events"
+    plan_id: Mapped[int] = mapped_column(ForeignKey("business_plans.id", ondelete="CASCADE"), primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    actor: Mapped[str] = mapped_column(String(64))
+    message: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime)
+    detail: Mapped[dict] = mapped_column(JSON)

@@ -1,6 +1,8 @@
 """广告调查专用对话入口。模型仅编排步骤，身份、调查和期限来自本轮请求。"""
 import asyncio
 import re
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 
@@ -10,6 +12,15 @@ from app.integrations.mcp_client import McpError
 from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, execution
 
 _COMMAND = re.compile(r"^(?:请)?(?:帮我)?(启动|创建|查看|查询|延长)广告调查")
+_FILTERS = {
+    "全部": "all", "待处理": "attention", "待审批": "waiting_approval", "待选择": "waiting_scope",
+    "待复查": "waiting_review", "等待复查": "waiting_review", "执行中": "active",
+    "已暂停": "paused", "需人工处理": "blocked", "复查完成": "completed", "已停止": "stopped",
+}
+_TASKS = re.compile(
+    r"^(?:请)?(?:帮我)?(?:查看|查询|列出|看看|有哪些|我有哪些)(?:我的)?"
+    rf"(?:(?P<label>{'|'.join(_FILTERS)})的?)?经营任务(?:中心)?"
+)
 _EXTENSION = re.compile(r"\s*[#＃]?\s*([1-9][0-9]{0,8})\s*(?:到|至)\s*([1-9]|[12][0-9]|30)\s*天[。！!]?")
 _SCOPE = re.compile(
     r"\s*[#＃]?\s*([1-9][0-9]{0,8})"
@@ -61,10 +72,13 @@ async def propose_steps(graph, days):
     return tool_arguments(_SCHEMA, fn.get("arguments"))["steps"]
 
 
-def _execute(turn, args):
+def _execute(turn, name, args):
     from app.services.business_plans import extend, propose, read
 
     with turn.sessions() as db:
+        if name == "list_business_tasks":
+            from app.services.task_center import list_tasks
+            return list_tasks(db, turn.owner, **args)
         if "steps" in args:
             return propose(db, turn.owner, **args, conversation_id=turn.conversation)
         if "version" in args:
@@ -77,7 +91,38 @@ async def _invoke(turn, name, args, cancel_event):
     if cancel_event and cancel_event.is_set():
         raise asyncio.CancelledError
     with execution(permission):
-        return await asyncio.to_thread(_execute, turn, args)
+        return await asyncio.to_thread(_execute, turn, name, args)
+
+
+def _next_action(item):
+    status = item["status"]
+    if item["case_status"] in ("completed", "ignored") and status not in ("completed", "cancelled", "denied"):
+        return "人工调查已关闭，如需继续请先重开"
+    if status == "waiting_review" and item["wake_at"]:
+        wake = datetime.fromisoformat(item["wake_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+        return f"等待复查，计划于北京时间 {wake:%Y-%m-%d %H:%M} 唤醒"
+    return {
+        "paused": "已暂停，可在详情继续执行",
+        "blocked": "需人工处理，请核对停止原因",
+        "completed": "复查已完成，请核对订单与费用变化",
+    }.get(status, _STATUS.get(status, "请查看调查详情"))
+
+
+def _task_list(label, page):
+    counts = page["counts"]
+    lines = [f"我的经营任务共 {counts['all']} 项，待处理 {counts['attention']} 项。"]
+    if page["total"]:
+        lines.append(f"{label}共 {page['total']} 项" + ("，展示前 5 项。" if page["total"] > 5 else "。"))
+    else:
+        lines.append(f"暂无{label if label != '全部' else ''}经营任务。")
+    for item in page["items"]:
+        # 导入字段只能作为行内文本展示，不能生成图片或跳转地址。
+        identity = " ".join(f"{item['store']} · {item['sku']}".split()).replace("`", "｀")
+        case_id = item["case_id"]
+        lines.append(f"- [调查 #{case_id}](/tasks?investigation={case_id}) · `{identity}` · "
+                     f"第 {item['round']} 轮 · {_next_action(item)}")
+    lines.append("前往[经营任务中心](/tasks)查看进度和处理待办。")
+    return "\n\n".join(lines)
 
 
 def _render(case_id, plan):
@@ -108,13 +153,31 @@ async def plan_answer(graph, context, cancel_event):
     """隔离于聊天历史、材料和其他工具。仅处理当前用户明确发出的完整指令。"""
     message = context["message"].strip()
     match = _COMMAND.match(message)
-    if not match:
+    tasks = _TASKS.match(message)
+    if not match and not tasks:
         return None
     turn = current.get()
     if not getattr(graph, "plans_enabled", False) or not turn:
         return "当前未启用广告调查计划。"
     if context.get("skill") and context["skill"]["id"] != "builtin:ad-audit":
         return "请移除当前技能或切换到广告投放诊断后再操作。"
+    emit = context.get("emit")
+    if tasks:
+        if message[tasks.end():] not in ("", "！", "!", "。", "？", "?"):
+            return "请单独发送「查看我的经营任务」或「有哪些待审批的经营任务」。"
+        label = tasks["label"] or "全部"
+        args = {"status": _FILTERS[label], "page_size": 5}
+        if callable(emit):
+            emit({"type": "tool_start", "tool": "经营任务中心", "args": args})
+        try:
+            answer = _task_list(label, await _invoke(turn, "list_business_tasks", args, cancel_event))
+        except HTTPException as exc:
+            answer = str(exc.detail)
+        except PermissionDenied as exc:
+            answer = str(exc)
+        if callable(emit):
+            emit({"type": "tool_end", "tool": "经营任务中心", "result": answer})
+        return answer
     extension = match[1] == "延长"
     scope = (_EXTENSION if extension else _SCOPE).fullmatch(message[match.end():])
     create = match[1] in {"启动", "创建"}
@@ -122,7 +185,6 @@ async def plan_answer(graph, context, cancel_event):
         return _HELP
     args = {"case_id": int(scope[1])}
     name = "propose_plan" if create else "read_plan"
-    emit = context.get("emit")
     try:
         if extension:
             existing = await _invoke(turn, "read_plan", args, cancel_event)

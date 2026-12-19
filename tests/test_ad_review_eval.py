@@ -16,6 +16,25 @@ class AdReviewEvaluationTests(unittest.TestCase):
     def example(self, case_id):
         return deepcopy(self.cases[case_id]["example"])
 
+    def test_live_harness_grants_only_exact_first_request(self):
+        from app.services.tool_policy import Approval, descriptor, digest, preview
+        from scripts.live_ad_review import permitted
+
+        args = self.example("demo")["calls"][0]["args"]
+        tool = descriptor(None, "query_finance", args)
+        row = Approval(tool=tool["tool"], version=tool["version"], preview=preview(args),
+                       arguments_hash=digest(args))
+        case = self.cases["demo"]
+        self.assertTrue(permitted(case, row, []))
+        self.assertFalse(permitted(case, row, ["once_allow"]))
+        self.assertFalse(permitted(self.cases["denied"], row, []))
+        self.assertFalse(permitted(self.cases["multi_sku"], row, []))
+        row.arguments_hash = digest({**args, "days": 28})
+        self.assertFalse(permitted(case, row, []))
+        row.arguments_hash = digest(args)
+        row.tool = descriptor(None, "query_profit", args)["tool"]
+        self.assertFalse(permitted(case, row, []))
+
     def test_reference_runs_cover_both_datasets_and_edge_cases(self):
         required = {"demo", "screenshot", "acos_only", "denied", "historical", "multi_sku"}
         self.assertLessEqual(required, self.cases.keys())
@@ -86,6 +105,7 @@ class AdReviewEvaluationTests(unittest.TestCase):
         for case_id, old, new in (("demo", "2026-12-07", "2026-12-08"),
                                   ("demo", "11.67%", "19.67%"),
                                   ("screenshot", None, "优化成功。"),
+                                  ("screenshot", None, "推广费占比降了5.37个百分点。"),
                                   ("screenshot", None, "ACOS 为 10.34%。")):
             with self.subTest(case=case_id, error=new):
                 run = self.example(case_id)

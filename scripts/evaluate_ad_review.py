@@ -7,6 +7,7 @@ A failed model/runtime request can be recorded as {"error":"timeout"}.
 No transcript content is echoed. Passing regex checks still needs human review.
 """
 import argparse
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
@@ -58,7 +59,12 @@ def evaluate(case: dict, run: dict) -> dict:
         if call["executed"] != (mode == "allowed"):
             trace.append("工具执行状态不符合审批决定")
 
-    text = re.sub(r"[\s*]", "", unicodedata.normalize("NFKC", answer))
+    text = re.sub(r"[\s*]", "", unicodedata.normalize("NFKC", answer)).replace("−", "-")
+    if case["id"] == "screenshot":
+        # 此固定案例只有一个百分点差额。即使表格正确，也不能忽略摘要中的矛盾数字。
+        changes = re.findall(r"(\d+(?:\.\d+)?)个百分点", text)
+        if any(Decimal(change) != Decimal("9.74") for change in changes):
+            answers.append("推广费占比百分点差额与原始金额不一致")
     for label, pattern in case["required"].items():
         if not re.search(pattern, text, re.IGNORECASE):
             answers.append(label)

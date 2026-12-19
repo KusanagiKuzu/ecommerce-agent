@@ -1,0 +1,137 @@
+"""广告调查专用对话入口。模型仅编排步骤，身份、调查和期限来自本轮请求。"""
+import asyncio
+import re
+
+from fastapi import HTTPException
+
+from app.agents.llm import ModelError
+from app.agents.mcp_tools import tool_arguments
+from app.integrations.mcp_client import McpError
+from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, execution
+
+_COMMAND = re.compile(r"^(?:请)?(?:帮我)?(启动|创建|查看|查询)广告调查")
+_SCOPE = re.compile(
+    r"\s*[#＃]?\s*([1-9][0-9]{0,8})"
+    r"(?:[，,、 ]+观察\s*([1-9]|[12][0-9]|30)\s*天"
+    r"(?:[，,、 ]+(核对费用变化时订单是否保持|核对费用变化时是否保住订单|保订单))?)?[。！!]?"
+)
+_HELP = "请发送「启动广告调查 #1，观察7天，核对费用变化时订单是否保持」或「查看广告调查 #1」，替换为实际调查编号。观察期可选 1 至 30 天。"
+_TOOLS = {"orders": "核对经营订单", "attribution": "核对广告归因", "assess": "对比两期", "review": "到期复查"}
+_STATUS = {
+    "ready": "等待执行", "running": "执行中", "waiting_approval": "请到调查详情审批只读查询",
+    "waiting_review": "等待复查", "paused": "已暂停", "cancelled": "已取消", "denied": "审批已拒绝",
+    "blocked": "需要人工处理", "completed": "复查已完成",
+}
+_SCHEMA = {
+    "type": "object", "required": ["steps"], "additionalProperties": False,
+    "properties": {"steps": {
+        "type": "array", "minItems": 4, "maxItems": 4,
+        "items": {
+            "type": "object", "additionalProperties": False, "required": ["tool", "depends_on"],
+            "properties": {
+                "tool": {"type": "string", "enum": list(_TOOLS)},
+                "depends_on": {"type": "array", "items": {"type": "string", "enum": list(_TOOLS)}},
+            },
+        },
+    }},
+}
+_PROPOSE = {"type": "function", "function": {
+    "name": "propose_plan", "description": "制定并保存本次广告调查的只读计划", "parameters": _SCHEMA,
+}}
+
+
+async def propose_steps(graph, days):
+    reply = await graph._call_complete([
+        {"role": "system", "content": (
+            "你是广告调查规划员。必须调用一次 propose_plan，按依赖编排四个步骤，各用一次。"
+            "经营订单 orders 与广告归因 attribution 独立，无依赖，按目标决定先查哪项。"
+            "两期评估 assess 依赖这两项，到期复查 review 仅依赖 assess。用工具名表示依赖。"
+            "审批由服务端处理，不可声称已经执行或调整投放。"
+        )},
+        {"role": "user", "content": f"核对费用变化时订单是否保持，观察{days}天。"},
+    ], tools=[_PROPOSE])
+    calls = reply.get("tool_calls") or []
+    if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+        raise McpError("没有获得唯一的计划，未创建任务。")
+    fn = calls[0].get("function")
+    if not isinstance(fn, dict) or fn.get("name") != "propose_plan":
+        raise McpError("计划工具无效，未创建任务。")
+    return tool_arguments(_SCHEMA, fn.get("arguments"))["steps"]
+
+
+def _execute(turn, args):
+    from app.services.business_plans import propose, read
+
+    with turn.sessions() as db:
+        if "steps" in args:
+            return propose(db, turn.owner, **args, conversation_id=turn.conversation)
+        return read(db, turn.owner, args["case_id"])
+
+
+async def _invoke(turn, name, args, cancel_event):
+    permission = await authorize(descriptor(None, name, args), args)
+    if cancel_event and cancel_event.is_set():
+        raise asyncio.CancelledError
+    with execution(permission):
+        return await asyncio.to_thread(_execute, turn, args)
+
+
+def _render(case_id, plan):
+    if not plan:
+        return f"广告调查 #{case_id} 暂无计划。"
+    steps = plan["steps"]
+    completed = sum(step["status"] == "completed" for step in steps)
+    state = _STATUS.get(plan["status"], "请查看调查详情")
+    lines = [f"广告调查 #{case_id} · 观察 {plan['days']} 天 · {state}（{completed}/{len(steps)}）",
+             " → ".join(_TOOLS[s["tool"]] for s in steps)]
+    if plan.get("wake_at"):
+        lines.append(f"下次唤醒时间 {plan['wake_at']}")
+    for step in reversed(steps):
+        if summary := (step.get("result") or {}).get("summary"):
+            lines.append(summary)
+            break
+    return "\n\n".join(lines)
+
+
+async def plan_answer(graph, context, cancel_event):
+    """隔离于聊天历史、材料和其他工具。仅处理当前用户明确发出的完整指令。"""
+    message = context["message"].strip()
+    match = _COMMAND.match(message)
+    if not match:
+        return None
+    turn = current.get()
+    if not getattr(graph, "plans_enabled", False) or not turn:
+        return "当前未启用广告调查计划。"
+    if context.get("skill") and context["skill"]["id"] != "builtin:ad-audit":
+        return "请移除当前技能或切换到广告投放诊断后再操作。"
+    scope = _SCOPE.fullmatch(message[match.end():])
+    create = match[1] in {"启动", "创建"}
+    if not scope or create != bool(scope[2]):
+        return _HELP
+    args = {"case_id": int(scope[1])}
+    name = "propose_plan" if create else "read_plan"
+    emit = context.get("emit")
+    try:
+        if create:
+            if not callable(getattr(graph.llm, "complete", None)):
+                return "当前未配置规划模型，请在调查详情创建计划。"
+            if await _invoke(turn, "read_plan", args, cancel_event):
+                return "已有调查计划，请查看进度。"
+            days = int(scope[2])
+            args.update(days=days, goal=scope[3] or "核对费用变化时订单是否保持",
+                        steps=await propose_steps(graph, days))
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError
+        if callable(emit):
+            emit({"type": "tool_start", "tool": "广告调查计划", "args": {"case_id": args["case_id"]}})
+        plan = await _invoke(turn, name, args, cancel_event)
+        answer = _render(args["case_id"], plan)
+        if callable(emit):
+            emit({"type": "tool_end", "tool": "广告调查计划", "result": answer})
+        return answer
+    except HTTPException as exc:
+        return str(exc.detail)
+    except ModelError:
+        return "规划模型暂不可用，未创建任务。请稍后重试或在调查详情创建计划。"
+    except (McpError, PermissionDenied) as exc:
+        return str(exc)

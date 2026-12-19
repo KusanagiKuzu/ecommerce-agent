@@ -22,6 +22,7 @@ from app.agents.amazon_research import (
     shopee_site,
 )
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
+from app.agents.plan_chat import plan_answer
 from app.agents.product_research_agent import research_context
 from app.db.models import DailyReport, Research, Watch
 from app.integrations.market_platforms import load_market_platforms
@@ -596,6 +597,12 @@ class OrchestratorGraph:
         if effective_cancel is not None and context.get("cancel_event") is not effective_cancel:
             context = {**context, "cancel_event": effective_cancel}
         _check_cancelled(effective_cancel)
+
+        answer = await plan_answer(self.chat_graph, context, effective_cancel)
+        if answer is not None:
+            if context.get("stream_tokens") and callable(context.get("emit")):
+                context["emit"]({"type": "token", "content": answer})
+            return {"answer": answer, "sources": []}
 
         state = self._new_state(context)
         if context.get("skill"):

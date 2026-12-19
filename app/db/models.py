@@ -193,6 +193,53 @@ class CaseEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime)
 
 
+class AdImport(Base):
+    """预览时冻结解析结果，确认后保留每行的处理决定。"""
+
+    __tablename__ = "ad_imports"
+    __table_args__ = (UniqueConstraint("store", "platform", "id"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    store: Mapped[str] = mapped_column(String(100))
+    platform: Mapped[str] = mapped_column(String(32))
+    actor: Mapped[str] = mapped_column(String(64))
+    digest: Mapped[str] = mapped_column(String(64))
+    rows: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class AdFact(Base):
+    """模拟广告日报。相同业务键的最高修订号为当前值。"""
+
+    __tablename__ = "ad_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(["store", "platform", "batch_id"],
+                             ["ad_imports.store", "ad_imports.platform", "ad_imports.id"]),
+        UniqueConstraint("batch_id", "line"),
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(36))
+    line: Mapped[int] = mapped_column()
+    store: Mapped[str] = mapped_column(String(100), index=True)
+    platform: Mapped[str] = mapped_column(String(32))
+    account: Mapped[str] = mapped_column(String(64))
+    site: Mapped[str] = mapped_column(String(64))
+    timezone: Mapped[str] = mapped_column(String(64))
+    day: Mapped[date] = mapped_column(Date)
+    campaign: Mapped[str] = mapped_column(String(64))
+    ad_type: Mapped[str] = mapped_column(String(64))
+    window_days: Mapped[int] = mapped_column()
+    currency: Mapped[str] = mapped_column(String(3))
+    level: Mapped[str] = mapped_column(String(16))
+    object_id: Mapped[str] = mapped_column(String(64))
+    as_of: Mapped[datetime] = mapped_column(DateTime)
+    spend: Mapped[Decimal] = mapped_column(Numeric(15, 2))
+    attributed_sales: Mapped[Decimal] = mapped_column(Numeric(15, 2))
+    clicks: Mapped[int] = mapped_column()
+    orders: Mapped[int] = mapped_column()
+
+
 class DailyReport(Base):
     __tablename__ = "daily_reports"
 

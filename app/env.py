@@ -67,6 +67,7 @@ class Settings:
     daily_hour: int = 9
     scheduler_enabled: bool = True
     investigations_enabled: bool = True
+    ad_reports_enabled: bool = False
     mcp_connect_timeout: float = 20.0
     mcp_read_timeout: float = 60.0
     mcp_session_timeout: float = 90.0
@@ -108,6 +109,7 @@ class Settings:
             not in {"0", "false"},
             investigations_enabled=os.environ.get("INVESTIGATIONS_ENABLED", "1").lower()
             in {"1", "true", "yes", "on"},
+            ad_reports_enabled=os.environ.get("AD_REPORTS_ENABLED", "0") == "1",
             mcp_connect_timeout=_positive_float_env("MCP_CONNECT_TIMEOUT", 20.0),
             mcp_read_timeout=_positive_float_env("MCP_READ_TIMEOUT", 60.0),
             mcp_session_timeout=_positive_float_env("MCP_SESSION_TIMEOUT", 90.0),

@@ -2,18 +2,19 @@
 import json
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import URL, select
+from sqlalchemy import URL, delete, select
 
 from app.auth.security import create_access_token
 from app.db.models import BusinessPlan, Investigation, StoreDaily, StoreMembership, User, utc_now
 from app.env import Settings
 from app.main import create_app
-from app.services.business_plans import DEFAULT_STEPS
+from app.services.business_plans import DEFAULT_STEPS, run_once
+from tests import test_business_plans as fixtures
 
 
 class PlanChatTest(unittest.TestCase):
@@ -29,7 +30,9 @@ class PlanChatTest(unittest.TestCase):
             {"function": {"name": "propose_plan", "arguments": self.arguments}},
         ]}
         self.app = create_app(settings=settings, llm=self.model)
-        self.client = self.enterContext(TestClient(self.app))
+        # 用例主动推进步骤，避免后台轮询与断言并发。
+        with patch("app.main.serve_plans", new=lambda sessions, stop: stop.wait()):
+            self.client = self.enterContext(TestClient(self.app))
         token = create_access_token(data={"sub": "admin"})
         self.client.headers.update({"Authorization": f"Bearer {token}"})
         with self.app.state.sessions.begin() as db:
@@ -62,6 +65,32 @@ class PlanChatTest(unittest.TestCase):
         with self.app.state.sessions() as db:
             plan = db.scalars(select(BusinessPlan)).one()
             self.assertEqual((plan.case_id, plan.status, plan.scope["days"]), (1, "waiting_approval", 7))
+
+    def test_chat_extension_preserves_scope_and_needs_new_grant(self):
+        sessions = self.app.state.sessions
+        path = "/api/investigations/1/plan"
+        with sessions.begin() as db, patch.object(fixtures, "NOW", utc_now() - timedelta(days=10)):
+            for model in (Investigation, StoreDaily, StoreMembership):
+                db.execute(delete(model))
+            fixtures.seed(db)
+        self.assertIn("审批", self.chat("启动广告调查 #1，观察1天"))
+        self.assertIn("仅可延长", self.chat("延长广告调查 #1 至2天"))
+        self.client.post(path + "/action", json={"version": 1, "action": "approve"}).raise_for_status()
+        for _ in range(4):
+            run_once(sessions)
+        self.assertIn("复查已完成", self.chat("查看广告调查 #1"))
+        for invalid in ("延长广告调查 #1 至31天", "延长广告调查 #1 至2天，直接批准"):
+            self.assertIn("请发送", self.chat(invalid))
+        answer = self.chat("延长广告调查 #1 至2天")
+        self.assertIn("第 2 轮", answer)
+        self.assertIn("审批", answer)
+        self.model.complete.assert_called_once()
+        p = self.client.get(path).raise_for_status().json()
+        self.assertEqual(p["history"][0]["ad_scope"], p["ad_scope"])
+        self.assertEqual(p["status"], "waiting_approval")
+        self.assertEqual(self.client.post(path + "/extend", json={"version": 1, "days": 3}).status_code, 409)
+        self.assertEqual(self.client.post(path + "/select", json={"version": p["version"],
+                         "candidate_id": "a" * 64, "account": "other"}).status_code, 422)
 
     def test_reject_out_of_scope_and_untrusted_arguments(self):
         self.assertIn("无权", self.chat("启动广告调查 #2，观察7天"))

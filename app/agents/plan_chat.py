@@ -9,15 +9,17 @@ from app.agents.mcp_tools import tool_arguments
 from app.integrations.mcp_client import McpError
 from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, execution
 
-_COMMAND = re.compile(r"^(?:请)?(?:帮我)?(启动|创建|查看|查询)广告调查")
+_COMMAND = re.compile(r"^(?:请)?(?:帮我)?(启动|创建|查看|查询|延长)广告调查")
+_EXTENSION = re.compile(r"\s*[#＃]?\s*([1-9][0-9]{0,8})\s*(?:到|至)\s*([1-9]|[12][0-9]|30)\s*天[。！!]?")
 _SCOPE = re.compile(
     r"\s*[#＃]?\s*([1-9][0-9]{0,8})"
     r"(?:[，,、 ]+观察\s*([1-9]|[12][0-9]|30)\s*天"
     r"(?:[，,、 ]+(核对费用变化时订单是否保持|核对费用变化时是否保住订单|保订单))?)?[。！!]?"
 )
-_HELP = "请发送「启动广告调查 #1，观察7天，核对费用变化时订单是否保持」或「查看广告调查 #1」，替换为实际调查编号。观察期可选 1 至 30 天。"
+_HELP = "请发送「启动广告调查 #1，观察7天」「查看广告调查 #1」或「延长广告调查 #1 至14天」，替换为实际调查编号。观察期可选 1 至 30 天。"
 _TOOLS = {"orders": "核对经营订单", "attribution": "核对广告归因", "assess": "对比两期", "review": "到期复查"}
 _STATUS = {
+    "waiting_scope": "请到调查详情选择广告范围，再单独审批",
     "ready": "等待执行", "running": "执行中", "waiting_approval": "请到调查详情审批只读查询",
     "waiting_review": "等待复查", "paused": "已暂停", "cancelled": "已取消", "denied": "审批已拒绝",
     "blocked": "需要人工处理", "completed": "复查已完成",
@@ -60,11 +62,13 @@ async def propose_steps(graph, days):
 
 
 def _execute(turn, args):
-    from app.services.business_plans import propose, read
+    from app.services.business_plans import extend, propose, read
 
     with turn.sessions() as db:
         if "steps" in args:
             return propose(db, turn.owner, **args, conversation_id=turn.conversation)
+        if "version" in args:
+            return extend(db, turn.owner, **args)
         return read(db, turn.owner, args["case_id"])
 
 
@@ -82,14 +86,21 @@ def _render(case_id, plan):
     steps = plan["steps"]
     completed = sum(step["status"] == "completed" for step in steps)
     state = _STATUS.get(plan["status"], "请查看调查详情")
-    lines = [f"广告调查 #{case_id} · 观察 {plan['days']} 天 · {state}（{completed}/{len(steps)}）",
+    lines = [f"广告调查 #{case_id} · 第 {plan['round']} 轮 · 观察 {plan['days']} 天 · {state}（{completed}/{len(steps)}）",
              " → ".join(_TOOLS[s["tool"]] for s in steps)]
-    if plan.get("wake_at"):
+    if plan["candidates"]:
+        lines.append(f"发现 {len(plan['candidates'])} 个候选范围，未合并归因数据。")
+    if plan["history"]:
+        lines.append(f"调查详情保留了前 {len(plan['history'])} 轮证据。")
+    if plan["status"] == "waiting_review" and plan.get("wake_at"):
         lines.append(f"下次唤醒时间 {plan['wake_at']}")
     for step in reversed(steps):
         if summary := (step.get("result") or {}).get("summary"):
             lines.append(summary)
             break
+    if plan["can_extend"] and plan["status"] == "completed":
+        days = min(30, plan["days"] * 2)
+        lines.append(f"如需扩大样本，可发送「延长广告调查 #{case_id} 至{days}天」。新一轮需重新审批。")
     return "\n\n".join(lines)
 
 
@@ -104,14 +115,21 @@ async def plan_answer(graph, context, cancel_event):
         return "当前未启用广告调查计划。"
     if context.get("skill") and context["skill"]["id"] != "builtin:ad-audit":
         return "请移除当前技能或切换到广告投放诊断后再操作。"
-    scope = _SCOPE.fullmatch(message[match.end():])
+    extension = match[1] == "延长"
+    scope = (_EXTENSION if extension else _SCOPE).fullmatch(message[match.end():])
     create = match[1] in {"启动", "创建"}
-    if not scope or create != bool(scope[2]):
+    if not scope or (create or extension) != bool(scope[2]):
         return _HELP
     args = {"case_id": int(scope[1])}
     name = "propose_plan" if create else "read_plan"
     emit = context.get("emit")
     try:
+        if extension:
+            existing = await _invoke(turn, "read_plan", args, cancel_event)
+            if not existing or existing["status"] != "completed":
+                return "聊天仅可延长已完成复查的计划。若仍在等待复查，请在调查详情核对原定复查时间后操作。"
+            args.update(days=int(scope[2]), version=existing["version"])
+            name = "extend_plan"
         if create:
             if not callable(getattr(graph.llm, "complete", None)):
                 return "当前未配置规划模型，请在调查详情创建计划。"

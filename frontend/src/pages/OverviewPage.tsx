@@ -123,7 +123,7 @@ export function OverviewPage() {
     staleTime: 30_000,
   });
 
-  const investigation = useInvestigationPanel();
+  const investigation = useInvestigationPanel(!!statusQuery.data?.ad_reports_enabled);
   const investigationStores = statusQuery.data?.investigations_enabled
     ? statusQuery.data.investigation_stores ?? []
     : [];

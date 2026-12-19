@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { adReportsApi, type AdReportRow } from "@/api/adReports";
 import { ApiError, getStoredUser } from "@/api/client";
+import { AdReview } from "./AdReview";
 import { Button } from "@/components/ui/button";
 import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger,
@@ -78,7 +79,8 @@ function History({ stores, initial }: { stores: string[]; initial?: string }) {
 }
 
 function ReportContent({ stores }: { stores: string[] }) {
-  const [showHistory, setShowHistory] = useState(false);
+  const [tab, setTab] = useState<"import" | "history" | "review">("import");
+  const showHistory = tab === "history";
   const [file, setFile] = useState<File>();
   const template = useMutation({ mutationFn: adReportsApi.download });
   const preview = useMutation({ mutationFn: adReportsApi.preview });
@@ -96,13 +98,16 @@ function ReportContent({ stores }: { stores: string[] }) {
         <DialogDescription>仅支持模拟 CSV。确认后写入 AURA 的广告报表，不会更改平台投放。</DialogDescription>
       </DialogHeader>
       <div className="mb-4 flex gap-2 border-b border-border-subtle pb-3">
-        <Button size="sm" variant={!showHistory ? "secondary" : "ghost"} aria-pressed={!showHistory}
-          onClick={() => setShowHistory(false)}>导入报表</Button>
+        <Button size="sm" variant={tab === "import" ? "secondary" : "ghost"} aria-pressed={tab === "import"}
+          onClick={() => setTab("import")}>导入报表</Button>
         <Button size="sm" variant={showHistory ? "secondary" : "ghost"} aria-pressed={showHistory}
-          disabled={busy} onClick={() => setShowHistory(true)}>修订历史</Button>
+          disabled={busy} onClick={() => setTab("history")}>修订历史</Button>
+        <Button size="sm" variant={tab === "review" ? "secondary" : "ghost"} aria-pressed={tab === "review"}
+          disabled={busy} onClick={() => setTab("review")}>归因复盘</Button>
       </div>
       {showHistory && <History stores={stores} initial={batch?.store} />}
-      <section hidden={showHistory} className="space-y-4">
+      {tab === "review" && <AdReview stores={stores} initial={batch?.store} />}
+      <section hidden={tab !== "import"} className="space-y-4">
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant="outline" disabled={template.isPending} onClick={() => template.mutate()}>
             <Download className="size-4" />下载样例
@@ -146,7 +151,7 @@ function ReportContent({ stores }: { stores: string[] }) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">仅保存新增和修订行，历史版本可追溯。</span>
               {confirm.data ? (
-                <Button onClick={() => setShowHistory(true)}>查看修订历史</Button>
+                <Button onClick={() => setTab("history")}>查看修订历史</Button>
               ) : (
                 <Button disabled={!changed || busy || !!error} onClick={() => confirm.mutate(batch.preview_id)}>
                   {confirm.isPending ? "正在导入…" : changed ? `确认导入 ${changed} 行` : "无可导入的变更"}

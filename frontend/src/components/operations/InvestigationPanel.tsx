@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { ApiError, getStoredUser } from "@/api/client";
 import { investigationsApi, type InvestigationStatus } from "@/api/investigations";
+import { AdReview } from "./AdReview";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { formatNumber, formatPct } from "@/lib/utils";
@@ -38,7 +39,7 @@ function errorMessage(error: Error) {
   return error.message;
 }
 
-export function useInvestigationPanel() {
+export function useInvestigationPanel(adsEnabled: boolean) {
   const [params, setParams] = useSearchParams();
   const target = params.get("investigation");
   const opener = useRef<HTMLElement | null>(null);
@@ -76,7 +77,7 @@ export function useInvestigationPanel() {
             </DialogDescription>
           </DialogHeader>
           {target && /^\d+$/.test(target) ? (
-            <Detail key={target} id={Number(target)} back={() => show("all")} />
+            <Detail adsEnabled={adsEnabled} key={target} id={Number(target)} back={() => show("all")} />
           ) : target ? (
             <Archive select={(id) => show(String(id))} />
           ) : null}
@@ -136,7 +137,8 @@ function Archive({ select }: { select: (id: number) => void }) {
   );
 }
 
-function Detail({ id, back }: { id: number; back: () => void }) {
+function Detail({ id, back, adsEnabled }: { id: number; back: () => void; adsEnabled: boolean }) {
+  const [review, setReview] = useState(false);
   const client = useQueryClient();
   const queryKey = ["investigation", getStoredUser()?.username, id];
   const detail = useQuery({
@@ -193,6 +195,14 @@ function Detail({ id, back }: { id: number; back: () => void }) {
           )}
         </section>
       </div>
+      {adsEnabled && (
+        <div className="mt-4 space-y-3">
+          <Button size="sm" variant="outline" aria-expanded={review} onClick={() => setReview(!review)}>
+            {review ? "收起归因复盘" : "查看归因复盘"}
+          </Button>
+          {review && <AdReview stores={[task.store]} sku={task.sku} investigationDay={task.date} />}
+        </div>
+      )}
       <h4 className="mt-5 font-semibold">跟进记录</h4>
       <ol className="mt-2 space-y-2 text-xs">
         {task.events.map((event) => (

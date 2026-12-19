@@ -180,6 +180,166 @@ os._exit(0)
         self.assertEqual(plan["steps"][0]["result"]["missing_days"], ["2026-12-19"])
         self.assertEqual(plan["steps"][-1]["result"]["orders"]["current"]["orders"], 6)
 
+    def add_campaign(self, account, campaign, first_line, offsets=(-1, 0)):
+        with self.sessions.begin() as db:
+            for line, offset in enumerate(offsets, first_line):
+                db.add(AdFact(
+                    store="A", platform="tmall", key=f"{account}:{campaign}:{offset}",
+                    revision=1, batch_id="batch", line=line, account=account, site="CN",
+                    timezone="Asia/Shanghai", day=NOW.date() + timedelta(days=offset),
+                    campaign=campaign, ad_type="SP", window_days=1, currency="CNY",
+                    level="product", object_id="JKT01", as_of=NOW + timedelta(days=2),
+                    spend="7.00", attributed_sales=100, clicks=120, orders=15,
+                ))
+
+    def drain(self):
+        for _ in range(6):
+            if not plans.run_once(self.sessions, self.clock):
+                return self.view()
+        self.fail("未按计划停止")
+
+    def choose(self, plan, candidate_id):
+        with self.sessions() as db:
+            return plans.select_scope(db, "admin", 1, plan["version"], candidate_id, self.now)
+
+    def extend(self, plan, days):
+        with self.sessions() as db:
+            return plans.extend(db, "admin", 1, plan["version"], days, self.now)
+
+    def test_select_scope_requires_fresh_approval_and_survives_restart(self):
+        self.add_campaign("other", "c", 3)
+        self.add_campaign("other", "new", 5)
+        self.act("approve")
+        pending = self.drain()
+        self.assertEqual(pending["status"], "waiting_scope")
+        self.assertIsNone(pending["wake_at"])
+        self.assertEqual(pending["steps"][0]["status"], "completed")
+        candidates = {(item["scope"]["account"], item["scope"]["campaign"]): item
+                      for item in pending["candidates"]}
+        self.assertEqual(set(candidates), {("acc", "c"), ("other", "c"), ("other", "new")})
+        with self.assertRaises(HTTPException):
+            self.choose(pending, "unknown")
+        item = candidates["other", "c"]
+        selected = self.choose(pending, item["id"])
+        self.assertEqual(selected["status"], "waiting_approval")
+        self.assertEqual(selected["ad_scope"], item["scope"])
+        with self.assertRaises(HTTPException):
+            self.choose(pending, candidates["acc", "c"]["id"])
+        with self.assertRaises(HTTPException):
+            self.act("approve", pending["version"])
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+        self.act("approve")
+        self.child("while run_once(sessions, clock): pass")
+        initial = self.view()
+        self.assertEqual(initial["status"], "waiting_review")
+        self.assertEqual(initial["steps"][0], pending["steps"][0])
+        self.assertEqual(initial["steps"][1]["result"]["scope"], item["scope"])
+        self.add_campaign("later", "c", 7)
+        self.now += timedelta(days=1)
+        result = self.drain()
+        self.assertEqual(result["status"], "completed")
+        review = result["steps"][-1]["result"]["attribution"]
+        self.assertEqual(review["scope"], item["scope"])
+        self.assertEqual([s["line"] for s in review["current"]["sources"]], [4])
+
+    def test_deny_selected_scope_keeps_completed_orders(self):
+        self.add_campaign("acc", "second", 3)
+        self.act("approve")
+        pending = self.drain()
+        self.choose(pending, pending["candidates"][0]["id"])
+        denied = self.act("deny")
+        self.now += timedelta(days=2)
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(denied["steps"][0], pending["steps"][0])
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+        with self.assertRaises(HTTPException):
+            self.extend(denied, 2)
+
+    def test_competing_scope_choices_accept_only_one_version(self):
+        self.add_campaign("other", "c", 3)
+        self.act("approve")
+        pending = self.drain()
+
+        def select_candidate(candidate):
+            try:
+                return self.choose(pending, candidate["id"])["ad_scope"]
+            except HTTPException as error:
+                self.assertEqual(error.status_code, 409)
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(select_candidate, pending["candidates"]))
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual(self.view()["ad_scope"], next(filter(bool, results)))
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+
+    def test_revocation_prevents_scope_choice(self):
+        self.add_campaign("other", "c", 3)
+        self.act("approve")
+        pending = self.drain()
+        with self.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        with self.assertRaises(HTTPException):
+            self.choose(pending, pending["candidates"][0]["id"])
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+
+    def test_review_first_discovers_multiple_scopes(self):
+        with self.sessions.begin() as db:
+            db.execute(delete(AdFact))
+        self.act("approve")
+        first = self.drain()
+        self.assertEqual(first["status"], "waiting_review")
+        self.add_campaign("acc", "one", 3)
+        self.add_campaign("acc", "two", 5)
+        self.now += timedelta(days=1)
+        pending = self.drain()
+        self.assertEqual(pending["status"], "waiting_scope")
+        chosen = pending["candidates"][0]
+        self.assertEqual(self.choose(pending, chosen["id"])["status"], "waiting_approval")
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+        self.act("approve")
+        done = self.drain()
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["steps"][:3], first["steps"][:3])
+        self.assertEqual(done["steps"][-1]["result"]["attribution"]["scope"], chosen["scope"])
+
+    def test_extension_pins_scope_and_preserves_every_round(self):
+        self.act("approve")
+        self.now += timedelta(days=1)
+        first = self.drain()
+        self.assertEqual(first["status"], "completed")
+        self.assertTrue(first["can_extend"])
+        original_scope = first["steps"][1]["result"]["scope"]
+        self.add_campaign("other", "c", 3)
+        for invalid in (1, 31):
+            with self.assertRaises(HTTPException):
+                self.extend(first, invalid)
+        second = self.extend(first, 2)
+        self.assertEqual((second["status"], second["round"]), ("waiting_approval", 2))
+        self.assertEqual(second["ad_scope"], original_scope)
+        self.assertEqual(second["history"][0]["steps"], first["steps"])
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+        with self.assertRaises(HTTPException):
+            self.extend(first, 3)
+        self.act("approve")
+        waiting = self.drain()
+        self.assertEqual(waiting["status"], "waiting_review")
+        self.assertEqual(waiting["steps"][1]["result"]["scope"], original_scope)
+        orders = waiting["steps"][0]["result"]
+        self.assertEqual((orders["start"], orders["end"]), ("2026-12-17", "2026-12-20"))
+        self.assertTrue(waiting["can_extend"])
+        third = self.extend(waiting, 3)
+        self.assertEqual(third["round"], 3)
+        denied = self.act("deny")
+        self.now += timedelta(days=4)
+        self.assertFalse(plans.run_once(self.sessions, self.clock))
+        self.assertEqual(denied["status"], "denied")
+        rounds = {h["round"]: h for h in self.view()["history"]}
+        self.assertEqual(set(rounds), {1, 2})
+        for index, previous in enumerate((first, waiting), 1):
+            self.assertEqual(rounds[index]["days"], previous["days"])
+            self.assertEqual(rounds[index]["steps"], previous["steps"])
+
     def test_policy_revoked(self):
         self.act("approve")
         with self.sessions.begin() as db:

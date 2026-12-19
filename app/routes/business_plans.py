@@ -26,6 +26,28 @@ class Revision(Goal):
     version: int = Field(strict=True, gt=0)
 
 
+class ScopeSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, gt=0)
+    candidate_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class Extension(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, gt=0)
+    days: int = Field(strict=True, ge=2, le=30)
+
+
+@router.post("/select")
+def select_scope(case_id: int, body: ScopeSelection, user=Depends(get_current_user), db=Depends(get_db)):
+    return plans.select_scope(db, user.username, case_id, body.version, body.candidate_id)
+
+
+@router.post("/extend")
+def extend(case_id: int, body: Extension, user=Depends(get_current_user), db=Depends(get_db)):
+    return plans.extend(db, user.username, case_id, body.version, body.days)
+
+
 @router.post("/revise")
 def revise(case_id: int, body: Revision, user=Depends(get_current_user), db=Depends(get_db)):
     return plans.revise(db, user.username, case_id, body.version, body.goal, body.days)

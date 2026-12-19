@@ -10,6 +10,7 @@ from app.db.models import AdFact, Investigation, StoreDaily
 from app.metrics.ad_attribution import summarize_period
 from app.metrics.ad_review import compare_ad_periods
 from app.routes.ad_reports import SCOPE_FIELDS
+from app.services.tool_policy import digest
 
 
 def _orders(db, case, start, end, today):
@@ -40,13 +41,15 @@ def _attribution(db, case, start, end, today, pinned):
     if pinned:
         bounds.extend(getattr(AdFact, key) == pinned[key] for key in SCOPE_FIELDS)
     fields = [getattr(AdFact, key) for key in SCOPE_FIELDS]
-    scopes = db.execute(select(*fields).where(*bounds).distinct().limit(2)).mappings().all()
+    scopes = db.execute(select(*fields).where(*bounds).distinct().order_by(*fields)).mappings().all()
     result = dict(source="ad_facts", captured_day=today.isoformat(), store=case.store,
                   platform=case.platform, sku=case.sku, start=start.isoformat(), end=end.isoformat())
     if not scopes:
         return {**result, "scope": pinned, "reason": "缺少匹配的商品级广告日报"}
     if len(scopes) > 1:
-        return {**result, "reason": "有多个广告范围，请人工确认账户、站点、活动和归因口径"}
+        # 只返回候选维度，不在用户选择前汇总任何候选的指标。
+        return {**result, "reason": "有多个广告范围，请人工确认账户、站点、活动和归因口径",
+                "candidates": [{"id": digest(dict(row)), "scope": dict(row)} for row in scopes]}
     scope = dict(scopes[0])
     latest = select(AdFact.key, func.max(AdFact.revision).label("rev")).filter_by(
         **scope
@@ -119,7 +122,8 @@ def _assess(orders, attribution, today):
     return {"summary": "。".join(note.rstrip("。") for note in notes) + "。", "complete": complete}
 
 
-def run_tool(db: Session, case: Investigation, tool: str, prior: dict, today: date, days: int) -> dict:
+def run_tool(db: Session, case: Investigation, tool: str, prior: dict, today: date, days: int,
+             *, ad_scope: dict | None = None) -> dict:
     """只读同一调查的两期。复查沿用已采纳的广告范围，返回新快照，不覆盖旧证据。"""
     if not 1 <= days <= 90 or not case.sku.strip():
         raise ValueError("需要有效商品及 1 至 90 天的观察期")
@@ -128,11 +132,11 @@ def run_tool(db: Session, case: Investigation, tool: str, prior: dict, today: da
     if tool == "orders":
         return _orders(db, case, start, end, today)
     if tool == "attribution":
-        return _attribution(db, case, start, end, today, None)
+        return _attribution(db, case, start, end, today, ad_scope)
     if tool == "assess":
         return _assess(prior["orders"], prior["attribution"], today)
     if tool == "review":
         orders = _orders(db, case, start, end, today)
-        attribution = _attribution(db, case, start, end, today, prior["attribution"].get("scope"))
+        attribution = _attribution(db, case, start, end, today, ad_scope or prior["attribution"].get("scope"))
         return {**_assess(orders, attribution, today), "orders": orders, "attribution": attribution}
     raise ValueError("未知调查工具")

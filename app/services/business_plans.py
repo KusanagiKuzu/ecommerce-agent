@@ -21,6 +21,7 @@ LIMIT = 3
 GRAPH = {"orders": [], "attribution": [], "assess": ["orders", "attribution"], "review": ["assess"]}
 DEFAULT_STEPS = [dict(tool=k, depends_on=v) for k, v in GRAPH.items()]
 ACTIONS = {
+    "waiting_scope": ["deny", "cancel"],
     "waiting_approval": ["approve", "deny", "cancel"],
     "ready": ["pause", "cancel"], "running": ["pause", "cancel"],
     "waiting_review": ["pause", "cancel"], "paused": ["resume", "cancel"],
@@ -94,13 +95,34 @@ def _iso(dt):
     return dt.replace(tzinfo=UTC).isoformat() if dt else None
 
 
+def _ad_scope(p):
+    if p.scope.get("ad_scope"):
+        return p.scope["ad_scope"]
+    for step in reversed(p.steps):
+        result = step["result"] or {}
+        if step["tool"] == "review":
+            result = result.get("attribution", {})
+        if step["tool"] in ("review", "attribution") and result.get("scope"):
+            return result["scope"]
+
+
+def _can_extend(p):
+    return p.status in ("completed", "waiting_review") and p.scope["days"] < 30
+
+
 def _view(db, p):
     events = db.scalars(select(PlanEvent).filter_by(plan_id=p.id).where(
-        PlanEvent.version <= p.version).order_by(PlanEvent.version))
-    return dict(**p.scope, version=p.version, owner=p.owner, status=p.status,
+        PlanEvent.version <= p.version).order_by(PlanEvent.version)).all()
+    scope = {**p.scope, "round": p.scope.get("round", 1), "ad_scope": _ad_scope(p)}
+    return dict(**scope, version=p.version, owner=p.owner, status=p.status,
+                candidates=events[-1].detail["candidates"] if p.status == "waiting_scope" else [],
+                can_extend=_can_extend(p),
+                history=[e.detail["archive"] for e in events if "archive" in e.detail],
                 wake_at=_iso(p.wake_at), steps=p.steps, actions=ACTIONS.get(p.status, []),
                 events=[dict(version=e.version, actor=e.actor, message=e.message,
-                             created_at=_iso(e.created_at), detail=e.detail) for e in events])
+                             created_at=_iso(e.created_at),
+                             detail={k: v for k, v in e.detail.items() if k not in ("archive", "candidates")})
+                        for e in events])
 
 
 def read(db, username, case_id):
@@ -139,8 +161,11 @@ def propose(db, username, case_id, goal, days, steps, conversation_id=None):
 
 
 def _valid_scope(p, case, approval):
+    # 兼容首期已签发的审批，不为历史范围补写默认字段而改变摘要。
+    expected = _scope(case, p.scope["goal"], p.scope["days"], p.steps)
+    expected.update({key: p.scope[key] for key in ("round", "ad_scope") if key in p.scope})
     return (case.status not in ("completed", "ignored")
-            and p.scope == _scope(case, p.scope["goal"], p.scope["days"], p.steps)
+            and p.scope == expected
             and approval.owner == p.owner and approval.arguments_hash == digest(p.scope)
             and approval.version == descriptor(None, "query_finance", {})["version"])
 
@@ -152,6 +177,7 @@ def revise(db, username, case_id, version, goal, days):
     user, case = _access(db, username, case_id)
     p = db.scalar(select(BusinessPlan).filter_by(case_id=case_id, owner_id=user.id).with_for_update())
     if (not p or version != p.version or p.status not in ("waiting_approval", "ready", "paused")
+            or p.scope.get("round", 1) != 1 or p.scope.get("ad_scope")
             or any(s["attempts"] or s["result"] is not None for s in p.steps)):
         raise HTTPException(409, "计划已变化或已开始执行，请刷新")
     grant = db.get(Approval, p.approval_id)
@@ -163,6 +189,59 @@ def revise(db, username, case_id, version, goal, days):
     result = _view(db, p)
     db.commit()
     return result
+
+
+def _lock_for_amendment(db, username, case_id, version):
+    begin_immediate(db)
+    user, case = _access(db, username, case_id)
+    p = db.scalar(select(BusinessPlan).filter_by(case_id=case_id, owner_id=user.id).with_for_update())
+    if not p or version != p.version:
+        raise HTTPException(409, "计划状态已变化，请刷新")
+    grant = db.get(Approval, p.approval_id)
+    if not grant or not _valid_scope(p, case, grant) or not _policy(db, p):
+        raise HTTPException(403, "调查范围或权限已变化")
+    return p, grant
+
+
+def _reapprove(db, p, username, now, message):
+    if not _policy(db, p):
+        raise HTTPException(403, "新范围的工具权限已拒绝")
+    _ask(db, p, now, message, username)
+    result = _view(db, p)
+    db.commit()
+    return result
+
+
+def select_scope(db, username, case_id, version, candidate_id, now=None):
+    p, _ = _lock_for_amendment(db, username, case_id, version)
+    if p.status != "waiting_scope":
+        raise HTTPException(409, "当前没有待选择的广告范围")
+    event = db.get(PlanEvent, (p.id, p.version))
+    selected = next((c["scope"] for c in event.detail["candidates"] if c["id"] == candidate_id), None)
+    if not selected:
+        raise HTTPException(422, "请从本次调查候选中选择广告范围")
+    p.scope = {**p.scope, "ad_scope": selected}
+    return _reapprove(db, p, username, now or utc_now(), "已选定广告范围，请核对后重新批准")
+
+
+def extend(db, username, case_id, version, days, now=None):
+    p, grant = _lock_for_amendment(db, username, case_id, version)
+    if not _can_extend(p):
+        raise HTTPException(409, "仅可延长等待复查或已完成复查的计划")
+    if type(days) is not int or not p.scope["days"] < days <= 30:
+        raise HTTPException(422, "新观察期须长于本轮且不超过 30 天")
+    now = now or utc_now()
+    number = p.scope.get("round", 1)
+    pinned = _ad_scope(p)
+    archive = dict(round=number, days=p.scope["days"], steps=p.steps, ad_scope=pinned,
+                   status=p.status, wake_at=_iso(p.wake_at), approval=p.approval_id)
+    if grant.status == "plan_allowed":
+        grant.status = "cancelled"
+    _event(db, p, "archived", f"已保存第 {number} 轮证据，原定复查停止", now,
+           actor=username, archive=archive)
+    p.steps = _steps([dict(tool=s["tool"], depends_on=s["depends_on"]) for s in p.steps])
+    p.scope = {**p.scope, "round": number + 1, "days": days, "ad_scope": pinned}
+    return _reapprove(db, p, username, now, f"第 {number + 1} 轮两期各 {days} 天，请重新批准")
 
 
 def change(db, username, case_id, version, action, now=None):
@@ -286,6 +365,14 @@ def finish_step(sessions, claim, result, clock=utc_now):
                    "读取失败，请人工重试" if stop else "读取失败，稍后重试", now,
                    wake=None if stop else now + timedelta(seconds=10 * step["attempts"]), tool=claim.tool)
             return False
+        ads = result.get("attribution", {}) if claim.tool == "review" else result
+        if claim.tool in ("attribution", "review") and ads.get("candidates"):
+            step.update(status="pending", attempts=0)
+            p.steps = steps
+            db.get(Approval, p.approval_id).status = "cancelled"
+            _event(db, p, "waiting_scope", ads["reason"], now, tool=claim.tool,
+                   candidates=ads["candidates"])
+            return True
         step.update(status="completed", result=result)
         status, wake, message = "ready", now, "已保存证据"
         if claim.tool == "assess":
@@ -323,7 +410,8 @@ def run_once(sessions, clock=utc_now):
         if claim.tool == "review" and last and last["attribution"].get("scope"):
             prior["attribution"] = last["attribution"]
         try:
-            result = run_tool(db, case, claim.tool, prior, (now + SHANGHAI).date(), p.scope["days"])
+            result = run_tool(db, case, claim.tool, prior, (now + SHANGHAI).date(), p.scope["days"],
+                              ad_scope=_ad_scope(p))
         except Exception as exc:
             logging.warning("调查步骤 %s 读取失败 %s", claim.tool, type(exc).__name__)
             result = None

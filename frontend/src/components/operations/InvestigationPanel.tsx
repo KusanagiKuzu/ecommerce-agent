@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { ApiError, getStoredUser } from "@/api/client";
 import { investigationsApi, type InvestigationStatus } from "@/api/investigations";
+import { PlanPanel } from "./PlanPanel";
 import { AdReview } from "./AdReview";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -73,7 +74,7 @@ export function useInvestigationPanel(adsEnabled: boolean) {
             <DialogDescription>
               {target === "all"
                 ? "涵盖你有权限查看的所有日期和店铺，清空日报后仍可继续跟进。"
-                : "调查进度独立于异常提醒，仅记录团队跟进情况。"}
+                : "调查进度独立于异常提醒，人工跟进和自动计划分别记录。"}
             </DialogDescription>
           </DialogHeader>
           {target && /^\d+$/.test(target) ? (
@@ -195,6 +196,7 @@ function Detail({ id, back, adsEnabled }: { id: number; back: () => void; adsEna
           )}
         </section>
       </div>
+      {adsEnabled && <PlanPanel task={task} />}
       {adsEnabled && (
         <div className="mt-4 space-y-3">
           <Button size="sm" variant="outline" aria-expanded={review} onClick={() => setReview(!review)}>

@@ -32,15 +32,15 @@ function Metric({ period, name, currency }: {
   );
 }
 
-function Comparison({ previous, current, currency }: {
-  previous: AdPeriod; current: AdPeriod; currency: string;
+export function Comparison({ previous, current, currency, snapshot = false }: {
+  previous: AdPeriod; current: AdPeriod; currency: string; snapshot?: boolean;
 }) {
   const periods = [previous, current];
   return (
     <section className="space-y-3 tabular-nums">
       <table className="w-full table-fixed text-sm">
         <caption className="pb-2 text-left text-xs text-muted-foreground">
-          两期均使用最新修订。金额单位为 {currency}，广告 ACOS 以归因销售额为分母。
+          {snapshot ? "两期显示本次采纳的版本。" : "两期均使用最新修订。"}金额单位为 {currency}，广告 ACOS 以归因销售额为分母。
         </caption>
         <thead className="bg-surface-subtle">
           <tr>

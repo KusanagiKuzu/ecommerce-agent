@@ -1,0 +1,3 @@
+store,account,site,timezone,day,campaign,ad_type,window_days,currency,level,object_id,as_of,spend,attributed_sales,clicks,orders
+测试通勤店,acct-demo,CN,Asia/Shanghai,2026-12-07,commute-search,search,7,CNY,campaign,commute-search,2026-12-08T01:00:00Z,80.00,400.00,120,8
+测试通勤店,acct-demo,CN,Asia/Shanghai,2026-12-07,commute-display,display,7,CNY,campaign,commute-display,2026-12-08T01:00:00Z,20.00,0.00,35,0

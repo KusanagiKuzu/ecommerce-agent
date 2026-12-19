@@ -87,7 +87,9 @@ class FakeSmartLLM:
         has_tool_msg = any(m.get("role") == "tool" for m in messages)
         if tools and not has_tool_msg and ("经营" in last or "概览" in last or "销量" in last):
             tool_names = {t["function"]["name"] for t in tools}
-            chosen = "local_overview" if "local_overview" in tool_names else next(iter(tool_names))
+            # 集合遍历可能随机选中利润或写入工具，导致概览测试等待无人处理的审批。
+            chosen = next((name for name in ("local_overview", "query_sales", "query_sku_list")
+                           if name in tool_names), tools[0]["function"]["name"])
             return {
                 "role": "assistant",
                 "content": "",

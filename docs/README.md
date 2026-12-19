@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-18 · 经营调查存档](handoff/2026-12-18/05-investigations.md)
+**当前交接**　[2026-12-19 · 广告报表与修订](handoff/2026-12-19/01-ad-reports.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 
@@ -14,6 +14,7 @@
 | 哪些能力保留或重构 | [02 总体架构](design/2026-12-18/02-architecture.md) | [架构评审](architecture_review_2026-12-18.md) |
 | 数据隔离、迁移、任务恢复 | [03 数据实体](design/2026-12-18/03-data.md) | [模型](../app/db/models.py) |
 | 调查授权、入口与 MCP 测试 | [07 调查存档](design/2026-12-18/07-investigations.md) | [页面与接口实测](verification/2026-12-18/investigations.md) |
+| 广告日报导入与修订 | [模拟契约](design/2026-12-19/ad-reports.md) | [双库与页面验证](verification/2026-12-19/ad-reports.md) |
 | Agent Loop 如何逐步用工具 | [04 智能体与技能](design/2026-12-18/04-agent-loop.md) | [技能验收](skill_scenarios.md) · [审批验收](approval_scenarios.md) |
 | 本轮开发与测试顺序 | [05 重构计划](design/2026-12-18/05-delivery.md) | [验证记录](verification/2026-12-18/baseline.md) |
 | 前端设计、原型、可用性 | [06 界面设计](design/2026-12-18/06-frontend.md) | [样式变量](../frontend/src/index.css) |

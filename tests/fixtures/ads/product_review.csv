@@ -1,0 +1,4 @@
+store,account,site,timezone,day,campaign,ad_type,window_days,currency,level,object_id,as_of,spend,attributed_sales,clicks,orders
+测试通勤店,acct-demo,CN,Asia/Shanghai,2026-12-06,winter,search,7,CNY,product,JKT01,2026-12-14T01:00:00Z,80.00,400.00,100,8
+测试通勤店,acct-demo,CN,Asia/Shanghai,2026-12-07,winter,search,7,CNY,product,JKT01,2026-12-09T01:00:00Z,30.00,300.00,60,3
+测试通勤店,acct-demo,CN,Asia/Shanghai,2026-12-08,winter,search,7,CNY,product,JKT01,2026-12-09T01:00:00Z,10.00,0.00,0,0

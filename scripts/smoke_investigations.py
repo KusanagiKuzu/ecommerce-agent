@@ -34,9 +34,16 @@ async def exercise(port, password, sessions):
         with sessions.begin() as db:
             change(db, STORE, "trial", True)
 
+        ads = (ROOT / "tests/fixtures/ads/product_review.csv").read_bytes()
+        preview = await api.post("/api/ad-reports/preview", files={"file": ("sample.csv", ads)})
+        plan = preview.raise_for_status().json()
+        assert all(row["action"] == "new" for row in plan["rows"])
+        confirmed = await api.post("/api/ad-reports/confirm", json={"preview_id": plan["preview_id"]})
+        confirmed.raise_for_status()
         params = StdioServerParameters(
             command=sys.executable, args=[str(ROOT / "scripts/investigation_mcp.py")],
-            env={"AURA_PORT": str(port), "AURA_TOKEN": token, "AURA_INVESTIGATION_WRITE": "1"},
+            env={"AURA_PORT": str(port), "AURA_TOKEN": token, "AURA_INVESTIGATION_WRITE": "1",
+                 "AURA_AD_REVIEWS": "1"},
         )
         async with stdio_client(params) as channels, ClientSession(*channels) as client:
             await client.initialize()
@@ -49,6 +56,14 @@ async def exercise(port, password, sessions):
                 return data.get("result", data)
 
             signals = await call("list_signals", store=STORE, day=DAY)
+            assert await call("list_ad_scopes", store=STORE, sku="BAG02") == []
+            scope, = await call("list_ad_scopes", store=STORE, sku="JKT01")
+            report = await call("review_ad_attribution", scope=scope, sku="JKT01", start=DAY, end=DAY)
+            assert report["previous"]["metrics"]["acos"]["value"] == "0.200000"
+            assert report["current"]["metrics"]["acos"]["value"] == "0.100000"
+            assert report["current"]["pending_days"] == [DAY]
+            assert report["current"]["sources"][0]["batch_id"] == plan["preview_id"]
+            print("PASS: product scope, attribution comparison and source batch via MCP")
             signal = next(item for item in signals if item["sku"] == "BAG02")
             opened = await call("open_investigation", **signal)
             assert opened == await call("open_investigation", **signal)
@@ -68,7 +83,7 @@ async def smoke(folder):
     os.environ.update(
         DATABASE_URL=str(URL.create("sqlite", database=str(folder / "trial.db"))),
         JWT_SECRET=secrets.token_urlsafe(32), ADMIN_USERNAME="trial", ADMIN_DEFAULT_PASSWORD=password,
-        SCHEDULER_ENABLED="false", INVESTIGATIONS_ENABLED="true", REDIS_URL=" ",
+        SCHEDULER_ENABLED="false", INVESTIGATIONS_ENABLED="true", AD_REPORTS_ENABLED="1", REDIS_URL=" ",
         RAG_EMBEDDING_MODEL=" ", HF_HUB_OFFLINE="1", DEEPSEEK_API_KEY=" ", LLM_PROVIDER="missing",
     )
     from app.main import app

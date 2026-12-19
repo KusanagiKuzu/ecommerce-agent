@@ -6,12 +6,12 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 
-def build_server(client: httpx.Client, *, allow_writes: bool = False) -> FastMCP:
+def build_server(client: httpx.Client, *, allow_writes: bool = False, ad_reviews: bool = False) -> FastMCP:
     server = FastMCP("AURA Investigations", log_level="WARNING")
 
-    def request(method, path="", **kwargs):
+    def request(method, path="", *, base="/api/investigations", **kwargs):
         try:
-            response = client.request(method, "/api/investigations" + path, **kwargs)
+            response = client.request(method, base + path, **kwargs)
         except httpx.RequestError:
             raise ValueError("无法连接本地 AURA，请核对端口和服务状态") from None
         if not response.is_success:
@@ -32,6 +32,22 @@ def build_server(client: httpx.Client, *, allow_writes: bool = False) -> FastMCP
     def get_investigation(case_id: int) -> dict[str, Any]:
         """读取调查首次依据与跟进历史。"""
         return request("GET", f"/{case_id}")
+
+    if ad_reviews:
+        @server.tool()
+        def list_ad_scopes(store: str, sku: str | None = None) -> list[dict]:
+            """获取单店模拟报表范围。传 SKU 时仅列出该商品的报表。"""
+            params = {"store": store}
+            if sku is not None:
+                params["sku"] = sku
+            return request("GET", "/scopes", base="/api/ad-reports", params=params)
+
+        @server.tool()
+        def review_ad_attribution(scope: dict[str, Any], start: str, end: str,
+                                  sku: str | None = None) -> dict[str, Any]:
+            """只读复盘一个完整范围。日期含首尾，缺日不可计算，pending_days 非空表示暂估。"""
+            return request("POST", "/review", base="/api/ad-reports",
+                           json={"scope": scope, "start": start, "end": end, "sku": sku})
 
     if allow_writes:
         @server.tool()
@@ -61,4 +77,5 @@ if __name__ == "__main__":
         base_url=f"http://127.0.0.1:{port}", trust_env=False, follow_redirects=False,
         headers={"Authorization": f"Bearer {token}"}, timeout=15,
     ) as client:
-        build_server(client, allow_writes=os.getenv("AURA_INVESTIGATION_WRITE") == "1").run()
+        build_server(client, allow_writes=os.getenv("AURA_INVESTIGATION_WRITE") == "1",
+                     ad_reviews=os.getenv("AURA_AD_REVIEWS") == "1").run()

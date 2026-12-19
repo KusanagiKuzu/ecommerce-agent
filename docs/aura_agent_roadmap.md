@@ -56,7 +56,7 @@
 - [x] B5 商品级只读调查复用审批表和权限规则，在调查详情单独批准。与总经营数据并列展示，标明分母和来源。[验证](verification/2026-12-19/durable-plans.md)
 - [x] B5 支持选择广告范围、重新审批和延长观察，保留各轮证据。[7 天至 14 天实测](verification/2026-12-20/review-rounds.md)
 - [x] [经营任务中心](design/2026-12-20/task-center.md)集中展示待选择、待批、到期复查和新结果，可从列表或助手返回原调查。[验收](verification/2026-12-20/task-center.md)
-- [ ] 对复查结果增加个人未读与已阅记录，区分后台完成、人工查看和调查结案。
+- [x] [主动汇报](design/2026-12-20/business-reports.md)按发起人和复查版本记录已阅，区分后台完成、人工查看和调查结案。[验收](verification/2026-12-20/business-reports.md)
 
 ### 批次 C · 方法与协作
 

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { useQuery } from "@tanstack/react-query";
 import { NavLink, useNavigate } from "react-router-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
@@ -9,6 +10,7 @@ import {
   ChevronDown,
   FileText,
   KeyRound,
+  ListChecks,
   LogOut,
   Menu,
   Moon,
@@ -42,6 +44,7 @@ const NAV_GROUPS: { title?: string; items: NavItem[] }[] = [
   {
     items: [
       { label: "运营总览", to: "/", icon: BarChart3 },
+      { label: "经营任务中心", to: "/tasks", icon: ListChecks },
       { label: "市场商品动态", to: "/competitors", icon: Activity },
     ],
   },
@@ -77,6 +80,15 @@ export function AppShell({
 }: AppShellProps) {
   const navigate = useNavigate();
   const user = status?.user || getStoredUser();
+  const pending = useQuery({
+    queryKey: ["task-center", user?.username, "attention-count"],
+    enabled: !!status?.ad_reports_enabled,
+    queryFn: ({ signal }) => apiFetch<{ attention: number }>("/api/business-tasks/attention", { signal }),
+    staleTime: 10_000,
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
   const [mobileOpen, setMobileOpen] = React.useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = React.useState(() => {
     try {
@@ -210,6 +222,7 @@ export function AppShell({
               )}
               <div className="space-y-1">
                 {group.items.map((item) => {
+                  if (item.to === "/tasks" && !status?.ad_reports_enabled) return null;
                   const Icon = item.icon;
                   return (
                     <NavLink
@@ -239,6 +252,10 @@ export function AppShell({
                             )}
                           />
                           {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                          {item.to === "/tasks" && !isActive && !sidebarCollapsed && pending.isSuccess && pending.data.attention > 0 && (
+                            <span className="ml-auto rounded-full bg-warning-soft px-2 text-xs tabular-nums text-warning"
+                              aria-label={`待我处理 ${pending.data.attention} 项`}>{pending.data.attention}</span>
+                          )}
                         </>
                       )}
                     </NavLink>

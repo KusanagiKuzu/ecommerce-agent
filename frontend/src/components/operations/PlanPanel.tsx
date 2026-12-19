@@ -269,6 +269,7 @@ export function PlanPanel({ task }: { task: Investigation }) {
       setEditing(null);
       await client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, plan);
+      void client.invalidateQueries({ queryKey: ["task-center"] });
     },
   });
   const error = query.error ?? command.error;

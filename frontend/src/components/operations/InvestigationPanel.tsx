@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useSearchParams } from "react-router-dom";
 import { ApiError, getStoredUser } from "@/api/client";
 import { investigationsApi, type InvestigationStatus } from "@/api/investigations";
 import { PlanPanel } from "./PlanPanel";
@@ -42,9 +42,12 @@ function errorMessage(error: Error) {
 
 export function useInvestigationPanel(adsEnabled: boolean) {
   const [params, setParams] = useSearchParams();
+  const client = useQueryClient();
+  const inCenter = useLocation().pathname === "/tasks";
   const target = params.get("investigation");
   const opener = useRef<HTMLElement | null>(null);
   function show(value: string | null) {
+    if (!value && inCenter) void client.invalidateQueries({ queryKey: ["task-center"] });
     if (!target && document.activeElement instanceof HTMLElement) opener.current = document.activeElement;
     setParams((current) => {
       if (value) current.set("investigation", value);
@@ -58,6 +61,7 @@ export function useInvestigationPanel(adsEnabled: boolean) {
   });
 
   return {
+    openCase: (id: number) => show(String(id)),
     archive: <Button size="sm" variant="outline" onClick={() => show("all")}>调查档案</Button>,
     create,
     error: create.error && errorMessage(create.error),
@@ -78,7 +82,7 @@ export function useInvestigationPanel(adsEnabled: boolean) {
             </DialogDescription>
           </DialogHeader>
           {target && /^\d+$/.test(target) ? (
-            <Detail adsEnabled={adsEnabled} key={target} id={Number(target)} back={() => show("all")} />
+            <Detail adsEnabled={adsEnabled} key={target} id={Number(target)} back={() => show(inCenter ? null : "all")} />
           ) : target ? (
             <Archive select={(id) => show(String(id))} />
           ) : null}
@@ -139,29 +143,37 @@ function Archive({ select }: { select: (id: number) => void }) {
 }
 
 function Detail({ id, back, adsEnabled }: { id: number; back: () => void; adsEnabled: boolean }) {
+  const inCenter = useLocation().pathname === "/tasks";
   const [review, setReview] = useState(false);
   const client = useQueryClient();
   const queryKey = ["investigation", getStoredUser()?.username, id];
   const detail = useQuery({
     queryKey,
     queryFn: () => investigationsApi.get(id),
+    refetchInterval: inCenter ? 30_000 : false,
+    refetchOnWindowFocus: inCenter,
     gcTime: 0,
     retry: false,
   });
   const task = detail.data;
   const change = useMutation({
     mutationFn: (status: InvestigationStatus) => investigationsApi.update(task!, status),
-    onSuccess: (updated) => client.setQueryData(queryKey, updated),
+    onSuccess: (updated) => {
+      client.setQueryData(queryKey, updated);
+      void client.invalidateQueries({ queryKey: ["task-center"] });
+    },
   });
   const error = detail.error || change.error;
-  const backButton = <Button size="sm" variant="secondary" disabled={change.isPending} onClick={back}>← 全部调查</Button>;
+  const backButton = <Button size="sm" variant="secondary" disabled={change.isPending} onClick={back}>
+    {inCenter ? "← 返回任务中心" : "← 全部调查"}
+  </Button>;
   if (error) return (
     <div className="space-y-4">
       {backButton}
       <Failure error={error} retry={() => { change.reset(); detail.refetch(); }} />
     </div>
   );
-  if (!task || detail.isFetching) return <p role="status">正在加载调查…</p>;
+  if (!task) return <p role="status">正在加载调查…</p>;
   const evidence = task.evidence;
   const context = evidence.rule_context;
   const closed = task.status === "completed" || task.status === "ignored";

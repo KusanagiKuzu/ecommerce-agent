@@ -1,7 +1,10 @@
 import * as React from "react";
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom";
 import { PendingApprovals } from "@/components/chat/ToolPermissions";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { operationsApi } from "@/api/operations";
+import { AppShell } from "@/components/layout/AppShell";
+import { Button } from "@/components/ui/button";
 import { getStoredUser } from "@/api/client";
 import { AssistantPage } from "@/pages/AssistantPage";
 import { CompetitorsPage } from "@/pages/CompetitorsPage";
@@ -22,6 +25,33 @@ const queryClient = new QueryClient({
   },
 });
 
+const TaskCenterPage = React.lazy(() => import("@/pages/TaskCenterPage"));
+
+function TaskCenterRoute() {
+  const status = useQuery({
+    queryKey: ["system-status"],
+    queryFn: operationsApi.getStatus,
+    refetchOnWindowFocus: true,
+    refetchInterval: 60_000,
+  });
+  if (status.isError || !status.data?.ad_reports_enabled) {
+    return (
+      <AppShell title="经营任务中心" status={status.isError ? undefined : status.data}>
+        <div className="space-y-3 py-8 text-center">
+          <p role="status">{status.isError ? "暂时无法核对店铺权限。" : status.isPending
+            ? "正在核对店铺权限…" : "尚未启用广告调查，或当前账号没有可查看的店铺。"}</p>
+          {!status.isPending && <Button variant="outline" onClick={() => status.refetch()}>重新检查</Button>}
+        </div>
+      </AppShell>
+    );
+  }
+  return (
+    <React.Suspense fallback={<p role="status" className="p-6">正在加载经营任务…</p>}>
+      <TaskCenterPage status={status.data} />
+    </React.Suspense>
+  );
+}
+
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const location = useLocation();
   const user = getStoredUser();
@@ -38,6 +68,7 @@ export function App() {
       <BrowserRouter>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/tasks" element={<RequireAuth><TaskCenterRoute /></RequireAuth>} />
           <Route
             path="/"
             element={

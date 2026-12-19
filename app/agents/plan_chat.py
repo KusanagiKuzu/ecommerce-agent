@@ -21,6 +21,11 @@ _TASKS = re.compile(
     r"^(?:请)?(?:帮我)?(?:查看|查询|列出|看看|有哪些|我有哪些)(?:我的)?"
     rf"(?:(?P<label>{'|'.join(_FILTERS)})的?)?经营任务(?:中心)?"
 )
+_REPORTS = re.compile(
+    r"(?:请)?(?:帮我)?(?:查看|查询|列出|看看|有哪些|我有哪些|有没有|我有没有)?(?:我的)?"
+    r"(?:(?P<label>未读|最近|最新|全部)的?)?(?:经营汇报|经营结果|经营通知|广告复查结果|复查结果)"
+    r"(?:有哪些|吗)?[。！!？?]?"
+)
 _EXTENSION = re.compile(r"\s*[#＃]?\s*([1-9][0-9]{0,8})\s*(?:到|至)\s*([1-9]|[12][0-9]|30)\s*天[。！!]?")
 _SCOPE = re.compile(
     r"\s*[#＃]?\s*([1-9][0-9]{0,8})"
@@ -76,6 +81,9 @@ def _execute(turn, name, args):
     from app.services.business_plans import extend, propose, read
 
     with turn.sessions() as db:
+        if name == "list_business_reports":
+            from app.services.business_reports import list_reports
+            return list_reports(db, turn.owner, **args)
         if name == "list_business_tasks":
             from app.services.task_center import list_tasks
             return list_tasks(db, turn.owner, **args)
@@ -108,6 +116,27 @@ def _next_action(item):
     }.get(status, _STATUS.get(status, "请查看调查详情"))
 
 
+def _case_link(item):
+    # 导入字段只能作为行内文本展示，不能生成图片或跳转地址。
+    identity = " ".join(f"{item['store']} · {item['sku']}".split()).replace("`", "｀")
+    case_id = item["case_id"]
+    return f"[调查 #{case_id}](/tasks?investigation={case_id}) · `{identity}` · 第 {item['round']} 轮"
+
+
+def _report_list(page, unread_only):
+    if not page["total"]:
+        return "暂无未读经营汇报。" if unread_only else "暂无经营汇报。广告调查完成复查后会在这里汇报。"
+    lines = [f"广告调查有 {page['unread']} 条未读经营汇报。" + ("仅展示最近 5 条。" if page["total"] > 5 else "")]
+    for item in page["items"]:
+        state = "已阅" if item["read_at"] else "未读"
+        when = datetime.fromisoformat(item["created_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
+        action = ("" if item["current"] else "历史结果，") + item["recommendation"]
+        lines.append(f"- {state} · {_case_link(item)} · 观察 {item['days']} 天 · 北京时间 {when:%Y-%m-%d %H:%M}"
+                     f"  \n  {item['summary']}  \n  {action}")
+    lines.append("查看对话不会标记已阅。请在经营汇报中逐条确认，调查结案需另行处理。")
+    return "\n\n".join(lines)
+
+
 def _task_list(label, page):
     counts = page["counts"]
     lines = [f"我的经营任务共 {counts['all']} 项，待处理 {counts['attention']} 项。"]
@@ -116,11 +145,7 @@ def _task_list(label, page):
     else:
         lines.append(f"暂无{label if label != '全部' else ''}经营任务。")
     for item in page["items"]:
-        # 导入字段只能作为行内文本展示，不能生成图片或跳转地址。
-        identity = " ".join(f"{item['store']} · {item['sku']}".split()).replace("`", "｀")
-        case_id = item["case_id"]
-        lines.append(f"- [调查 #{case_id}](/tasks?investigation={case_id}) · `{identity}` · "
-                     f"第 {item['round']} 轮 · {_next_action(item)}")
+        lines.append(f"- {_case_link(item)} · {_next_action(item)}")
     lines.append("前往[经营任务中心](/tasks)查看进度和处理待办。")
     return "\n\n".join(lines)
 
@@ -154,7 +179,8 @@ async def plan_answer(graph, context, cancel_event):
     message = context["message"].strip()
     match = _COMMAND.match(message)
     tasks = _TASKS.match(message)
-    if not match and not tasks:
+    reports = _REPORTS.fullmatch(message)
+    if not match and not tasks and not reports:
         return None
     turn = current.get()
     if not getattr(graph, "plans_enabled", False) or not turn:
@@ -162,21 +188,27 @@ async def plan_answer(graph, context, cancel_event):
     if context.get("skill") and context["skill"]["id"] != "builtin:ad-audit":
         return "请移除当前技能或切换到广告投放诊断后再操作。"
     emit = context.get("emit")
-    if tasks:
-        if message[tasks.end():] not in ("", "！", "!", "。", "？", "?"):
-            return "请单独发送「查看我的经营任务」或「有哪些待审批的经营任务」。"
-        label = tasks["label"] or "全部"
-        args = {"status": _FILTERS[label], "page_size": 5}
+    if tasks or reports:
+        if reports:
+            tool, name = "经营汇报", "list_business_reports"
+            args = {"unread_only": reports["label"] == "未读", "page_size": 5}
+        else:
+            if message[tasks.end():] not in ("", "！", "!", "。", "？", "?"):
+                return "请单独发送「查看我的经营任务」或「有哪些待审批的经营任务」。"
+            label = tasks["label"] or "全部"
+            tool, name = "经营任务中心", "list_business_tasks"
+            args = {"status": _FILTERS[label], "page_size": 5}
         if callable(emit):
-            emit({"type": "tool_start", "tool": "经营任务中心", "args": args})
+            emit({"type": "tool_start", "tool": tool, "args": args})
         try:
-            answer = _task_list(label, await _invoke(turn, "list_business_tasks", args, cancel_event))
+            page = await _invoke(turn, name, args, cancel_event)
+            answer = _report_list(page, args["unread_only"]) if reports else _task_list(label, page)
         except HTTPException as exc:
             answer = str(exc.detail)
         except PermissionDenied as exc:
             answer = str(exc)
         if callable(emit):
-            emit({"type": "tool_end", "tool": "经营任务中心", "result": answer})
+            emit({"type": "tool_end", "tool": tool, "result": answer})
         return answer
     extension = match[1] == "延长"
     scope = (_EXTENSION if extension else _SCOPE).fullmatch(message[match.end():])

@@ -21,6 +21,13 @@ _TASKS = re.compile(
     r"^(?:请)?(?:帮我)?(?:查看|查询|列出|看看|有哪些|我有哪些)(?:我的)?"
     rf"(?:(?P<label>{'|'.join(_FILTERS)})的?)?经营任务(?:中心)?"
 )
+_INTERVENTIONS = re.compile(
+    r"(?:请)?(?:帮我)?(?:查看|查询|列出|看看)?(?:我的)?"
+    r"(?:(?:我有|有)?哪些(?:经营任务|任务|广告调查)需要(?:我|人工)介入"
+    r"|(?:需要我介入|待介入)的?(?:经营任务|任务|广告调查)"
+    r"|(?:经营异常提醒|经营任务异常提醒|待介入提醒)(?:有哪些)?)"
+    r"[。！!？?]?"
+)
 _REPORTS = re.compile(
     r"(?:请)?(?:帮我)?(?:查看|查询|列出|看看|有哪些|我有哪些|有没有|我有没有)?(?:我的)?"
     r"(?:(?P<label>未读|最近|最新|全部)的?)?(?:经营汇报|经营结果|经营通知|广告复查结果|复查结果)"
@@ -81,6 +88,9 @@ def _execute(turn, name, args):
     from app.services.business_plans import extend, propose, read
 
     with turn.sessions() as db:
+        if name == "list_business_interventions":
+            from app.services.interventions import list_interventions
+            return list_interventions(db, turn.owner, **args)
         if name == "list_business_reports":
             from app.services.business_reports import list_reports
             return list_reports(db, turn.owner, **args)
@@ -106,6 +116,8 @@ def _next_action(item):
     status = item["status"]
     if item["case_status"] in ("completed", "ignored") and status not in ("completed", "cancelled", "denied"):
         return "人工调查已关闭，如需继续请先重开"
+    if item.get("approval_expired"):
+        return "审批请求过期，请先更新请求，再核对并批准"
     if status == "waiting_review" and item["wake_at"]:
         wake = datetime.fromisoformat(item["wake_at"]).astimezone(ZoneInfo("Asia/Shanghai"))
         return f"等待复查，计划于北京时间 {wake:%Y-%m-%d %H:%M} 唤醒"
@@ -121,6 +133,16 @@ def _case_link(item):
     identity = " ".join(f"{item['store']} · {item['sku']}".split()).replace("`", "｀")
     case_id = item["case_id"]
     return f"[调查 #{case_id}](/tasks?investigation={case_id}) · `{identity}` · 第 {item['round']} 轮"
+
+
+def _intervention_list(page):
+    if not page["total"]:
+        return "暂无需要你介入的广告调查。"
+    lines = [f"有 {page['total']} 项广告调查需要你介入。" + ("仅展示前 5 项。" if page["total"] > 5 else "")]
+    for item in page["items"]:
+        lines.append(f"- {item['title']} · {_case_link(item)}  \n  {item['reason']}  \n  {item['action']}")
+    lines.append("点击调查编号处理。查看提醒不会批准或重试任务。")
+    return "\n\n".join(lines)
 
 
 def _report_list(page, unread_only):
@@ -180,7 +202,8 @@ async def plan_answer(graph, context, cancel_event):
     match = _COMMAND.match(message)
     tasks = _TASKS.match(message)
     reports = _REPORTS.fullmatch(message)
-    if not match and not tasks and not reports:
+    interventions = _INTERVENTIONS.fullmatch(message)
+    if not match and not tasks and not reports and not interventions:
         return None
     turn = current.get()
     if not getattr(graph, "plans_enabled", False) or not turn:
@@ -188,8 +211,11 @@ async def plan_answer(graph, context, cancel_event):
     if context.get("skill") and context["skill"]["id"] != "builtin:ad-audit":
         return "请移除当前技能或切换到广告投放诊断后再操作。"
     emit = context.get("emit")
-    if tasks or reports:
-        if reports:
+    if tasks or reports or interventions:
+        if interventions:
+            tool, name = "经营异常提醒", "list_business_interventions"
+            args = {"page_size": 5}
+        elif reports:
             tool, name = "经营汇报", "list_business_reports"
             args = {"unread_only": reports["label"] == "未读", "page_size": 5}
         else:
@@ -202,7 +228,12 @@ async def plan_answer(graph, context, cancel_event):
             emit({"type": "tool_start", "tool": tool, "args": args})
         try:
             page = await _invoke(turn, name, args, cancel_event)
-            answer = _report_list(page, args["unread_only"]) if reports else _task_list(label, page)
+            if interventions:
+                answer = _intervention_list(page)
+            elif reports:
+                answer = _report_list(page, args["unread_only"])
+            else:
+                answer = _task_list(label, page)
         except HTTPException as exc:
             answer = str(exc.detail)
         except PermissionDenied as exc:

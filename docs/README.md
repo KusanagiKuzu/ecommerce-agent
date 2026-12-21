@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-21 · DeepSeek 人工测试与执行过程](handoff/2026-12-21/02-live-demo.md)
+**当前交接**　[2026-12-21 · 对话接续与人工测试现场](handoff/2026-12-21/03-context.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

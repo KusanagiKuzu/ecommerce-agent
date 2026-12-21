@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import URL, delete, select
 
 from app.agents.plan_chat import plan_answer
+from app.agents.llm import DeepSeekLLMClient
 from app.auth.security import create_access_token
 from app.db.models import BusinessPlan, Investigation, StoreDaily, StoreMembership, User, utc_now
 from app.env import Settings
@@ -50,6 +51,36 @@ class PlanChatTest(unittest.TestCase):
 
     def chat(self, prompt):
         return self.client.post("/chat", json={"message": prompt}).raise_for_status().json()["answer"]
+
+    def test_demo_chats_use_real_client_path_and_store_only_trace_fields(self):
+        self.app.state.live_demo = True
+        http = Mock()
+        http.post.return_value.json.return_value = {
+            "choices": [{"message": {"content": "先检查数据源。", "reasoning_content": "private"}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15},
+        }
+        self.app.state.chat_graph.llm = DeepSeekLLMClient(api_key="fake", http_client=http)
+        for prompt in ("哪些任务需要我介入？", "查看我的经营任务", "查看未读经营汇报", "查看广告调查 #1"):
+            payload = self.client.post("/chat", json={"message": prompt, "materials": "private"}).json()
+            self.assertIn("先检查数据源。", payload["answer"])
+            self.assertIn("系统记录", payload["answer"])
+            self.assertNotIn("private", str(http.post.call_args.kwargs["json"]))
+            trace = payload["trace"]
+            self.assertEqual([e["type"] for e in trace], ["tool_start", "tool_end", "model_start", "model_end"])
+            self.assertEqual(trace[-1]["total_tokens"], 15)
+            self.assertNotIn("private", str(payload))
+            self.assertEqual(trace[-1]["call_id"], trace[-2]["call_id"])
+        self.assertEqual(http.post.call_count, 4)
+        http.post.return_value.json.return_value = {}
+        with self.client.stream("POST", "/chat", headers={"Accept": "text/event-stream"},
+                                json={"message": "查看我的经营任务"}) as response:
+            events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
+        result = next(e for e in events if e["type"] == "result")
+        self.assertIn("DeepSeek 解读失败", result["answer"])
+        self.assertIn("暂无经营任务", result["answer"])
+        self.assertEqual(result["trace"][-1]["status"], "error")
+        self.assertNotIn("total_tokens", result["trace"][-1])
+        self.assertNotIn("private", str(events))
 
     def test_task_center_filters_are_read_only_and_scoped(self):
         self.assertIn("暂无经营任务", self.chat("查看我的经营任务"))

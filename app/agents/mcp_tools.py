@@ -857,7 +857,7 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
                         (
                             f"mcp_{connection.id}_search_products",
                             PRODUCT_SEARCH_SCHEMA,
-                            "按关键词搜索天猫、京东或抖音在售商品列表（含商品标题、价格、店铺与商品 ID），适合查具体型号报价和在售款式。",
+                            "按关键词匹配天猫、京东或抖音商品候选。仅引用实际返回字段，候选顺序不代表销量排名，缺价格不能报价，注意数据截止月份及截断标记。",
                             "search_products",
                             None,
                         ),
@@ -1136,6 +1136,12 @@ async def execute_chat_tool(
             raise McpError("聊天取数参数不能包含费用批准或重试字段")
         if quote_only and tool.operation in {"query_metrics", "search_values"}:
             inputs["dry_run"] = True
+        # 官方商品候选接口以 dry_run 预览，max_credits=0 会触发参数错误。
+        product_preview = zero_budget and operation == "search_products"
+        if product_preview:
+            if connection.endpoint.rstrip("/") != "https://api.kleardata.ai/mcp" or not tool.operation:
+                raise McpError("该来源未验证商品预询价能力，未发起查询")
+            inputs["dry_run"] = True
 
         alias_hit_data: dict[str, Any] | None = None
         if (
@@ -1237,16 +1243,15 @@ async def execute_chat_tool(
                         poll_interval=2.0,
                     )
                 else:
+                    credit_cap = MCP_QUERY_CREDIT_LIMIT if tool.can_limit_credits else None
+                    if zero_budget:
+                        credit_cap = None if product_preview else 0
                     active_klear, data = await run_with_failover(
                         klear_providers,
                         operation,
                         inputs,
                         key,
-                        credits=0
-                        if zero_budget
-                        else MCP_QUERY_CREDIT_LIMIT
-                        if tool.can_limit_credits
-                        else None,
+                        credits=credit_cap,
                         pages=pages,
                         wait_seconds=0 if zero_budget else 12,
                         extra_run_args=extra_run_args,
@@ -1436,6 +1441,11 @@ async def execute_chat_tool(
             block.text for block in response.content if block.type == "text"
         ]
 
+    if tool.market_query and product_preview and isinstance(data, dict) and not data.get("error"):
+        estimate = (data.get("meta") or {}).get("upper_bound_credits")
+        if type(estimate) is not int or estimate < 0:
+            raise McpError("预询价未返回有效积分上限，未继续查询")
+        return json.dumps({"dry_run": True, "upper_bound_credits": estimate}), False
     if isinstance(data, dict) and approval_requested(data):
         raise McpError("当前查询数据量较大，请缩小查询范围或换更具体的类目重试")
     if isinstance(data, dict) and data.get("error"):

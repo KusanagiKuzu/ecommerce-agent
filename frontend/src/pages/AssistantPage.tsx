@@ -20,7 +20,8 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import { aiWorkspaceApi, type ChatMessage } from "@/api/aiWorkspace";
+import { aiWorkspaceApi, parseTrace, type ChatMessage } from "@/api/aiWorkspace";
+import { ExecutionTrace } from "@/components/chat/ExecutionTrace";
 import { competitorsApi } from "@/api/competitors";
 import { operationsApi } from "@/api/operations";
 import { MarkdownContent } from "@/components/chat/MarkdownContent";
@@ -47,6 +48,12 @@ const STARTER_PROMPTS = [
 ];
 
 const RAIL_WIDTH_KEY = "assistant_rail_width";
+const DEMO_PROMPTS = [
+  "哪些任务需要我介入？",
+  "启动广告调查 #1，观察1天，核对费用变化时订单是否保持",
+  "查看我的经营任务",
+  "查看未读经营汇报",
+];
 
 export function AssistantPage() {
   const qc = useQueryClient();
@@ -68,7 +75,16 @@ export function AssistantPage() {
   const activeConvRef = React.useRef<string | null>(null);
 
   // Resizable & collapsible session rail (Claude style)
-  const [railOpen, setRailOpen] = React.useState(true);
+  const [railOpen, setRailOpen] = React.useState(() => window.matchMedia("(min-width: 1024px)").matches);
+  React.useEffect(() => {
+    const media = window.matchMedia("(min-width: 1024px)");
+    const resize = () => setRailOpen(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  function closeMobileHistory() {
+    if (!window.matchMedia("(min-width: 1024px)").matches) setRailOpen(false);
+  }
   const [railWidth, setRailWidth] = React.useState(() => {
     try {
       const saved = Number(localStorage.getItem(RAIL_WIDTH_KEY));
@@ -165,10 +181,10 @@ export function AssistantPage() {
   });
 
   React.useEffect(() => {
-    if (historyQuery.data && !streaming) {
+    if (historyQuery.data && !streaming && !historyQuery.isFetching) {
       setMessages(historyQuery.data);
     }
-  }, [historyQuery.data, streaming]);
+  }, [historyQuery.data, historyQuery.isFetching, streaming]);
 
   React.useEffect(() => {
     scrollEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -188,7 +204,7 @@ export function AssistantPage() {
     const targetConvId = overrideConvId !== undefined ? overrideConvId : activeId;
     setErrorMsg(null);
     setStreaming(true);
-    setStreamStatus("正在思考与检索数据…");
+    setStreamStatus("正在提交请求…");
     setInput("");
 
     // Append user bubble + empty assistant placeholder for live token streaming
@@ -232,6 +248,11 @@ export function AssistantPage() {
           onStatus: (statusText) => {
             if (statusText) setStreamStatus(statusText);
           },
+          onTrace: (event) => {
+            setStreamStatus(null);
+            setMessages(prev => prev.map((m, i) => i === prev.length - 1 && m.role === "assistant"
+              ? { ...m, trace: [...(m.trace ?? []), event] } : m));
+          },
           onToken: (delta) => {
             receivedTokens = true;
             setStreamStatus(null);
@@ -246,12 +267,14 @@ export function AssistantPage() {
           },
           onResult: (data) => {
             const finalAnswer = String(data.answer ?? data.reply ?? "");
-            if (finalAnswer && !receivedTokens) {
+            const trace = parseTrace(data.trace);
+            if ((finalAnswer && !receivedTokens) || trace?.length) {
               setMessages((prev) => {
                 const next = [...prev];
                 const last = next[next.length - 1];
                 if (last && last.role === "assistant") {
-                  next[next.length - 1] = { ...last, content: finalAnswer };
+                  next[next.length - 1] = { ...last, content: finalAnswer || last.content,
+                    trace: trace?.length ? trace : last.trace };
                 }
                 return next;
               });
@@ -430,6 +453,7 @@ export function AssistantPage() {
             variant="ghost"
             size="sm"
             onClick={() => setRailOpen((v) => !v)}
+            aria-expanded={railOpen}
             title={railOpen ? "收起会话历史栏" : "展开会话历史栏"}
           >
             {railOpen ? (
@@ -451,19 +475,21 @@ export function AssistantPage() {
           <Button
             variant="ghost"
             size="sm"
+            title="导出 .md"
             disabled={!activeId}
             onClick={() => activeId && aiWorkspaceApi.exportSessionMarkdown(activeId)}
           >
             <Download className="h-3.5 w-3.5" />
-            导出 .md
+            <span className="hidden sm:inline">导出 .md</span>
           </Button>
-          <Button variant="ghost" size="sm" onClick={() => window.print()}>
+          <Button variant="ghost" size="sm" title="打印" onClick={() => window.print()}>
             <Printer className="h-3.5 w-3.5" />
-            打印
+            <span className="hidden md:inline">打印</span>
           </Button>
           {!railOpen && (
             <Button
               size="sm"
+              title="新建会话"
               onClick={() => {
                 if (streaming) handleStop();
                 skills.switchSession(null);
@@ -473,25 +499,26 @@ export function AssistantPage() {
               }}
             >
               <Plus className="h-3.5 w-3.5" />
-              新建会话
+              <span className="hidden sm:inline">新建会话</span>
             </Button>
           )}
         </>
       }
     >
-      <div className="flex h-[calc(100vh-56px)] min-h-0 w-full">
+      <div className="flex h-[calc(100dvh-64px)] min-h-0 w-full">
         {/* Flush edge-to-edge Claude-style Collapsible + Draggable Resizable Session Panel */}
         {railOpen && (
           <>
             <aside
               ref={railRef}
               style={{ width: `${railWidth}px` }}
-              className="no-print hidden shrink-0 flex-col bg-sidebar/55 px-3 py-3 lg:flex"
+              className="no-print flex shrink-0 flex-col bg-sidebar/55 px-3 py-3 max-lg:!w-full"
             >
               <Button
                 size="default"
                 className="mb-2.5 w-full justify-start gap-2"
                 onClick={() => {
+                  closeMobileHistory();
                   if (streaming) handleStop();
                   skills.switchSession(null);
                   setActiveId(null);
@@ -536,6 +563,7 @@ export function AssistantPage() {
                         setErrorMsg(null);
                         skills.switchSession(s.conversation_id);
                         setActiveId(s.conversation_id);
+                        closeMobileHistory();
                       }}
                     >
                       {renamingId === s.conversation_id ? (
@@ -635,7 +663,13 @@ export function AssistantPage() {
         )}
 
         {/* Main Centered Conversation Canvas (Claude full-bleed style) */}
-        <section className="flex min-w-0 flex-1 flex-col bg-canvas">
+        <section className={cn("flex min-w-0 flex-1 flex-col bg-canvas", railOpen && "max-lg:hidden")}>
+          {statusQuery.data?.live_demo && (
+            <div className="border-b border-border-subtle bg-surface-subtle px-4 py-2 text-center text-xs text-foreground-secondary">
+              <strong className="font-medium text-foreground">人工测试 · 模拟经营数据</strong>
+              <span className="ml-2">真实调用 DeepSeek，按实际用量计费</span>
+            </div>
+          )}
           <div className="flex-1 overflow-y-auto px-6 py-4">
             {messages.length === 0 ? (
               <div className="mx-auto flex h-full max-w-[820px] flex-col justify-center py-8">
@@ -647,7 +681,7 @@ export function AssistantPage() {
                 </h2>
 
                 <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
-                  {STARTER_PROMPTS.map((prompt) => (
+                  {(statusQuery.data?.live_demo ? DEMO_PROMPTS : STARTER_PROMPTS).map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
@@ -663,7 +697,7 @@ export function AssistantPage() {
               <div className="mx-auto max-w-[920px] space-y-6 py-4">
                 {messages.map((m, idx) => (
                   <div
-                    key={m.id ?? idx}
+                    key={m.id == null ? `sending-${idx}` : m.id}
                     className={cn(
                       "group flex flex-col",
                       m.role === "user" ? "items-end" : "items-start",
@@ -742,10 +776,12 @@ export function AssistantPage() {
                       )
                     ) : (
                       <div className="w-full">
+                        {!!m.trace?.length && <ExecutionTrace events={m.trace}
+                          latest={idx === messages.length - 1} live={streaming && idx === messages.length - 1} />}
                         {m.content ? (
                           <MarkdownContent content={m.content} blockRemoteImages={!!messages[idx - 1]?.skill} />
                         ) : (
-                          streaming &&
+                          streaming && !m.trace?.length &&
                           idx === messages.length - 1 && (
                             <div className="inline-flex items-center gap-2 text-xs text-muted-foreground">
                               <span className="h-2 w-2 rounded-full bg-foreground/60 animate-ping" />
@@ -874,8 +910,8 @@ export function AssistantPage() {
                 </div>
               )}
 
-              <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => setShowContext((v) => !v)}

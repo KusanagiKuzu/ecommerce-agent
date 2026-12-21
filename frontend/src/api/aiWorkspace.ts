@@ -9,11 +9,46 @@ export interface ChatSession {
 }
 
 export interface ChatMessage {
+  trace?: TraceEvent[];
   skill?: SkillTrace;
   id?: number;
   role: "user" | "assistant" | "system";
   content: string;
   created_at?: string;
+}
+
+export type TraceEvent = {
+  type: "model_start" | "model_end" | "tool_start" | "tool_end";
+  call_id?: string;
+  model?: string;
+  stage?: string;
+  tool?: string;
+  elapsed_ms?: number;
+  status?: "success" | "error" | "cancelled";
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  total_tokens?: number;
+};
+
+// SSE 工具事件还可能携带业务参数和原始结果。只保留展示过程所需的字段。
+function traceEvent(value: unknown): TraceEvent | undefined {
+  if (!value || typeof value !== "object") return;
+  const row = value as Record<string, unknown>;
+  const { type, status } = row;
+  if (type !== "model_start" && type !== "model_end" && type !== "tool_start" && type !== "tool_end") return;
+  const event: TraceEvent = { type };
+  if (status === "success" || status === "error" || status === "cancelled") event.status = status;
+  for (const key of ["call_id", "model", "stage", "tool"] as const) {
+    if (typeof row[key] === "string") event[key] = row[key];
+  }
+  for (const key of ["elapsed_ms", "prompt_tokens", "completion_tokens", "total_tokens"] as const) {
+    if (typeof row[key] === "number" && row[key] >= 0) event[key] = row[key];
+  }
+  return event;
+}
+
+export function parseTrace(value: unknown) {
+  return Array.isArray(value) ? value.map(traceEvent).filter((e): e is TraceEvent => !!e) : undefined;
 }
 
 export interface CopyQualityDimension {
@@ -196,6 +231,7 @@ export const aiWorkspaceApi = {
       role: (m.role === "user" || m.role === "assistant" || m.role === "system" ? m.role : "assistant") as ChatMessage["role"],
       content: String(m.content ?? m.answer ?? m.text ?? ""),
       skill: m.skill as SkillTrace | undefined,
+      trace: parseTrace(m.trace),
       created_at: m.created_at ? String(m.created_at) : undefined,
     }));
   },
@@ -256,6 +292,7 @@ export const aiWorkspaceApi = {
       onMeta?: (convId: string) => void;
       onSkill?: (skill: SkillTrace) => void;
       onStatus?: (text: string) => void;
+      onTrace?: (event: TraceEvent) => void;
       onToken?: (delta: string) => void;
       onResult?: (data: Record<string, unknown>) => void;
       onStopped?: () => void;
@@ -324,7 +361,10 @@ export const aiWorkspaceApi = {
       if (typeof parsed.conversation_id === "string") {
         handlers.onMeta?.(parsed.conversation_id);
       }
-      if (kind === "skill" && parsed.skill) {
+      const trace = traceEvent({ ...parsed, type: kind });
+      if (trace) {
+        handlers.onTrace?.(trace);
+      } else if (kind === "skill" && parsed.skill) {
         handlers.onSkill?.(parsed.skill as SkillTrace);
       } else if (kind === "token" && typeof parsed.content === "string") {
         handlers.onToken?.(parsed.content);

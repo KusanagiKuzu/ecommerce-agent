@@ -57,6 +57,7 @@
 - [x] B5 支持选择广告范围、重新审批和延长观察，保留各轮证据。[7 天至 14 天实测](verification/2026-12-20/review-rounds.md)
 - [x] [经营任务中心](design/2026-12-20/task-center.md)集中展示待选择、待批、到期复查和新结果，可从列表或助手返回原调查。[验收](verification/2026-12-20/task-center.md)
 - [x] [主动汇报](design/2026-12-20/business-reports.md)按发起人和复查版本记录已阅，区分后台完成、人工查看和调查结案。[验收](verification/2026-12-20/business-reports.md)
+- [x] [人工介入](design/2026-12-21/interventions.md)提示范围选择、过期重批、权限阻断与连续失败，处理后移出待介入列表。[验收](verification/2026-12-21/interventions.md)
 
 ### 批次 C · 方法与协作
 

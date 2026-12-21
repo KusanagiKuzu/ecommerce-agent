@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-21 · 人工介入提醒与恢复](handoff/2026-12-21/01-interventions.md)
+**当前交接**　[2026-12-21 · DeepSeek 人工测试与执行过程](handoff/2026-12-21/02-live-demo.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 
@@ -19,6 +19,7 @@
 | 经营任务中心 | [任务列表、待办和权限](design/2026-12-20/task-center.md) | [双店铺、双库和网页实测](verification/2026-12-20/task-center.md) |
 | 主动汇报与结果通知 | [复查事件和阅读回执](design/2026-12-20/business-reports.md) | [真实规划、网页和双库验证](verification/2026-12-20/business-reports.md) |
 | 人工介入与异常恢复 | [提醒条件和审批续期](design/2026-12-21/interventions.md) | [网页复现和恢复验收](verification/2026-12-21/interventions.md) |
+| 真实模型与模拟经营 | [启动练习站](../scripts/live_demo.py) | [手动测试和执行记录](verification/2026-12-21/live-demo.md) |
 | 广告日报导入与修订 | [模拟契约](design/2026-12-19/ad-reports.md) | [双库与页面验证](verification/2026-12-19/ad-reports.md) |
 | Agent Loop 如何逐步用工具 | [04 智能体与技能](design/2026-12-18/04-agent-loop.md) | [技能验收](skill_scenarios.md) · [审批验收](approval_scenarios.md) |
 | 本轮开发与测试顺序 | [05 重构计划](design/2026-12-18/05-delivery.md) | [验证记录](verification/2026-12-18/baseline.md) |

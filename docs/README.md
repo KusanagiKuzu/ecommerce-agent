@@ -1,12 +1,14 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-21 · 人工反馈与广告判断复核](handoff/2026-12-21/04-ad-feedback.md)
+**当前交接**　[2026-12-21 · 任务回执与新手验收](handoff/2026-12-21/05-receipts.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 
 **执行进度**　[路线图与 A/B/C 清单](aura_agent_roadmap.md) · [项目约定](../AGENTS.md)
 
 ## 按任务找资料
+
+广告调查下一阶段见[执行回执与新手验收计划](design/2026-12-21/assistant-receipts.md)及[聊天与后台复核](verification/2026-12-21/assistant-receipts.md)。
 
 | 要解决的问题 | 优先阅读 | 再核对 |
 |---|---|---|

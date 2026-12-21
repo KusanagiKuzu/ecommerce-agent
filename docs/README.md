@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-21 · 国内 MCP 集成与历史回放](handoff/2026-12-21/06-domestic-mcp.md)
+**当前交接**　[2026-12-21 · 国内实测与样本复用](handoff/2026-12-21/07-domestic-live.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 
@@ -12,7 +12,7 @@
 
 | 要解决的问题 | 优先阅读 | 再核对 |
 |---|---|---|
-| 国内商品数据接入与测试 | [配置核对与本机回放](verification/2026-12-21/domestic-mcp.md) | [合并取舍](decisions/2026-12-21/domestic-mcp.md) |
+| 国内商品数据接入与测试 | [真实联测及复用案例](verification/2026-12-21/domestic-live.md) | [配置与历史回放](verification/2026-12-21/domestic-mcp.md) · [合并取舍](decisions/2026-12-21/domestic-mcp.md) |
 | 产品要交付什么 | [01 产品需求](design/2026-12-18/01-product.md) | [视频时间线](video_reference_notes.md) |
 | 哪些能力保留或重构 | [02 总体架构](design/2026-12-18/02-architecture.md) | [架构评审](architecture_review_2026-12-18.md) |
 | 数据隔离、迁移、任务恢复 | [03 数据实体](design/2026-12-18/03-data.md) | [模型](../app/db/models.py) |

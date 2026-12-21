@@ -64,6 +64,7 @@
 ### 广告调查下一阶段 · [执行回执与新手验收](design/2026-12-21/assistant-receipts.md)
 
 - [x] 在 integration/aura-mcp 选择性合并国内 MCP 适配并[只读复测历史缓存](verification/2026-12-21/domestic-mcp.md)。
+- [x] [京东商品候选联测](verification/2026-12-21/domestic-live.md)。验证 KlearData 预览、一次限额查询、真实 DeepSeek 证据判断及本地离线复验。
 - [ ] 在隔离练习站接入带来源标识的国内商品回放。按供应商、账号权限、日期和查询口径隔离，未命中不补查。单独确认实时测试费用边界。
 
 - [ ] P0 先阻止无回执报成功、无新证据报已复核，区分店铺和商品、最近日期和调查周期。

@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
 from app.auth.dependencies import get_current_user
+from app.agents.llm import trace_emit
+from app.services.chat_trace import clean_event
 from app.auth.schemas import UserInfo
 from app.db.models import (
     ConversationMessage,
@@ -425,6 +427,7 @@ async def chat(
     ) -> dict:
         return {
             **turn_ctx,
+            "live_demo": getattr(app, "live_demo", False),
             "skill": skill,
             "user_id": user_id,
             "memory_context": memory_context,
@@ -440,6 +443,29 @@ async def chat(
             "research_id": body.research_id,
             "watch_id": body.watch_id,
         }
+
+    async def invoke(emit, *, stream=False, cancel_event=None):
+        # 同步请求在工作线程执行。只允许事件循环线程更新会话的 SSE 队列。
+        loop = asyncio.get_running_loop()
+
+        def publish(event):
+            try:
+                if asyncio.get_running_loop() is loop:
+                    emit(event)
+                    return
+            except RuntimeError:
+                pass
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(emit, event)
+
+        token = trace_emit.set(publish)
+        try:
+            with permission_turn(app.sessions, user_id, conversation_id, emit if stream else None):
+                return await app.chat.ainvoke(build_invoke_context(
+                    conversation_id, emit=emit, stream_tokens=stream, cancel_event=cancel_event,
+                ))
+        finally:
+            trace_emit.reset(token)
 
     if "text/event-stream" in request.headers.get("accept", ""):
         chat_tasks = get_chat_task_manager(request.app)
@@ -458,20 +484,9 @@ async def chat(
         )
 
         async def runner(emit, cancel_event: asyncio.Event):
-            with permission_turn(app.sessions, user_id, conversation_id, emit):
-                return await run_authorized(emit, cancel_event)
-
-        async def run_authorized(emit, cancel_event: asyncio.Event):
             if selected:
                 emit({"type": "skill", "skill": selected})
-            return await app.chat.ainvoke(
-                build_invoke_context(
-                    conversation_id,
-                    emit=emit,
-                    stream_tokens=True,
-                    cancel_event=cancel_event,
-                )
-            )
+            return await invoke(emit, stream=True, cancel_event=cancel_event)
 
         chat_tasks.start_task(
             conversation_id=conversation_id,
@@ -492,8 +507,15 @@ async def chat(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    with permission_turn(app.sessions, user_id, conversation_id):
-        result = await app.chat.ainvoke(build_invoke_context(conversation_id))
+    trace = []
+
+    def collect(event):
+        if entry := clean_event(event):
+            trace.append(entry)
+
+    result = await invoke(collect)
+    if trace:
+        result["trace"] = trace
     if selected:
         result["skill"] = selected
     with app.sessions() as session:
@@ -510,6 +532,7 @@ async def chat(
     payload = {
         "conversation_id": conversation_id,
         "answer": result["answer"],
+        "trace": trace,
         "rendered": MARKDOWN.render(result["answer"]),
         "skill": selected,
         "sources": [reference(source) for source in result["sources"]],

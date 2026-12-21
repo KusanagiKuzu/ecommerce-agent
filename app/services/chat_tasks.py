@@ -14,6 +14,7 @@ from langgraph.errors import NodeCancelledError
 from app.agents.llm import ModelError
 from app.integrations.mcp_client import McpError
 from app.memory.service import MARKDOWN, reference
+from app.services.chat_trace import clean_event
 
 logger = logging.getLogger(__name__)
 
@@ -173,10 +174,19 @@ class ChatTaskManager:
         session_factory: Any,
         memory_service: Any,
     ) -> None:
+        trace = []
+
         def emit(event: dict[str, Any]) -> None:
             if state.cancel_event.is_set() or state.done:
                 return
             event_type = event.get("type")
+            item = clean_event(event)
+            if item is not None:
+                trace.append(item)
+            if event_type in ("model_start", "model_end"):
+                if item is None:
+                    return
+                event = item
             if event_type == "token" and event.get("content"):
                 state.emitted_tokens = True
                 state.token_chunks.append(str(event["content"]))
@@ -207,6 +217,7 @@ class ChatTaskManager:
                     tool_records=tool_records,
                     context_updates=context_updates,
                     sources=sources,
+                    trace=trace,
                     stopped=False,
                     db=db,
                 )
@@ -215,6 +226,7 @@ class ChatTaskManager:
                 "conversation_id": state.conversation_id,
                 "user_message_id": state.user_message_id,
                 "assistant_message_id": assistant_msg_id,
+                "trace": trace,
                 "answer": answer,
                 "rendered": MARKDOWN.render(answer),
                 "sources": [reference(source) for source in sources],
@@ -241,6 +253,13 @@ class ChatTaskManager:
                 return
             state.cancel_event.set()
             state.stopped = True
+            # 手动停止后 runner 的回调已失效，补全尚未结束的本轮请求。
+            finished = {e["call_id"] for e in trace if e["type"] == "model_end"}
+            for event in list(trace):
+                if event["type"] == "model_start" and event["call_id"] not in finished:
+                    cancelled = {**event, "type": "model_end", "status": "cancelled"}
+                    trace.append(cancelled)
+                    self._push_event(state, cancelled)
             partial_text = "".join(state.token_chunks)
             try:
                 with session_factory() as db:
@@ -251,6 +270,7 @@ class ChatTaskManager:
                         tool_records=state.tool_records,
                         context_updates=None,
                         sources=None,
+                        trace=trace,
                         stopped=True,
                         db=db,
                     )
@@ -268,6 +288,7 @@ class ChatTaskManager:
                 state,
                 {
                     "type": "stopped",
+                    "trace": trace,
                     "conversation_id": state.conversation_id,
                     "content": stopped_text,
                 },

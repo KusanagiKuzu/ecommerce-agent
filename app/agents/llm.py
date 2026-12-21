@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from time import perf_counter
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -24,6 +29,45 @@ EVIDENCE_RULES = (
 
 class ModelError(RuntimeError):
     pass
+
+
+trace_emit: ContextVar[Callable[[dict], None] | None] = ContextVar("trace_emit", default=None)
+trace_stage: ContextVar[str] = ContextVar("trace_stage", default="")
+
+
+def _usage(payload: Any) -> dict[str, int]:
+    """仅接收服务端明确返回的计数，不推算、累加或转发原始用量对象。"""
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return {}
+    return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if type(usage.get(key)) is int and usage[key] >= 0}
+
+
+@contextmanager
+def _model_call(model: str, default_stage: str):
+    emit = trace_emit.get()
+    if emit is None:
+        yield None
+        return
+
+    fields = dict(call_id=uuid4().hex, model=model, stage=trace_stage.get() or default_stage)
+    counters: dict[str, int] = {}
+    # 订阅端关闭或断开时，不影响模型请求或掩盖原异常。
+    with suppress(Exception):
+        emit(dict(type="model_start", **fields))
+    started = perf_counter()
+    status = "error"
+    try:
+        yield counters
+        status = "success"
+    except (asyncio.CancelledError, GeneratorExit):
+        status = "cancelled"
+        raise
+    finally:
+        with suppress(Exception):
+            emit(dict(type="model_end", **fields, **counters, status=status,
+                      elapsed_ms=round((perf_counter() - started) * 1000)))
 
 
 class LLMClient:
@@ -123,21 +167,24 @@ class DeepSeekLLMClient(LLMClient):
         if (tools or concise) and urlsplit(self.base_url).hostname == "api.deepseek.com":
             request["thinking"] = {"type": "disabled"}
         try:
-            response = self.http_client.post(
-                f"{self.base_url}/chat/completions",
-                json=request,
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                },
-                timeout=self.timeout_seconds,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            message = payload["choices"][0]["message"]
-            if not isinstance(message, dict):
-                raise ValueError("invalid completion message")
-            return message
+            with _model_call(self.model, "工具选择" if tools else "模型生成") as counters:
+                response = self.http_client.post(
+                    f"{self.base_url}/chat/completions",
+                    json=request,
+                    headers={
+                        "Authorization": f"Bearer {self.api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    timeout=self.timeout_seconds,
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if counters is not None:
+                    counters.update(_usage(payload))
+                message = payload["choices"][0]["message"]
+                if not isinstance(message, dict):
+                    raise ValueError("invalid completion message")
+                return message
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             raise ModelError("DeepSeek 调用失败或返回空结果，请检查模型配置与连接") from exc
 
@@ -156,32 +203,40 @@ class DeepSeekLLMClient(LLMClient):
         if urlsplit(self.base_url).hostname == "api.deepseek.com":
             request["thinking"] = {"type": "disabled"}
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
-                async with client.stream(
-                    "POST",
-                    f"{self.base_url}/chat/completions",
-                    json=request,
-                    headers={
-                        "Authorization": f"Bearer {self.api_key}",
-                        "Content-Type": "application/json",
-                    },
-                ) as response:
-                    response.raise_for_status()
-                    async for raw_line in response.aiter_lines():
-                        line = raw_line.strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                            delta = chunk["choices"][0].get("delta", {})
-                            token = delta.get("content")
-                            if isinstance(token, str) and token:
-                                yield token
-                        except (ValueError, KeyError, IndexError, TypeError):
-                            continue
+            with _model_call(self.model, "流式回答") as counters:
+                if counters is not None:
+                    request["stream_options"] = {"include_usage": True}
+                async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+                    async with client.stream(
+                        "POST",
+                        f"{self.base_url}/chat/completions",
+                        json=request,
+                        headers={
+                            "Authorization": f"Bearer {self.api_key}",
+                            "Content-Type": "application/json",
+                        },
+                    ) as response:
+                        response.raise_for_status()
+                        async for raw_line in response.aiter_lines():
+                            line = raw_line.strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                                if counters is not None:
+                                    counters.update(_usage(chunk))
+                                delta = chunk["choices"][0].get("delta", {})
+                                token = delta.get("content")
+                                if isinstance(token, str) and token:
+                                    yield token
+                            except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+                                continue
+                        else:
+                            if counters is not None:
+                                raise ModelError("DeepSeek 流式回复中断，请重试")
         except httpx.HTTPError as exc:
             raise ModelError("DeepSeek 流式调用失败，请检查模型配置与网络连接") from exc
 

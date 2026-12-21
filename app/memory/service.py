@@ -20,6 +20,7 @@ from app.db.models import (
 )
 from app.db.session import begin_immediate
 from app.memory.short_term import InMemoryShortTermMemory
+from app.services.chat_trace import clean_trace
 
 MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table").disable("image")
 TOOL_MARKUP = re.compile(
@@ -550,6 +551,7 @@ class MemoryService:
             }
             if row.role == "assistant":
                 item["rendered"] = MARKDOWN.render(row.content)
+                item["trace"] = clean_trace((row.metadata_json or {}).get("trace"))
                 if str(row.id) in pending:
                     item["pending_id"] = row.id
                 if row is rows[0] and quote_id:
@@ -728,6 +730,7 @@ class MemoryService:
         context_updates: dict | None = None,
         stopped: bool = False,
         sources: list[dict] | None = None,
+        trace: list[dict] | None = None,
         db: Session | None = None,
     ) -> int:
         """在独立短事务中落库工具记录、助手回复（含停止标注）与工作流上下文。"""
@@ -743,6 +746,7 @@ class MemoryService:
                     context_updates=context_updates,
                     stopped=stopped,
                     sources=sources,
+                    trace=trace,
                     db=session,
                 )
 
@@ -767,6 +771,7 @@ class MemoryService:
                 conversation_id,
                 assistant_content=text,
                 tool_records=tool_records,
+                trace=trace,
                 sources=sources,
                 context_updates=context_updates,
                 now=now,
@@ -789,6 +794,7 @@ class MemoryService:
         sources: list[dict] | None,
         context_updates: dict | None,
         now,
+        trace: list[dict] | None = None,
     ) -> ConversationMessage:
         for tool in tool_records or []:
             tool_name = str(tool.get("name") or "tool")
@@ -811,6 +817,7 @@ class MemoryService:
             role="assistant",
             content=assistant_content,
             sources=clean_sources,
+            metadata_json={"trace": clean_trace(trace)} if trace else {},
             created_at=now,
         )
         db.add(answer)
@@ -906,6 +913,7 @@ class MemoryService:
             db,
             conversation_id,
             assistant_content=result["answer"],
+            trace=result.get("trace"),
             tool_records=result.get("tool_results"),
             sources=result.get("sources"),
             context_updates=result.get("context_update"),

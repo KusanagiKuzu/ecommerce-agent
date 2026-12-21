@@ -5,6 +5,7 @@ import type { InvestigationStatus } from "./investigations";
 export type TaskFilter = BusinessPlan["status"] | "all" | "attention" | "active" | "stopped";
 
 export interface TaskSummary {
+  approval_expired: boolean;
   case_id: number;
   store: string;
   sku: string;

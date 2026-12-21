@@ -61,7 +61,8 @@ function Observation({ task, asOf }: { task: TaskSummary; asOf: string }) {
 
 function TaskRow({ task, asOf, open }: { task: TaskSummary; asOf: string; open: (id: number) => void }) {
   const closed = ["completed", "ignored"].includes(task.case_status);
-  const action = closed && task.attention ? "查看并重开调查" : nextAction[task.status] ?? "查看详情";
+  const action = closed && task.attention ? "查看并重开调查" :
+    task.approval_expired ? "更新审批请求" : nextAction[task.status] ?? "查看详情";
   return (
     <li className="grid min-w-0 items-center gap-4 px-4 py-5 text-sm [overflow-wrap:anywhere] hover:bg-surface-hover/40 md:grid-cols-2 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)_12rem_8rem] xl:gap-7 xl:px-6">
       <div className="min-w-0 space-y-1.5">
@@ -77,7 +78,7 @@ function TaskRow({ task, asOf, open }: { task: TaskSummary; asOf: string; open: 
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <span className={cn("rounded-md px-2 py-1 font-medium", task.status === "blocked"
             ? "bg-danger-soft text-danger" : task.attention ? "bg-warning-soft text-warning" : "bg-surface-subtle")}>
-            {labels[task.status]}
+            {task.approval_expired ? "审批请求过期" : labels[task.status]}
           </span>
           <span className="text-muted-foreground">已完成 {task.completed_steps}/4 步</span>
           {task.current_tool && !["denied", "cancelled"].includes(task.status) && <span>{tools[task.current_tool]}</span>}

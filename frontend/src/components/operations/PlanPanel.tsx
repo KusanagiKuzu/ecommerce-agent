@@ -13,6 +13,7 @@ const states = {
   paused: "已暂停", cancelled: "已取消", denied: "已拒绝", blocked: "需人工处理", completed: "已完成",
 };
 const actions = {
+  renew: "更新审批请求",
   approve: "批准查询与复查", deny: "拒绝", pause: "暂停", resume: "继续执行", retry: "重新尝试", cancel: "取消计划",
 };
 const tools = { orders: "经营订单", attribution: "广告归因", assess: "综合评估", review: "自动复查" };
@@ -200,7 +201,7 @@ function PlanProgress({ plan, task, busy, submit }: Controls & { task: Investiga
         ))}
       </ol>
       <div className="space-y-1 rounded-lg bg-surface-subtle p-3 text-xs leading-5" aria-live="polite">
-        <p>{plan.events.at(-1)?.message}</p>
+        <p>{plan.actions.includes("renew") ? "审批请求已过期。更新后仍需单独批准，当前不会执行查询。" : plan.events.at(-1)?.message}</p>
         {plan.wake_at && plan.status === "waiting_review" && <p>下次唤醒（北京时间） {time(plan.wake_at)}</p>}
         {plan.actions.includes("approve") && (
           <p>仅允许读取 {task.store} · {task.sku} 上述两期的订单、销售额、推广费及广告归因，并自动复查。缺数时每天重查。授权至观察期结束或批准之日中较晚者的 7 天后。不会修改投放。</p>
@@ -259,6 +260,7 @@ export function PlanPanel({ task }: { task: Investigation }) {
     retry: false,
     refetchInterval: ({ state }) => {
       if (state.error || !state.data) return false;
+      if (state.data.actions.includes("approve")) return 30_000;
       return ["running", "ready"].includes(state.data.status) ? 2000 : state.data.status === "waiting_review" ? 30000 : false;
     },
   });
@@ -279,7 +281,7 @@ export function PlanPanel({ task }: { task: Investigation }) {
     <section className="space-y-3 border-b border-border-subtle py-4">
       <h4 className="flex flex-wrap justify-between gap-1 font-semibold">
         广告调查计划 · #{task.id}
-        <span role="status">{plan && !error ? states[plan.status] : null}</span>
+        <span role="status">{plan && !error ? (plan.actions.includes("renew") ? "审批请求过期" : states[plan.status]) : null}</span>
       </h4>
       {error ? (
         <div role="alert" className="space-y-2">

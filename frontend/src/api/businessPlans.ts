@@ -1,7 +1,7 @@
 import { apiFetch } from "./client";
 import type { AdPeriod, AdScope } from "./adReports";
 
-export type PlanAction = "approve" | "deny" | "pause" | "resume" | "cancel" | "retry";
+export type PlanAction = "approve" | "renew" | "deny" | "pause" | "resume" | "cancel" | "retry";
 export type PlanCommand =
   | { goal: string; days: number; version?: number }
   | { version: number; action: PlanAction }

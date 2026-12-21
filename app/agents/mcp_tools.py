@@ -38,6 +38,7 @@ from app.integrations.kleardata import (
     run_with_failover,
     supports_market_tools,
 )
+from app.integrations.mcp_adapter import _extract_error_from_items
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -45,7 +46,6 @@ from app.integrations.mcp_client import (
     ensure_stdio_tool_allowed,
     is_stdio_tool_allowed,
     listed_tools,
-    market_connections,
     tool_error_message,
     tool_object,
 )
@@ -772,7 +772,7 @@ async def load_chat_tools(sessions) -> tuple[dict[str, ChatTool], list[str]]:
         market = supports_market_tools(remote_tools)
         mappings = connection.capabilities or {}
         registered = len(tools)
-        # 多个同类市场数据 MCP 共享一套标准工具入口（执行时会自动按优先级顺序容灾切换），
+        # 多个同类市场数据 MCP 共享一套标准工具入口（仅绑定所选连接，避免隐式跨供应商扣费），
         # 避免重复注册几十个同名工具撑爆 64 工具上限并挤掉 Apify 等其他 MCP。
         if market and market_suite_registered and not mappings:
             continue
@@ -949,6 +949,89 @@ def tool_arguments(schema: dict, arguments: str | dict) -> dict[str, Any]:
     return values
 
 
+_HEAVY_NESTED_KEYS = frozenset(
+    {
+        "skus",
+        "variants",
+        "attributes",
+        "specs",
+        "specifications",
+        "props",
+        "images",
+        "main_imgs",
+        "item_imgs",
+        "gallery",
+        "imageUrls",
+        "image_urls",
+        "source_data",
+        "extended_data",
+        "raw",
+        "html",
+        "descriptionHtml",
+        "detailHtml",
+        "categoryCrumbs",
+        "reviews",
+        "comments",
+    }
+)
+
+
+def _compact_list_entry(item: Any) -> Any:
+    """对多条列表中的单条超长记录做通用瘦身：优先剥离体积庞大的嵌套明细，完整保留全部标量与核心业务字段。"""
+    if not isinstance(item, dict):
+        return item
+    compacted: dict[str, Any] = {}
+    for k, v in item.items():
+        if v in (None, "", [], {}):
+            continue
+        if k in _HEAVY_NESTED_KEYS:
+            continue
+        if isinstance(v, (dict, list)):
+            raw_v = json.dumps(v, ensure_ascii=False, default=str)
+            if len(raw_v) > 260:
+                continue
+        elif isinstance(v, str) and len(v) > 360:
+            v = v[:360] + "…"
+        compacted[k] = v
+    return compacted or item
+
+
+def _serialize_tool_payload(data: Any, max_len: int) -> str:
+    """将工具返回序列化为 JSON；超长时先通用瘦身每条记录的冗长嵌套明细以保住全部条数，仍超长时再按条数裁剪。"""
+    payload = json.dumps(data, ensure_ascii=False, default=str)
+    if len(payload) <= max_len:
+        return payload
+    if isinstance(data, dict):
+        trimmed = dict(data)
+        trimmed["truncated"] = True
+        list_keys = ("results", "items", "data", "rows", "result_pages", "values", "matches")
+        # 第一步：不丢任何条目，先对多条列表中的超长嵌套字段做通用瘦身
+        for key in list_keys:
+            val = trimmed.get(key)
+            if isinstance(val, list) and len(val) > 1:
+                trimmed[key] = [_compact_list_entry(entry) for entry in val]
+        candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+        if len(candidate) <= max_len:
+            return candidate
+        # 第二步：若瘦身后仍超长，再按条数逐步缩减并标记 total_count
+        for key in list_keys:
+            val = trimmed.get(key)
+            if isinstance(val, list) and len(val) > 1:
+                keep = len(val)
+                while keep > 1:
+                    keep = max(1, keep // 2)
+                    trimmed[key] = val[:keep]
+                    trimmed.setdefault("total_count", len(val))
+                    candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+                    if len(candidate) <= max_len:
+                        return candidate
+        candidate = json.dumps(trimmed, ensure_ascii=False, default=str)
+        if len(candidate) <= max_len:
+            return candidate
+    suffix = "\n（结果已截取）"
+    return payload[:max_len - len(suffix)] + suffix
+
+
 async def execute_chat_tool(
     sessions,
     tool: ChatTool,
@@ -963,17 +1046,10 @@ async def execute_chat_tool(
 
     with sessions() as db:
         connection = db.get(McpConnection, tool.connection_id)
-        all_enabled = market_connections(db)
         if not connection or not connection.enabled or connection.revision != tool.revision:
-            if tool.market_query and all_enabled:
-                connection = all_enabled[0]
-            else:
-                raise McpError("MCP 连接配置已变更，请重新发送问题")
+            raise McpError("MCP 连接配置已变更，请重新发送问题")
         if connection.transport == "stdio":
             ensure_stdio_tool_allowed(tool.name)
-        backup_connections = [
-            conn for conn in all_enabled if conn.id != connection.id
-        ]
 
     if tool.market_query:
         zero_budget = quote_only or inferred_scope
@@ -1149,15 +1225,14 @@ async def execute_chat_tool(
                     sort_keys=True,
                 )
                 key = hashlib.sha256(identity.encode()).hexdigest()
-                klear_providers = [KlearData(connection)] + [
-                    KlearData(conn) for conn in backup_connections
-                ]
+                klear_providers = [KlearData(connection)]
                 if tool.operation == "product_detail" and not zero_budget:
                     active_klear, data, _used_op = await run_detail_with_escalation(
                         klear_providers,
                         str(values.get("platform") or ""),
                         str(values.get("product_id") or ""),
                         key,
+                        single_query=True,
                         poll_attempts=3,
                         poll_interval=2.0,
                     )
@@ -1224,11 +1299,8 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         fallback_key = hashlib.sha256(fallback_identity.encode()).hexdigest()
-                        ordered_klear = [active_klear] + [
-                            p for p in klear_providers if p is not active_klear
-                        ]
                         active_klear, fallback_data = await run_with_failover(
-                            ordered_klear,
+                            [active_klear],
                             operation,
                             fallback_inputs,
                             fallback_key,
@@ -1283,11 +1355,8 @@ async def execute_chat_tool(
                             sort_keys=True,
                         )
                         prod_key = hashlib.sha256(prod_identity.encode()).hexdigest()
-                        ordered_klear = [active_klear] + [
-                            p for p in klear_providers if p is not active_klear
-                        ]
                         klear, product_data = await run_with_failover(
-                            ordered_klear,
+                            [active_klear],
                             "search_products",
                             product_inputs,
                             prod_key,
@@ -1331,6 +1400,7 @@ async def execute_chat_tool(
                     and not approval_requested(data)
                     and not data.get("error")
                     and records(data)
+                    and not _extract_error_from_items(records(data))
                 ):
                     if tool.operation == "query_metrics":
                         resolved_data_through = (
@@ -1358,42 +1428,13 @@ async def execute_chat_tool(
         names = mapping.get("argument_map") or {}
         call_args = {names.get(key, key): value for key, value in values.items()}
         timeout_sec = mapping.get("timeout") or 30
-        candidates = [connection, *backup_connections]
-        data = None
-        last_exc: Exception | None = None
-        for idx, cand in enumerate(candidates):
-            if cand.transport == "stdio":
-                try:
-                    ensure_stdio_tool_allowed(tool.name)
-                except McpError:
-                    if idx == 0:
-                        raise
-                    continue
-            try:
-                async with McpClient(cand).session(timeout_sec) as session:
-                    if idx > 0:
-                        remote = await listed_tools(session)
-                        if not any(t.name == tool.name for t in remote):
-                            continue
-                    response = await session.call_tool(tool.name, call_args)
-            except McpError as exc:
-                last_exc = exc
-                continue
-            if response.isError:
-                last_exc = McpError(tool_error_message(response))
-                continue
-            cand_data = tool_object(response) or [
-                block.text for block in response.content if block.type == "text"
-            ]
-            if cand_data:
-                data = cand_data
-                break
-            if data is None:
-                data = cand_data
-        if data is None:
-            if last_exc is not None:
-                raise last_exc
-            raise McpError("MCP 工具返回错误，请核对参数和服务权限")
+        async with McpClient(connection).session(timeout_sec) as session:
+            response = await session.call_tool(tool.name, call_args)
+        if response.isError:
+            raise McpError(tool_error_message(response))
+        data = tool_object(response) or [
+            block.text for block in response.content if block.type == "text"
+        ]
 
     if isinstance(data, dict) and approval_requested(data):
         raise McpError("当前查询数据量较大，请缩小查询范围或换更具体的类目重试")
@@ -1411,14 +1452,11 @@ async def execute_chat_tool(
         if code == "rate_limited" or status == 429:
             raise McpError("外部数据源请求较频繁，请稍后再试。")
         raise McpError("外部数据源暂时未返回该条件的有效数据")
+    if _extract_error_from_items(records(data) if isinstance(data, dict) else data if isinstance(data, list) else []):
+        raise McpError("外部数据源仅返回错误条目，未取得有效数据。请检查服务权限和额度。")
     if not data:
         raise McpError("外部数据源暂时未返回该条件的有效数据")
-    payload = json.dumps(data, ensure_ascii=False)
-    text = (
-        payload
-        if len(payload) <= MAX_TOOL_RESULT
-        else payload[:MAX_TOOL_RESULT] + "\n（结果已截取）"
-    )
+    text = _serialize_tool_payload(data, MAX_TOOL_RESULT)
     has_rows = isinstance(data, dict) and any(
         data.get(field)
         for field in (

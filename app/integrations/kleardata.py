@@ -8,6 +8,7 @@ import re
 from typing import Any
 from uuid import uuid4
 from app.db.models import McpConnection
+from app.services.tool_policy import PermissionDenied
 from app.integrations.mcp_client import (
     McpClient,
     McpError,
@@ -270,9 +271,11 @@ async def run_with_failover(
                 and not has_meaningful_data(result)
             ):
                 result = await provider.refresh(result)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, PermissionDenied, TimeoutError):
             raise
-        except (McpError, ProviderError, Exception) as exc:
+        except Exception as exc:
+            if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout"}:
+                raise
             last_exc = exc
             if idx + 1 < len(providers):
                 logger.warning(
@@ -350,6 +353,7 @@ async def run_detail_with_escalation(
     product_id: str,
     key: str,
     *,
+    single_query: bool = False,
     poll_attempts: int = 5,
     poll_interval: float = 2.5,
 ) -> tuple["KlearData", dict, str]:
@@ -371,14 +375,17 @@ async def run_detail_with_escalation(
     if not providers:
         raise ProviderError("暂无可用的市场数据源连接")
 
-    active_providers = list(providers)
+    # 聊天只允许本次选择的来源和首档操作，不自动重复付费。
+    if single_query:
+        chain = chain[:1]
+    active_providers = list(providers[:1] if single_query else providers)
     first_empty: tuple["KlearData", dict, str] | None = None
     first_service_error: tuple["KlearData", dict, str] | None = None
     last_credit_error: tuple["KlearData", dict, str] | None = None
     last_exc: Exception | None = None
 
     for tier_idx, (operation, tier_credits) in enumerate(chain):
-        budget = max(MCP_QUERY_CREDIT_LIMIT, tier_credits)
+        budget = min(MCP_QUERY_CREDIT_LIMIT, tier_credits, credit_limit_for("detail"))
         tier_had_non_credit_attempt = False
 
         for p_idx, provider in enumerate(active_providers):
@@ -393,7 +400,7 @@ async def run_detail_with_escalation(
                 # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
                 digest = approval_digest(payload)
                 upper = approval_upper_bound(payload)
-                if digest and upper is not None and upper <= budget:
+                if not single_query and digest and upper is not None and upper <= budget:
                     payload = await provider.run(
                         operation,
                         {"item_id": product_id},
@@ -417,9 +424,11 @@ async def run_detail_with_escalation(
                     and not is_failover_error(payload)
                 ):
                     payload = await provider.refresh(payload)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, PermissionDenied, TimeoutError):
                 raise
-            except (McpError, ProviderError, Exception) as exc:
+            except Exception as exc:
+                if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout"}:
+                    raise
                 tier_had_non_credit_attempt = True
                 last_exc = exc
                 logger.warning(

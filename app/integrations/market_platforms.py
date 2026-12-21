@@ -6,13 +6,15 @@ from sqlalchemy import select
 
 from app.db.models import McpConnection
 from app.integrations.kleardata import supports_market_tools
+from app.integrations.mcp_adapter import infer_platforms_from_tools
 from app.integrations.mcp_client import McpClient, McpError, listed_tools, tool_object
 
 
 # Display names for the marketplaces handled by the native query adapter.
 PLATFORM_LABELS = {
     "tmall": "天猫", "taobao": "淘宝", "jd": "京东", "douyin": "抖音",
-    "xhs": "小红书", "amazon": "亚马逊", "shopee": "Shopee", "xianyu": "闲鱼",
+    "xhs": "小红书", "pdd": "拼多多", "1688": "1688", "amazon": "亚马逊",
+    "shopee": "Shopee", "xianyu": "闲鱼",
 }
 FALLBACK_KLEARDATA_PLATFORMS = {
     "天猫": "tmall", "淘宝": "taobao", "京东": "jd", "抖音": "douyin", "小红书": "xhs",
@@ -48,6 +50,8 @@ async def _read_platforms(connection):
                 ):
                     for value in _platform_values(tool):
                         platforms[PLATFORM_LABELS.get(value.lower(), value)] = value
+                    for label, code in infer_platforms_from_tools([tool]).items():
+                        platforms.setdefault(label, code)
             discovery = next((tool for tool in tools if tool.name == "discover"
                               and (not tool.annotations or tool.annotations.readOnlyHint is not False)
                               and {"platform", "operation_id", "offset", "limit"}.issubset(

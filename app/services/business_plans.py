@@ -81,14 +81,15 @@ def _event(db, p, status, message, now, *, actor="AURA", wake=None, **detail):
     db.flush()
 
 
-def _ask(db, p, now, message, actor="AURA"):
+def _ask(db, p, now, message, actor="AURA", *, renewal=False):
     p.approval_id = str(uuid4())
     item = descriptor(None, "query_finance", {})
     db.add(Approval(id=p.approval_id, owner=p.owner, conversation=p.conversation,
                     tool=item["tool"], version=item["version"], arguments_hash=digest(p.scope),
                     label="广告调查及自动复查", reason="只读两期经营和广告数据",
                     preview=p.scope, status="plan_pending", expires=now + timedelta(days=1)))
-    _event(db, p, "waiting_approval", message, now, actor=actor, scope=p.scope, approval=p.approval_id)
+    _event(db, p, "waiting_approval", message, now, actor=actor, scope=p.scope, approval=p.approval_id,
+           renewal=renewal)
 
 
 def _iso(dt):
@@ -114,11 +115,14 @@ def _view(db, p):
     events = db.scalars(select(PlanEvent).filter_by(plan_id=p.id).where(
         PlanEvent.version <= p.version).order_by(PlanEvent.version)).all()
     scope = {**p.scope, "round": p.scope.get("round", 1), "ad_scope": _ad_scope(p)}
+    actions = ACTIONS.get(p.status, [])
+    if p.status == "waiting_approval" and db.get(Approval, p.approval_id).expires <= utc_now():
+        actions = ["renew", "deny", "cancel"]
     return dict(**scope, version=p.version, owner=p.owner, status=p.status,
                 candidates=events[-1].detail["candidates"] if p.status == "waiting_scope" else [],
                 can_extend=_can_extend(p),
                 history=[e.detail["archive"] for e in events if "archive" in e.detail],
-                wake_at=_iso(p.wake_at), steps=p.steps, actions=ACTIONS.get(p.status, []),
+                wake_at=_iso(p.wake_at), steps=p.steps, actions=actions,
                 events=[dict(version=e.version, actor=e.actor, message=e.message,
                              created_at=_iso(e.created_at),
                              detail={k: v for k, v in e.detail.items() if k not in ("archive", "candidates")})
@@ -249,7 +253,8 @@ def change(db, username, case_id, version, action, now=None):
     user, case = _access(db, username, case_id)
     p = db.scalar(select(BusinessPlan).filter_by(case_id=case_id, owner_id=user.id).with_for_update())
     now = now or utc_now()
-    if not p or version != p.version or action not in ACTIONS.get(p.status, []):
+    allowed = ACTIONS.get(p.status, []) if p else []
+    if not p or version != p.version or ("approve" if action == "renew" else action) not in allowed:
         raise HTTPException(409, "计划状态已变化，请刷新")
     grant = db.get(Approval, p.approval_id)
     if action in ("deny", "cancel"):
@@ -260,9 +265,11 @@ def change(db, username, case_id, version, action, now=None):
         _event(db, p, "paused", "已暂停，当前领取失效", now, actor=username)
     elif not _valid_scope(p, case, grant) or not _policy(db, p):
         raise HTTPException(403, "调查已关闭、范围或权限已变化")
-    elif action == "approve" and grant.expires <= now:
+    elif action == "renew" or (action == "approve" and grant.expires <= now):
+        if grant.status != "plan_pending" or grant.expires > now:
+            raise HTTPException(409, "审批请求状态已变化，请刷新")
         grant.status = "expired"
-        _ask(db, p, now, "请求已过期，请重新核对后批准")
+        _ask(db, p, now, "请求已过期，请重新核对后批准", renewal=True)
     else:
         if action == "approve":
             if grant.status != "plan_pending":
@@ -303,7 +310,7 @@ def _check(db, p, now, *, record=True):
     elif grant.expires <= now:
         if record:
             grant.status = "expired"
-            _ask(db, p, now, "只读授权到期，请重新批准")
+            _ask(db, p, now, "只读授权到期，请重新批准", renewal=True)
     else:
         return case
 
@@ -331,7 +338,7 @@ def claim_step(sessions, clock=utc_now):
         if step["attempts"] >= LIMIT:
             step["status"] = "blocked"
             p.steps = steps
-            _event(db, p, "blocked", "连续中断，请人工重试", now)
+            _event(db, p, "blocked", "连续中断，请人工重试", now, tool=step["tool"])
             return
         step.update(status="running", attempts=step["attempts"] + 1)
         p.steps = steps

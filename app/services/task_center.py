@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.db.models import BusinessPlan, Investigation, PlanEvent, User, utc_now
 from app.routes.investigations import allowed_stores
 from app.services.business_plans import _ad_scope, _iso
+from app.services.tool_policy import Approval
 
 TaskFilter = Literal[
     "all", "attention", "active", "stopped",
@@ -27,7 +28,7 @@ def _matches(column, status):
     return column.in_(GROUPS[status]) if status in GROUPS else column == status
 
 
-def _summary(plan, investigation, message, updated):
+def _summary(plan, investigation, message, updated, expired):
     steps = plan.steps
     summary = next(((s["result"] or {}).get("summary") for s in reversed(steps)
                     if (s["result"] or {}).get("summary")), None)
@@ -36,7 +37,8 @@ def _summary(plan, investigation, message, updated):
         case_id=plan.case_id, store=investigation.store, platform=investigation.platform,
         sku=investigation.sku, date=investigation.date.isoformat(), case_status=investigation.status,
         goal=plan.scope["goal"], status=plan.status, round=plan.scope.get("round", 1),
-        days=plan.scope["days"], version=plan.version, message=message, summary=summary,
+        days=plan.scope["days"], version=plan.version, approval_expired=bool(expired),
+        message="请更新审批请求，核对后再批准。" if expired else message, summary=summary,
         account=scope.get("account"), campaign=scope.get("campaign"),
         completed_steps=sum(s["status"] == "completed" for s in steps),
         current_tool=next((s["tool"] for s in steps if s["status"] != "completed"), None),
@@ -99,14 +101,17 @@ def list_tasks(db: Session, username: str, *, status: TaskFilter = "all", store:
     window = select(matches).where(_matches(matches.c.status, status)).order_by(
         *ordering(matches.c)
     ).offset((page - 1) * page_size).limit(page_size).subquery()
-    query = select(totals, plan, inv, window.c.message, window.c.created_at).select_from(
+    now = utc_now()
+    expired = and_(plan.status == "waiting_approval", Approval.expires <= now)
+    query = select(totals, plan, inv, window.c.message, window.c.created_at, expired.label("expired")).select_from(
         totals.outerjoin(window, true())
-    ).outerjoin(plan, plan.id == window.c.id).outerjoin(inv, inv.id == plan.case_id).order_by(
+    ).outerjoin(plan, plan.id == window.c.id).outerjoin(inv, inv.id == plan.case_id).outerjoin(
+        Approval, Approval.id == plan.approval_id).order_by(
         *ordering(window.c)
     )
     rows = db.execute(query).all()
     counts = {key: rows[0]._mapping[key] for key in filters}
-    items = [_summary(row.BusinessPlan, row.Investigation, row.message, row.created_at)
+    items = [_summary(row.BusinessPlan, row.Investigation, row.message, row.created_at, row.expired)
              for row in rows if row.BusinessPlan is not None]
     return dict(items=items, counts=counts, stores=sorted(stores), page=page, page_size=page_size,
-                total=counts[status], as_of=_iso(utc_now()))
+                total=counts[status], as_of=_iso(now))

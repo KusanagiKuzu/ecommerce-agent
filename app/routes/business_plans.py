@@ -19,7 +19,7 @@ class Goal(BaseModel):
 class Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(strict=True, gt=0)
-    action: Literal["approve", "deny", "pause", "resume", "cancel", "retry"]
+    action: Literal["approve", "renew", "deny", "pause", "resume", "cancel", "retry"]
 
 
 class Revision(Goal):

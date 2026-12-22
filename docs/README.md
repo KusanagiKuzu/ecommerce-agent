@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-22 · P0 回执首轮离线回归](handoff/2026-12-22/02-chat-receipts.md)
+**当前交接**　[2026-12-22 · P0 单品经营日报重查](handoff/2026-12-22/03-finance-recheck.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

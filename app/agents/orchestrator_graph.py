@@ -22,6 +22,7 @@ from app.agents.amazon_research import (
     shopee_site,
 )
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
+from app.agents.finance_recheck import recheck_finance
 from app.agents.plan_chat import plan_answer
 from app.agents.receipt_guard import guard_answer
 from app.agents.product_research_agent import research_context
@@ -598,6 +599,13 @@ class OrchestratorGraph:
         if effective_cancel is not None and context.get("cancel_event") is not effective_cancel:
             context = {**context, "cancel_event": effective_cancel}
         _check_cancelled(effective_cancel)
+
+        recheck = await recheck_finance(self.chat_graph, context, effective_cancel)
+        if recheck is not None:
+            _check_cancelled(effective_cancel)
+            if context.get("stream_tokens") and callable(context.get("emit")):
+                context["emit"]({"type": "token", "content": recheck["answer"]})
+            return recheck
 
         answer = await plan_answer(self.chat_graph, context, effective_cancel)
         if answer is not None:

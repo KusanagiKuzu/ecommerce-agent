@@ -596,7 +596,12 @@ class MemoryService:
         )
         context = db.get(ConversationContext, conversation_id)
         workflow = context.data if context else {}
+        # 只允许紧邻的一条助手回复提供重查范围。历史正文和用户材料均不作凭据。
+        prior_sources = (rows[0].sources or []) if rows and rows[0].role == "assistant" else []
+        finance_scope = prior_sources[0].get("finance_scope") if len(prior_sources) == 1 else None
         return {
+            "prior_finance_scope": finance_scope,
+            "prior_has_finance": any("finance_scope" in source for source in prior_sources),
             "history": history,
             "preferences": preferences,
             "workflow_context": workflow,

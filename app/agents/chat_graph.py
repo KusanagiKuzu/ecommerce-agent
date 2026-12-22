@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
 from app.agents.mcp_tools import ChatTool, execute_chat_tool, load_chat_tools, tool_arguments
 from app.services.tool_policy import PermissionDenied, authorize, current as permission_context, descriptor, execution
+from app.agents.finance_recheck import SCOPE_HELP
 from app.agents.receipt_guard import UNVERIFIED, guard_answer, needs_fresh_data
 from app.agents.tools import (
     CATEGORY_ALIAS_TOOLS,
@@ -739,6 +740,13 @@ class ChatGraph:
                         prefix = "MCP" if tool.connection_id else "本地"
                         ref = f"{prefix}{len(sources) - len(state['payload']['sources']) + 1}"
                         source: dict[str, Any] = {"ref": ref, "title": label}
+                        if not tool.connection_id and tool.name in {"query_finance", "query_profit"}:
+                            report = json.loads(data)
+                            scope = report.get("scope", {})
+                            if report.get("source") == "store_daily":
+                                source["finance_scope"] = {
+                                    key: scope.get(key) for key in ("store", "platform", "sku", "start", "end")
+                                } if report.get("exact_sku") else None
                         if tool.connection_id:
                             source["raw"] = data
                             if state.get("conversation_id"):
@@ -794,8 +802,15 @@ class ChatGraph:
 
         # 历史材料和目录、失败、拒绝等工具结果均不能证明本轮取得了新数据。
         initial_sources = state.get("payload", {}).get("sources", [])
-        if (needs_fresh_data(state.get("message", ""))
-                and len(state.get("sources", [])) <= len(initial_sources)):
+        fresh = state.get("sources", [])[len(initial_sources):]
+        if any("finance_scope" in item and not item["finance_scope"] for item in fresh):
+            if needs_fresh_data(state.get("message", "")) or re.search(
+                r"单品|该商品|这个商品|SKU|[A-Za-z]+[0-9]+", state.get("message", ""), re.I
+            ):
+                if stream_tokens:
+                    emit({"type": "token", "content": SCOPE_HELP})
+                return {"answer": SCOPE_HELP}
+        if needs_fresh_data(state.get("message", "")) and not fresh:
             if stream_tokens:
                 emit({"type": "token", "content": UNVERIFIED})
             return {"answer": UNVERIFIED}

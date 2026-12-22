@@ -426,13 +426,15 @@ class ChatTools:
             notice = f"仅有 {len(by_day)}/{days} 天记录，汇总仅含已有数据。" + notice
         return {
             "scope": scope,
+            "source": "store_daily",
+            "exact_sku": bool(sku) and all(row.sku == sku for row in rows),
             "metric_basis": "本地 spend_share（旧键 acos）为推广费占总销售额比例，ad_roi 为总销售额/推广费。没有广告归因销售额，无法计算广告 ACOS 或 ROAS。",
             **({"ad_comparison": compare_ad_periods(rows, scope["start"], days)} if compare_ads else {}),
             "summary": summary,
             "missing_fields": overall["missing_fields"],
             "missing_row_counts": overall["missing_row_counts"],
             "is_complete": overall["is_complete"],
-            "notice": notice,
+            "notice": notice if sku else notice + "这是汇总范围，不能据此判断某个商品缺数。",
             "anti_hallucination_rule": (
                 "严禁将缺失的成本或费用字段按 0 估算或自行补全。按缺失清单说明缺项，"
                 "零分母及无广告归因数据的情况应分别解释。"

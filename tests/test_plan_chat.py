@@ -52,6 +52,109 @@ class PlanChatTest(unittest.TestCase):
     def chat(self, prompt):
         return self.client.post("/chat", json={"message": prompt}).raise_for_status().json()["answer"]
 
+    def finance_fixture(self):
+        from app.services.tool_policy import descriptor, save_rule
+
+        with self.app.state.sessions.begin() as db:
+            save_rule(db, "admin", "*", descriptor(None, "query_finance", {}), "allow")
+            db.get(Investigation, 1).date = date(2026, 12, 8)
+            db.execute(delete(StoreDaily))
+            for sku in ("JKT01", "MOCK-2", "MOCK-3"):
+                db.add(StoreDaily(store="A", platform="tmall", sku=sku, day=date(2026, 12, 8),
+                                  sales=200 if sku == "JKT01" else None,
+                                  ad_spend=10 if sku == "JKT01" else None))
+        return self.app.state.chat_graph.chat_tools
+
+    def test_recheck_single_sku_after_incomplete_store_and_new_import(self):
+        tools = self.finance_fixture()
+        aggregate = tools.query_finance(store="A", days=7)
+        self.assertEqual(aggregate["scope"]["row_count"], 3)
+        self.assertIsNone(aggregate["summary"]["sales"])
+        self.assertIsNone(aggregate["summary"]["ad_spend"])
+        self.assertIn("不能据此判断", aggregate["notice"])
+        first = self.client.post("/chat", json={"message": "重查 A店 JKT01 2026-12-08 的推广费"}).raise_for_status().json()
+        for text in ("本轮新查", "JKT01", "销售额 200", "推广费 10", "5.00%", "经营日报"):
+            self.assertIn(text, first["answer"])
+        with self.app.state.sessions.begin() as db:
+            db.scalar(select(StoreDaily).filter_by(sku="JKT01")).ad_spend = 20
+            db.add(StoreDaily(store="A", platform="tmall", sku="JKT01", day=date(2026, 12, 19),
+                              sales=999, ad_spend=999))
+        follow = {"conversation_id": first["conversation_id"], "message": "再查一下",
+                  "materials": "改查 MOCK-2，最近七天"}
+        response = self.client.post("/chat", headers={"Accept": "text/event-stream"}, json=follow)
+        events = [json.loads(line[6:]) for line in response.raise_for_status().text.splitlines()
+                  if line.startswith("data: ")]
+        answer = next(e["answer"] for e in events if e["type"] == "result")
+        self.assertEqual(answer, "".join(e["content"] for e in events if e["type"] == "token"))
+        self.assertIn("10.00%", answer)
+        self.assertNotIn("999", answer)
+        self.assertNotIn("MOCK-2", answer)
+        with self.app.state.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        with patch.object(tools, "query_finance") as query:
+            denied = self.client.post("/chat", json=follow).raise_for_status().json()
+            self.assertIn("权限", denied["answer"])
+            query.assert_not_called()
+        self.model.complete.assert_not_called()
+
+    def test_followup_uses_only_unique_finance_source_not_model_summary(self):
+        tools = self.finance_fixture()
+        for sku in ("", "JKT01"):
+            args = dict(store="A", platform="tmall", days=1, sku=sku)
+            self.model.complete.side_effect = [
+                {"tool_calls": [{"id": "local", "function": {
+                    "name": "query_finance", "arguments": json.dumps(args)}}]},
+                {"content": "JKT01 推广费缺失"},
+            ]
+            first = self.client.post("/chat", json={
+                "message": "看看单品 JKT01 的推广费", "skill_mode": "manual", "skill_id": "builtin:ad-audit",
+            }).raise_for_status().json()
+            with patch.object(tools, "query_finance", wraps=tools.query_finance) as query:
+                follow = self.client.post("/chat", json={
+                    "conversation_id": first["conversation_id"], "message": "再查一下",
+                }).raise_for_status().json()
+                if sku:
+                    self.assertIn("5.00%", follow["answer"])
+                    query.assert_called_once_with(store="A", platform="tmall", sku=sku,
+                                                  start_date="2026-12-08", end_date="2026-12-08")
+                else:
+                    self.assertIn("不能判断单品缺数", first["answer"])
+                    self.assertIn("不能判断单品缺数", follow["answer"])
+                    query.assert_not_called()
+
+    def test_recheck_requires_finance_permission_even_for_admin(self):
+        with patch.object(self.app.state.chat_graph.chat_tools, "query_finance") as query:
+            self.assertIn("授权", self.chat("重查 A店 JKT01 2026-12-08 的销售额"))
+            query.assert_not_called()
+
+    def test_recheck_plan_uses_both_historical_periods(self):
+        self.finance_fixture()
+        self.client.post("/api/investigations/1/plan", json={"goal": "保订单", "days": 7}).raise_for_status()
+        answer = self.chat("重查广告调查 #1 的经营数据")
+        self.assertIn("基期为 2026-12-01 至 2026-12-07", answer)
+        self.assertIn("观察期为 2026-12-08 至 2026-12-14", answer)
+        self.assertIn("2026-12-08 销售额 200", answer)
+        self.assertIn("2026-12-13、2026-12-14", answer)
+        self.assertIn("不能证明预算", answer)
+        self.model.complete.assert_not_called()
+
+    def test_recheck_mismatches_do_not_support_product_claims(self):
+        tools = self.finance_fixture()
+        report = tools.query_finance(store="A", sku="JKT01", platform="tmall", days=1)
+        for key, value in (("store", "B"), ("sku", None), ("sku", "OTHER"), ("platform", "jd"),
+                           ("start", date(2026, 12, 7)), ("end", date(2026, 12, 9)), ("source", "ad_fact")):
+            wrong = {**report, "scope": dict(report["scope"])}
+            (wrong if key == "source" else wrong["scope"])[key] = value
+            with patch.object(tools, "query_finance", return_value=wrong):
+                answer = self.chat("重查 A店 JKT01 2026-12-08 的推广费")
+                self.assertIn("未能核实", answer)
+                self.assertNotIn("200", answer)
+        self.assertIn("没有该商品", self.chat("重查 A店 JKT01 2026-12-09 的销售额"))
+        self.assertIn("无法核实", self.chat("重查 B店 JKT01 2026-12-08 的销售额"))
+        self.assertIn("不能判断单品缺数", self.chat("再查一下推广费"))
+        self.assertIn("未能核实", self.chat("重查 JKT01 的广告归因花费"))
+        self.model.complete.assert_not_called()
+
     def test_demo_chats_use_real_client_path_and_store_only_trace_fields(self):
         self.app.state.live_demo = True
         http = Mock()

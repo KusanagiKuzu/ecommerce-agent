@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-22 · P0 网页复测进度](handoff/2026-12-22/07-replay-check.md)
+**当前交接**　[2026-12-22 · P0 网页验收与 P1 延期](handoff/2026-12-22/08-extension.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

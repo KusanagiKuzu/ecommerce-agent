@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-22 · 浏览器和 PostgreSQL 补测](handoff/2026-12-22/04-live.md)
+**当前交接**　[2026-12-22 · P0 广告证据](handoff/2026-12-22/05-ad-evidence.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

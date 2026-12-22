@@ -23,6 +23,7 @@ from app.agents.amazon_research import (
 )
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
 from app.agents.plan_chat import plan_answer
+from app.agents.receipt_guard import guard_answer
 from app.agents.product_research_agent import research_context
 from app.db.models import DailyReport, Research, Watch
 from app.integrations.market_platforms import load_market_platforms
@@ -600,6 +601,7 @@ class OrchestratorGraph:
 
         answer = await plan_answer(self.chat_graph, context, effective_cancel)
         if answer is not None:
+            _check_cancelled(effective_cancel)
             if context.get("stream_tokens") and callable(context.get("emit")):
                 context["emit"]({"type": "token", "content": answer})
             return {"answer": answer, "sources": []}
@@ -831,7 +833,10 @@ class OrchestratorGraph:
         result = self.executors[state["route"]](state)
         if inspect.isawaitable(result):
             result = await result
-        return dict(result)
+        result = dict(result)
+        if result.get("summary"):
+            result["summary"] = guard_answer(str(result["summary"]))
+        return result
 
     async def _chat(
         self,
@@ -1154,4 +1159,4 @@ def _format_result(result: dict[str, Any]) -> str:
     actions = result.get("actions") or result.get("recommended_actions") or []
     if actions:
         lines.extend(["", "【建议动作】", *(str(item) for item in actions[:6])])
-    return "\n".join(lines)
+    return guard_answer("\n".join(lines))

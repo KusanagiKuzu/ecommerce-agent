@@ -17,6 +17,7 @@ from sqlalchemy import select
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
 from app.agents.mcp_tools import ChatTool, execute_chat_tool, load_chat_tools, tool_arguments
 from app.services.tool_policy import PermissionDenied, authorize, current as permission_context, descriptor, execution
+from app.agents.receipt_guard import UNVERIFIED, guard_answer, needs_fresh_data
 from app.agents.tools import (
     CATEGORY_ALIAS_TOOLS,
     LOCAL_TOOLS,
@@ -363,7 +364,8 @@ class ChatGraph:
                 return
             prompted = _build_memory_contextual_message(memory_context, message)
             try:
-                answer = self.llm.generate(CHAT_PROMPT, prompted)
+                answer = (UNVERIFIED if needs_fresh_data(message)
+                          else guard_answer(self.llm.generate(CHAT_PROMPT, prompted)))
             except Exception as exc:
                 yield {"type": "error", "content": str(exc)}
                 yield {"type": "done", "conversation_id": conversation_id}
@@ -790,10 +792,19 @@ class ChatGraph:
                 emit({"type": "token", "content": state["answer"]})
             return {}
 
+        # 历史材料和目录、失败、拒绝等工具结果均不能证明本轮取得了新数据。
+        initial_sources = state.get("payload", {}).get("sources", [])
+        if (needs_fresh_data(state.get("message", ""))
+                and len(state.get("sources", [])) <= len(initial_sources)):
+            if stream_tokens:
+                emit({"type": "token", "content": UNVERIFIED})
+            return {"answer": UNVERIFIED}
+
         reply = state.get("reply", {})
         direct_content = _plain_text(reply) if not reply.get("tool_calls") else None
         if direct_content:
             cleaned = filter_thinking(direct_content) if state.get("tool_results") else direct_content
+            cleaned = guard_answer(cleaned)
             if stream_tokens:
                 # 若本轮已经在 agent 节点取得了完整无工具调用回复，按短片段平滑推送至前端流
                 step = 18
@@ -819,15 +830,34 @@ class ChatGraph:
 
         content: str | None = None
         if stream_tokens and hasattr(self.llm, "stream_messages") and getattr(self.llm, "api_key", ""):
-            chunks: list[str] = []
+            # 模型可在任意字间断开。只发布检查过的完整分句，停止后不再拼接模型结论。
+            published = []
+            pending = ""
             async for token in self.llm.stream_messages(messages):
                 _check_cancelled(cancel_event)
-                chunks.append(token)
-                emit({"type": "token", "content": token})
+                pending += token
+                if not pending.endswith(("，", "。", "！", "？")) or has_tool_markup(pending):
+                    continue
+                if state.get("tool_results"):
+                    continue  # 需对完整正文移除思考过程
+                checked = guard_answer(pending)
+                emit({"type": "token", "content": checked})
+                published.append(checked)
+                if checked != pending:
+                    pending = ""
+                    break
+                pending = ""
             _check_cancelled(cancel_event)
-            joined = "".join(chunks).strip()
-            if joined and not has_tool_markup(joined):
-                content = filter_thinking(joined) if state.get("tool_results") else joined
+            if published or (pending.strip() and not has_tool_markup(pending)):
+                if has_tool_markup(pending):
+                    pending = ""
+                if state.get("tool_results"):
+                    pending = filter_thinking(pending.strip())
+                if pending:
+                    checked = guard_answer(pending)
+                    emit({"type": "token", "content": checked})
+                    published.append(checked)
+                content = "".join(published)
 
         if content is None:
             _check_cancelled(cancel_event)
@@ -840,6 +870,8 @@ class ChatGraph:
             _check_cancelled(cancel_event)
             if content and state.get("tool_results"):
                 content = filter_thinking(content)
+            if content and not has_tool_markup(content):
+                content = guard_answer(content)
             if stream_tokens and content and not has_tool_markup(content):
                 emit({"type": "token", "content": content})
 

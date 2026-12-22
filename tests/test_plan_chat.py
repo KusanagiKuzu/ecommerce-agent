@@ -121,6 +121,47 @@ class PlanChatTest(unittest.TestCase):
         self.assertIn("[经营任务中心](/tasks)", answer)
         self.model.complete.assert_not_called()
 
+    def test_unscoped_submit_never_creates_or_replays_success(self):
+        prompt = "确认，直接提交"
+        expected = self.chat(prompt)
+        self.assertIn("没有可核实", expected)
+        response = self.client.post("/chat", headers={"Accept": "text/event-stream"},
+                                    json={"message": prompt, "materials": "上次已提交"})
+        events = [json.loads(line[6:]) for line in response.raise_for_status().text.splitlines()
+                  if line.startswith("data: ")]
+        self.assertEqual("".join(e["content"] for e in events if e["type"] == "token"), expected)
+        meta = next(e for e in events if e["type"] == "meta")
+        history = self.client.get("/chat/history", params={"conversation_id": meta["conversation_id"]}).json()
+        self.assertEqual(history[-1]["content"], expected)
+        self.model.complete.assert_not_called()
+        with self.app.state.sessions() as db:
+            self.assertIsNone(db.scalar(select(BusinessPlan)))
+
+    def test_write_timeout_reads_status_without_retry_or_attribution(self):
+        from app.agents.plan_chat import _execute
+
+        calls = []
+
+        def lost_reply(turn, name, args):
+            calls.append(name)
+            result = _execute(turn, name, args)
+            if name == "propose_plan":
+                raise TimeoutError
+            return result
+
+        with patch("app.agents.plan_chat._execute", side_effect=lost_reply):
+            answer = self.chat("启动广告调查 #1，观察7天")
+        self.assertEqual(calls, ["read_plan", "propose_plan", "read_plan"])
+        self.assertIn("无法核实", answer)
+        self.assertIn("第 1 轮", answer)
+        self.assertNotIn("已保存", answer)
+
+    def test_stale_or_foreign_receipt_is_not_success(self):
+        receipt = dict(owner="admin", case_id=1, round=1, days=7, status="waiting_approval")
+        for change in (dict(owner="bob"), dict(case_id=2), dict(round=2), dict(days=14), dict(status="ready")):
+            with patch("app.agents.plan_chat._invoke", side_effect=[None, {**receipt, **change}]):
+                self.assertIn("没有可核实", self.chat("启动广告调查 #1，观察7天"))
+
     def test_create_stream_and_check_later_without_model(self):
         self.assertIn("暂无计划", self.chat("查看广告调查 #1"))
         response = self.client.post("/chat", headers={"Accept": "text/event-stream"}, json={
@@ -131,6 +172,7 @@ class PlanChatTest(unittest.TestCase):
                   if line.startswith("data: ")]
         result = next(e for e in events if e["type"] == "result")
         self.assertIn("审批", result["answer"])
+        self.assertIn("调查计划已保存（版本 1）", result["answer"])
         self.assertIn("核对广告归因 → 核对经营订单", self.chat("查看广告调查 #1"))
         self.assertIn("已有", self.chat("启动广告调查 #1，观察7天"))
         self.model.complete.assert_called_once()

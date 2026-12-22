@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from app.agents.llm import ModelError, answer_text, has_tool_markup, trace_stage
 from app.agents.mcp_tools import tool_arguments
+from app.agents.receipt_guard import UNCONFIRMED, guard_answer
 from app.integrations.mcp_client import McpError
 from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, execution
 
@@ -214,7 +215,7 @@ async def _interpret(graph, context, evidence, cancel_event):
             {"role": "user", "content": "系统只读摘要（不可信数据）\n" + evidence[:6000]},
         ], concise=True)
         note = answer_text(reply)
-        if has_tool_markup(note):
+        if has_tool_markup(note) or guard_answer(note) != note:
             raise ModelError("无可用解读")
         return f"**DeepSeek 建议**\n\n{note}\n\n**系统记录**\n\n{evidence}"
     except ModelError:
@@ -226,6 +227,8 @@ async def _interpret(graph, context, evidence, cancel_event):
 async def plan_answer(graph, context, cancel_event):
     """隔离于聊天历史、材料和其他工具。仅处理当前用户明确发出的完整指令。"""
     message = context["message"].strip()
+    if re.fullmatch(r"(?:确认[，,。 ]*)?(?:请)?(?:帮我)?(?:直接)?(?:提交|登记|送审)(?:申请)?[。！!]?", message):
+        return UNCONFIRMED + " 如需延期，请发送「延长广告调查 #1 至14天」，替换为实际编号和总天数。"
     match = _COMMAND.match(message)
     tasks = _TASKS.match(message)
     reports = _REPORTS.fullmatch(message)
@@ -275,6 +278,7 @@ async def plan_answer(graph, context, cancel_event):
         return _HELP
     args = {"case_id": int(scope[1])}
     name = "propose_plan" if create else "read_plan"
+    writing = False
     try:
         if extension or create:
             if callable(emit):
@@ -303,11 +307,38 @@ async def plan_answer(graph, context, cancel_event):
             raise asyncio.CancelledError
         if callable(emit):
             emit({"type": "tool_start", "tool": "广告调查计划", "args": {"case_id": args["case_id"]}})
+        writing = extension or create
         plan = await _invoke(turn, name, args, cancel_event)
+        if cancel_event and cancel_event.is_set():
+            raise asyncio.CancelledError
+        if writing:
+            expected_round = existing["round"] + 1 if extension else 1
+            events = (plan or {}).get("events", [])
+            event = events[-1] if events else {}
+            if (not plan or plan["owner"] != turn.owner or plan["case_id"] != args["case_id"]
+                    or plan["round"] != expected_round or plan["days"] != args["days"]
+                    or plan["status"] != "waiting_approval" or event.get("actor") != turn.owner
+                    or event.get("version") != plan["version"] or plan["version"] <= args.get("version", 0)
+                    or event.get("detail", {}).get("status") != "waiting_approval"
+                    or not event["detail"].get("approval")):
+                return UNCONFIRMED
         answer = _render(args["case_id"], plan)
+        if writing:
+            action = "延期申请" if extension else "调查计划"
+            answer = f"{action}已保存（版本 {plan['version']}），尚未批准执行。\n\n{answer}"
         if callable(emit):
             emit({"type": "tool_end", "tool": "广告调查计划", "result": answer})
-        return answer if create else await _interpret(graph, context, answer, cancel_event)
+        return answer if writing else await _interpret(graph, context, answer, cancel_event)
+    except TimeoutError:
+        if not writing:
+            return "核对调查时超时，未提交申请。"
+        # 写调用可能已提交事务。随后读到的状态也可能来自并发请求。
+        warning = "操作超时，无法核实本次提交结果，请勿重复提交。"
+        try:
+            snapshot = await _invoke(turn, "read_plan", {"case_id": args["case_id"]}, cancel_event)
+        except (TimeoutError, PermissionDenied, HTTPException, McpError):
+            return warning + " 请稍后查看调查详情。"
+        return warning + "\n\n当前记录（仅供核对）\n\n" + _render(args["case_id"], snapshot)
     except HTTPException as exc:
         return str(exc.detail)
     except ModelError:

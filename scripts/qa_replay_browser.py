@@ -31,6 +31,40 @@ def capture():
         case.doCleanups()
 
 
+def extension(case):
+    from tests.test_plan_chat import run_once
+
+    case.completed_chat()
+    turns = [
+        dict(prompt="查看广告调查 #1", expected=["复查已完成"]),
+        dict(prompt="帮我再看七天", expected=["至7天", "至8天", "尚未提交"]),
+        dict(prompt="新增七天", expected=["第 2 轮", "观察 8 天", "尚未批准执行"]),
+        dict(prompt="新增七天", expected=["未重复提交"]),
+    ]
+    pending = iter(turns)
+
+    def chat(path, body):
+        if body is None:
+            return case.client.get(path)
+        prompt = next(pending)["prompt"]
+        case.assertEqual(body["message"], prompt)
+        return case.client.post(path, json={"message": prompt, "conversation_id": body.get("conversation_id")},
+                                headers={"Accept": "text/event-stream"})
+
+    run_browser("extension_browser.js", turns, chat=chat)
+    plan = case.client.get("/api/investigations/1/plan").raise_for_status().json()
+    case.assertEqual((plan["status"], plan["round"], plan["days"]), ("waiting_approval", 2, 8))
+    case.assertFalse(run_once(case.app.state.sessions))
+    case.model.complete.assert_called_once()
+    print("PASS Chrome: clarify, extend once, no execution before approval")
+
+
 if __name__ == "__main__":
     run_browser("replay_browser.js", capture())
     print("PASS Chrome: automatic history reload 5%, 5%, 10%, only middle marked replay")
+    case = PlanChatTest()
+    try:
+        case.setUp()
+        extension(case)
+    finally:
+        case.doCleanups()

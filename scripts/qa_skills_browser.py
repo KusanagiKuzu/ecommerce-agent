@@ -24,7 +24,7 @@ def main():
     print("PASS: role selection, IME, skill center, creation, import, editing, isolation")
 
 
-def run_browser(filename, items):
+def run_browser(filename, items, *, chat=None):
     sys.stderr.reconfigure(encoding="utf-8")
     browser = next((p for p in [
         os.getenv("CHROME_BIN"), r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -44,6 +44,9 @@ def run_browser(filename, items):
             pass
 
         def do_GET(self):
+            if chat and self.path.startswith("/chat/history?"):
+                self.reply(chat(self.path, None))
+                return
             if self.path == "/assistant":
                 data, kind = page.encode(), "text/html; charset=utf-8"
             elif self.path.startswith("/static/dist/assets/"):
@@ -59,7 +62,16 @@ def run_browser(filename, items):
             self.end_headers()
             self.wfile.write(data)
 
+        def reply(self, response):
+            self.send_response(response.status_code)
+            self.send_header("Content-Type", response.headers["content-type"])
+            self.end_headers()
+            self.wfile.write(response.content)
+
         def do_POST(self):
+            if chat and self.path == "/chat" and self.headers.get("Origin") == f"http://127.0.0.1:{self.server.server_port}":
+                self.reply(chat(self.path, json.loads(self.rfile.read(min(8192, int(self.headers["Content-Length"]))))))
+                return
             if self.path != "/result":
                 self.send_error(404)
                 return

@@ -133,6 +133,29 @@ class PlanChatTest(unittest.TestCase):
             body["conversation_id"] = conversation
         return self.client.post("/chat", json=body).raise_for_status().json()
 
+    def test_history_after_each_stream_marks_only_explicit_replay(self):
+        self.finance_fixture()
+        cid = None
+        prompts = ("重查 A店 JKT01 2026-12-08 的推广费", "回看上次经营数据", "再查一下")
+        for turn, prompt in enumerate(prompts):
+            if turn == 1:
+                with self.app.state.sessions.begin() as db:
+                    db.scalar(select(StoreDaily).filter_by(sku="JKT01")).ad_spend = 20
+            response = self.client.post("/chat", headers={"Accept": "text/event-stream"},
+                                        json={"message": prompt, "conversation_id": cid})
+            events = [json.loads(line[6:]) for line in response.raise_for_status().text.splitlines()
+                      if line.startswith("data: ")]
+            cid = next(e["conversation_id"] for e in events if e["type"] == "result")
+            history = self.client.get("/chat/history", params={"conversation_id": cid}).raise_for_status()
+            answers = [row["content"] for row in history.json() if row["role"] == "assistant"]
+            self.assertEqual(len(answers), turn + 1)
+            for index, answer in enumerate(answers):
+                with self.subTest(turn=turn, index=index):
+                    self.assertIn("记录时间（北京时间）", answer)
+                    self.assertEqual("未重新查询" in answer, index == 1)
+                    self.assertIn("10.00%" if index == 2 else "5.00%", answer)
+        self.model.complete.assert_not_called()
+
     def test_replay_is_historical_and_revocation_hides_all_copies(self):
         tools = self.finance_fixture()
         cid = self.turn("重查 A店 JKT01 2026-12-08 的推广费")["conversation_id"]

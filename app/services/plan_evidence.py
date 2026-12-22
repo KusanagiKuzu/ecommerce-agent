@@ -73,6 +73,39 @@ def _attribution(db, case, start, end, today, pinned):
             "current": period(case.date, end)}
 
 
+def _gaps(orders, attribution, today):
+    gaps = []
+
+    def add(source, days, fields, remedy, required=True):
+        if days:
+            gaps.append(dict(source=source, days=sorted(set(days)), fields=fields,
+                             remedy=remedy, required=required))
+
+    def due(days):
+        return [d for d in days if d < today.isoformat()]
+
+    store_fields = ["orders", "sales", "ad_spend"]
+    ad_fields = ["spend", "attributed_sales", "clicks", "orders"]
+    add("store_daily", due(orders.get("missing_days", [])), store_fields, "补导同店铺、平台和商品的经营日报")
+    for field in store_fields:
+        invalid = [s["day"] for s in orders["sources"] if s[field] is None or Decimal(str(s[field])) < 0]
+        add("store_daily", due(invalid), [field], "核对缺失或负数，修正经营日报")
+    start, end = date.fromisoformat(orders["start"]), date.fromisoformat(orders["end"])
+    dates = [(start + timedelta(days=i)).isoformat() for i in range((end - start).days + 1)]
+    if "reason" in attribution:
+        if not attribution.get("candidates"):
+            add("ad_facts", due(dates), ad_fields, "补导匹配授权范围的商品级广告日报")
+    else:
+        periods = (attribution["previous"], attribution["current"])
+        add("ad_facts", due([d for p in periods for d in p["missing_days"]]), ad_fields,
+            "补导同账户、活动和归因口径的广告日报")
+        add("ad_facts", [d for p in periods for d in p["pending_days"]], ["as_of"],
+            "等待归因窗口结束后更新日报")
+    add("budget_change", dates, ["before", "after", "changed_at"],
+        "如需核实预算变更，请提供平台变更记录", required=False)
+    return gaps
+
+
 def _assess(orders, attribution, today):
     notes = []
     evidence = {"budget_change": "unverified", "sample_rule": SAMPLE_RULE,
@@ -82,7 +115,8 @@ def _assess(orders, attribution, today):
             or any(orders[k] != attribution.get(k) for k in ("start", "end"))):
         return {**evidence, "complete": False,
                 "summary": "经营日报与广告日报的来源、商品或日期不匹配，无法联合评估。" + BUDGET_LIMIT}
-    complete = True
+    evidence["gaps"] = _gaps(orders, attribution, today)
+    complete = not any(g["required"] for g in evidence["gaps"])
     if today <= date.fromisoformat(orders["end"]):
         notes.append("观察期尚未结束")
         complete = False

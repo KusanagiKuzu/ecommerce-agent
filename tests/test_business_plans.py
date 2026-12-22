@@ -106,6 +106,8 @@ os._exit(0)
             self.assertTrue(snap["complete"])
             self.assertTrue(snap["small_sample"])
             self.assertEqual(snap["budget_change"], "unverified")
+            self.assertEqual([(g["source"], g["required"]) for g in snap["gaps"]],
+                             [("budget_change", False)])
             self.assertEqual(snap["cost_per_attributed_order"],
                              {"values": ["2.51", "3.45"], "change_pct": "37.3"})
             for text in ("10.00%", "5.00%", "20.08% → 10.34%", "-9.74 个百分点", "经营总订单 12 → 6",
@@ -131,10 +133,16 @@ os._exit(0)
             rows[1].as_of = NOW
             pending = review()
             self.assertFalse(pending["complete"])
+            self.assertEqual(pending["gaps"][0]["fields"], ["as_of"])
             self.assertIsNone(pending["small_sample"])
             self.assertIsNone(pending["cost_per_attributed_order"])
             db.delete(rows[1])
-            self.assertIn("归因日报缺日", review()["summary"])
+            missing = review()
+            self.assertIn("归因日报缺日", missing["summary"])
+            gap = missing["gaps"][0]
+            self.assertEqual((gap["source"], gap["days"]), ("ad_facts", [NOW.date().isoformat()]))
+            self.assertIn("attributed_sales", gap["fields"])
+            self.assertIn("补导", gap["remedy"])
 
     def test_restart_review_once(self):
         self.assertFalse(plans.run_once(self.sessions, self.clock))
@@ -213,15 +221,22 @@ os._exit(0)
         self.now += timedelta(days=1)
         while plans.run_once(self.sessions, self.clock):
             pass
-        self.assertEqual(self.view()["status"], "waiting_review")
+        waiting = self.view()
+        self.assertEqual(waiting["status"], "waiting_review")
+        gap = waiting["events"][-1]["detail"]["snapshot"]["gaps"][0]
+        self.assertTrue(gap["required"])
+        self.assertEqual((gap["source"], gap["days"]), ("store_daily", ["2026-12-19"]))
+        self.assertIn("ad_spend", gap["fields"])
         with self.sessions.begin() as db:
             db.add(StoreDaily(store="A", platform="tmall", day=NOW.date(), sku="JKT01",
                               sales=200, orders=6, ad_spend=10))
         self.assertFalse(plans.run_once(self.sessions, self.clock))
         self.now += timedelta(days=1)
-        self.assertTrue(plans.run_once(self.sessions, self.clock))
+        self.child("assert run_once(sessions, clock)")
         plan = self.view()
         self.assertEqual(plan["status"], "completed")
+        self.assertEqual(plan["events"][-3]["detail"]["snapshot"]["gaps"][0], gap)
+        self.assertFalse(any(g["required"] for g in plan["steps"][-1]["result"]["gaps"]))
         self.assertEqual(plan["steps"][0]["result"]["missing_days"], ["2026-12-19"])
         self.assertEqual(plan["steps"][-1]["result"]["orders"]["current"]["orders"], 6)
 

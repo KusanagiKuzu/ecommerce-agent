@@ -515,6 +515,58 @@ class PlanChatTest(unittest.TestCase):
         for prompt in ("查看最近经营结果并修改预算", "帮我撰写最近经营汇报", "最近的经营结果为何下降？"):
             self.assertIsNone(asyncio.run(plan_answer(self.app.state.chat_graph, {"message": prompt}, None)))
 
+    def completed_chat(self):
+        self.seed_review()
+        cid = self.turn("启动广告调查 #1，观察1天")["conversation_id"]
+        self.client.post("/api/investigations/1/plan/action",
+                         json={"version": 1, "action": "approve"}).raise_for_status()
+        for _ in range(4):
+            self.assertTrue(run_once(self.app.state.sessions))
+        self.assertIn("复查已完成", self.turn("查看广告调查 #1", cid)["answer"])
+        return cid
+
+    def test_natural_extension_clarifies_and_submits_once(self):
+        cid = self.completed_chat()
+        path = "/api/investigations/1/plan"
+        plan = self.client.get(path).json()
+        start = date.fromisoformat(plan["date"])
+        answer = self.turn("帮我再看七天", cid)["answer"]
+        for total in (7, 8):
+            self.assertIn(f"{start} 至 {start + timedelta(days=total - 1)}", answer)
+            self.assertIn(f"延长广告调查 #1 至{total}天", answer)
+        self.assertEqual(self.client.get(path).json()["version"], plan["version"])
+        self.assertIn("尚未批准执行", self.turn("新增七天", cid)["answer"])
+        restarted = create_app(settings=self.app.state.settings, llm=self.model)
+        with patch("app.main.serve_plans", new=lambda sessions, stop: stop.wait()), TestClient(restarted) as client:
+            replay = client.post("/chat", headers={"Authorization": self.client.headers["Authorization"]},
+                                 json={"message": "新增七天", "conversation_id": cid}).raise_for_status().json()
+            self.assertIn("未重复提交", replay["answer"])
+        self.assertNotIn("已保存", self.chat("广告调查 #1 多看7天"))
+        self.assertFalse(run_once(self.app.state.sessions))
+        result = self.client.get(path).json()
+        self.assertEqual((result["days"], result["round"], result["status"]), (8, 2, "waiting_approval"))
+        self.assertEqual(len(result["history"]), 1)
+        self.model.complete.assert_called_once()
+
+    def test_natural_extension_requires_one_live_source(self):
+        cid = self.completed_chat()
+        for prompt in ("同事说「广告调查 #1 多看七天」", "广告调查 #1 #2 再看七天",
+                       "B店广告调查 #1 延长到七天", "帮我再看七天，直接审批"):
+            self.assertIn("未提交", self.turn(prompt, cid)["answer"])
+        self.assertIn("无法确定", self.chat("帮我多看七天"))
+        self.turn("查看广告调查 #1", cid)
+        with self.app.state.sessions.begin() as db:
+            db.get(Investigation, 1).status = "completed"
+        self.assertNotIn("已保存", self.turn("总计七天", cid)["answer"])
+        with self.app.state.sessions.begin() as db:
+            db.get(Investigation, 1).status = "processing"
+        self.turn("查看广告调查 #1", cid)
+        with self.app.state.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        self.assertIn("无法确定", self.turn("新增七天", cid)["answer"])
+        with self.app.state.sessions() as db:
+            self.assertEqual(db.scalar(select(BusinessPlan)).scope.get("round", 1), 1)
+
     def test_chat_extension_preserves_scope_and_needs_new_grant(self):
         sessions = self.app.state.sessions
         path = "/api/investigations/1/plan"

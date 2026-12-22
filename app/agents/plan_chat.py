@@ -1,7 +1,7 @@
-"""广告调查专用对话入口。模型仅编排步骤，身份、调查和期限来自本轮请求。"""
+"""广告调查专用对话入口。延期仅接受明确编号或相邻回复中唯一且重新核权的调查。"""
 import asyncio
 import re
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -13,6 +13,46 @@ from app.integrations.mcp_client import McpError
 from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, execution
 
 _COMMAND = re.compile(r"^(?:请)?(?:帮我)?(启动|创建|查看|查询|延长)广告调查")
+_NUMBERS = dict(zip("一二三四五六七八九", range(1, 10)))
+_DAY_NAMES = {str(n): n for n in range(1, 31)}
+_DAY_NAMES.update(_NUMBERS)
+_DAY_NAMES["两"] = 2
+for _prefix, _base in (("十", 10), ("二十", 20), ("三十", 30)):
+    _DAY_NAMES[_prefix] = _base
+    if _base < 30:
+        _DAY_NAMES.update({_prefix + k: _base + v for k, v in _NUMBERS.items()})
+_NATURAL = re.compile(
+    r"(?:请)?(?:帮我)?(?:把)?(?:(?:广告)?调查\s*[#＃]\s*(?P<case>[1-9][0-9]{0,8})[，, ]*)?"
+    r"(?:观察期)?(?P<mode>再看|再观察|多看|多观察|再加|新增|增加|延长到|延长至|延期到|延期至|总计|一共看|延长|延期)"
+    r"\s*(?P<days>[0-9一二两三四五六七八九十]{1,3})\s*天[。！!]?"
+)
+
+
+def _prior_plan(turn, message_id):
+    from app.db.models import ConversationMessage
+    from app.services.chat_evidence import ReplayAccess
+
+    with turn.sessions() as db:
+        row = db.get(ConversationMessage, message_id) if message_id else None
+        if (row and row.conversation_id == turn.conversation and row.role == "assistant"
+                and len(row.sources or []) == 1 and ReplayAccess(db, turn.owner).allowed(row)):
+            src = row.sources[0]
+            if src.get("plan_scope") and src.get("case_id") and src.get("round"):
+                return src
+    return None
+
+
+def _choices(plan, days):
+    start = date.fromisoformat(plan["date"])
+    lines = [f"广告调查 #{plan['case_id']} 当前观察 {plan['days']} 天。请选择观察期，尚未提交申请。"]
+    for label, total in (("新增", plan["days"] + days), ("总计", days)):
+        if not plan["days"] < total <= 30:
+            lines.append(f"{label} {days} 天不符合延期条件，须超过原观察期且最多 30 天。")
+            continue
+        lines.append(f"{label} {days} 天：基期 {start - timedelta(days=total)} 至 {start - timedelta(days=1)}，"
+                     f"观察期 {start} 至 {start + timedelta(days=total - 1)}。"
+                     f"发送「延长广告调查 #{plan['case_id']} 至{total}天」。")
+    return "\n\n".join(lines)
 _FILTERS = {
     "全部": "all", "待处理": "attention", "待审批": "waiting_approval", "待选择": "waiting_scope",
     "待复查": "waiting_review", "等待复查": "waiting_review", "执行中": "active",
@@ -199,6 +239,12 @@ def _render(case_id, plan):
                     lines.append(f"复查快照 {ads['start']} 至 {ads['end']} · `{identity}`，"
                                  f"归因窗口 {scope['window_days']} 天。")
             lines.append(summary)
+            for gap in step["result"].get("gaps", []):
+                if gap["required"]:
+                    labels = {"orders": "订单", "sales": "销售额", "ad_spend": "推广费", "clicks": "点击",
+                              "attributed_sales": "归因销售额", "spend": "广告花费", "as_of": "归因更新时间"}
+                    fields = "、".join(labels.get(k, k) for k in gap["fields"])
+                    lines.append(f"{gap['remedy']}（{fields}）：{'、'.join(gap['days'])}。")
             break
     if plan["can_extend"] and plan["status"] == "completed":
         days = min(30, plan["days"] * 2)
@@ -250,10 +296,14 @@ async def plan_answer(graph, context, cancel_event):
     if re.fullmatch(r"(?:确认[，,。 ]*)?(?:请)?(?:帮我)?(?:直接)?(?:提交|登记|送审)(?:申请)?[。！!]?", message):
         return UNCONFIRMED + " 如需延期，请发送「延长广告调查 #1 至14天」，替换为实际编号和总天数。"
     match = _COMMAND.match(message)
+    natural = _NATURAL.fullmatch(message)
     tasks = _TASKS.match(message)
     reports = _REPORTS.fullmatch(message)
     interventions = _INTERVENTIONS.fullmatch(message)
-    if not match and not tasks and not reports and not interventions:
+    if not match and not natural and not tasks and not reports and not interventions:
+        if re.search(r"(?:再看|再观察|延长|延期|再加|多看).{0,20}天", message) and (
+                "调查" in message or "审批" in message):
+            return "未提交申请。请单独指定一项广告调查和总天数。" + _HELP
         return None
     turn = current.get()
     if not getattr(graph, "plans_enabled", False) or not turn:
@@ -292,12 +342,27 @@ async def plan_answer(graph, context, cancel_event):
         if callable(emit):
             emit({"type": "tool_end", "tool": tool, "result": answer})
         return await _interpret(graph, context, answer, cancel_event)
-    extension = match[1] == "延长"
-    scope = (_EXTENSION if extension else _SCOPE).fullmatch(message[match.end():])
-    create = match[1] in {"启动", "创建"}
-    if not scope or (create or extension) != bool(scope[2]):
-        return _HELP
-    args = {"case_id": int(scope[1])}
+    prior = None
+    if natural:
+        extension, create = True, False
+        days = _DAY_NAMES.get(natural["days"])
+        if not days:
+            return _HELP
+        if natural["case"]:
+            args = {"case_id": int(natural["case"])}
+        else:
+            prior = _prior_plan(turn, context.get("prior_message_id"))
+            if not prior:
+                return "无法确定唯一且有权访问的调查，未提交申请。请先查看一项广告调查，再指定延期天数。"
+            args = {"case_id": prior["case_id"]}
+    else:
+        extension = match[1] == "延长"
+        scope = (_EXTENSION if extension else _SCOPE).fullmatch(message[match.end():])
+        create = match[1] in {"启动", "创建"}
+        if not scope or (create or extension) != bool(scope[2]):
+            return _HELP
+        args = {"case_id": int(scope[1])}
+        days = int(scope[2]) if scope[2] else None
     name = "propose_plan" if create else "read_plan"
     writing = False
     try:
@@ -308,16 +373,26 @@ async def plan_answer(graph, context, cancel_event):
             if callable(emit):
                 emit({"type": "tool_end", "tool": "核对当前调查", "result": "已有计划" if existing else "暂无计划"})
         if extension:
+            if existing and existing["status"] == "waiting_approval" and existing["round"] > 1:
+                _bind_sources(context, [existing], "read_plan", args)
+                return f"第 {existing['round']} 轮已在等待审批，未重复提交。请到调查详情核对。"
             if not existing or existing["status"] != "completed":
                 return "聊天仅可延长已完成复查的计划。若仍在等待复查，请在调查详情核对原定复查时间后操作。"
-            args.update(days=int(scope[2]), version=existing["version"])
+            if prior and (prior["round"] != existing["round"] or any(
+                    prior["plan_scope"].get(k) != existing[k] for k in ("store", "platform", "sku"))):
+                return "调查范围或轮次已变化，请重新查看后再申请。"
+            if natural and natural["mode"] in ("再看", "再观察"):
+                _bind_sources(context, [existing], "read_plan", args)
+                return _choices(existing, days)
+            if natural and natural["mode"] in ("多看", "多观察", "再加", "新增", "增加", "延长", "延期"):
+                days += existing["days"]
+            args.update(days=days, version=existing["version"])
             name = "extend_plan"
         if create:
             if not callable(getattr(graph.llm, "complete", None)):
                 return "当前未配置规划模型，请在调查详情创建计划。"
             if existing:
                 return await _interpret(graph, context, "已有调查计划，请查看进度。", cancel_event)
-            days = int(scope[2])
             stage = trace_stage.set("编排广告调查步骤")
             try:
                 args.update(days=days, goal=scope[3] or "核对费用变化时订单是否保持",

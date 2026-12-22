@@ -18,6 +18,13 @@ DIST = ROOT / "app/static/dist"
 
 
 def main():
+    items = [dict(id=k, origin="builtin", revision=1, enabled=True, **v.model_dump())
+             for k, v in builtins().items()]
+    run_browser("skills_browser.js", items)
+    print("PASS: role selection, IME, skill center, creation, import, editing, isolation")
+
+
+def run_browser(filename, items):
     sys.stderr.reconfigure(encoding="utf-8")
     browser = next((p for p in [
         os.getenv("CHROME_BIN"), r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -25,9 +32,7 @@ def main():
     ] if p and Path(p).is_file()), None)
     if not browser:
         raise SystemExit("Set CHROME_BIN to a local Chromium executable")
-    items = [dict(id=k, origin="builtin", revision=1, enabled=True, **v.model_dump())
-             for k, v in builtins().items()]
-    script = (ROOT / "tests/skills_browser.js").read_text(encoding="utf-8")
+    script = (ROOT / "tests" / filename).read_text(encoding="utf-8")
     page = (DIST / "index.html").read_text(encoding="utf-8").replace(
         "<head>", "<head><script>window.fixtures=" + json.dumps(items).replace("<", "\\u003c") +
         ";</script><script>" + script + "</script>")
@@ -74,7 +79,6 @@ def main():
         try:
             if not done.wait(timeout=25) or result != ["PASS"]:
                 raise SystemExit(result or "Timed out waiting for browser")
-            print("PASS: role selection, IME, skill center, creation, import, editing, isolation")
         finally:
             proc.terminate()
             proc.wait(timeout=10)

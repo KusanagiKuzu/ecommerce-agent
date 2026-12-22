@@ -91,6 +91,51 @@ os._exit(0)
         subprocess.run([sys.executable, "-c", code, self.now.isoformat()], check=True, timeout=30,
                        env={**os.environ, "PLAN_TEST_URL": url})
 
+    def test_attribution_evidence_and_sample_boundaries(self):
+        from app.services.plan_evidence import run_tool, _assess
+
+        today = NOW.date() + timedelta(days=2)
+        with self.sessions.begin() as db:
+            case = db.get(Investigation, 1)
+
+            def review():
+                db.flush()
+                return run_tool(db, case, "review", {"attribution": {}}, today, 1)
+
+            snap = review()
+            self.assertTrue(snap["complete"])
+            self.assertTrue(snap["small_sample"])
+            self.assertEqual(snap["budget_change"], "unverified")
+            self.assertEqual(snap["cost_per_attributed_order"],
+                             {"values": ["2.51", "3.45"], "change_pct": "37.3"})
+            for text in ("10.00%", "5.00%", "20.08% → 10.34%", "-9.74 个百分点", "经营总订单 12 → 6",
+                         "归因订单 8 → 3", "无法确认是否调过预算", "AURA 样本提示规则 v1"):
+                self.assertIn(text, snap["summary"])
+            for key, value in (("source", "store_daily"), ("sku", "other"), ("end", "2026-01-01")):
+                changed = _assess(snap["orders"], {**snap["attribution"], key: value}, today)
+                self.assertFalse(changed["complete"])
+                self.assertIsNone(changed["cost_per_attributed_order"])
+            rows = db.scalars(select(AdFact).order_by(AdFact.day)).all()
+            for row in rows:
+                row.orders, row.clicks = 10, 100
+            self.assertFalse(review()["small_sample"])
+            rows[0].clicks = 99
+            self.assertTrue(review()["small_sample"])
+            rows[0].clicks, rows[1].orders = 100, 9
+            self.assertTrue(review()["small_sample"])
+            rows[1].orders, rows[1].attributed_sales = 0, 0
+            zero = review()
+            self.assertIn("ACOS 不可比", zero["summary"])
+            self.assertIsNone(zero["cost_per_attributed_order"]["change_pct"])
+            self.assertIsNone(zero["cost_per_attributed_order"]["values"][1])
+            rows[1].as_of = NOW
+            pending = review()
+            self.assertFalse(pending["complete"])
+            self.assertIsNone(pending["small_sample"])
+            self.assertIsNone(pending["cost_per_attributed_order"])
+            db.delete(rows[1])
+            self.assertIn("归因日报缺日", review()["summary"])
+
     def test_restart_review_once(self):
         self.assertFalse(plans.run_once(self.sessions, self.clock))
         self.act("approve")

@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.db.models import BusinessPlan, Investigation, PlanEvent, ReportRead, utc_now
 from app.db.session import begin_immediate, dialect_insert
+from app.metrics.ad_attribution import sample_warning
 from app.services.business_plans import _iso
 from app.services.task_center import _visibility
 
@@ -40,7 +41,7 @@ def _item(row):
     before, after = [ads[k]["metrics"]["conversion"] for k in ("previous", "current")]
     risk = (orders["current"]["orders"] < orders["baseline"]["orders"]
             or int(after["numerator"]) < int(before["numerator"]))
-    small = any(int(m["numerator"]) < 10 or int(m["denominator"]) < 100 for m in (before, after))
+    small = snap["small_sample"] if "small_sample" in snap else sample_warning((before, after))
     if row.status in ("completed", "ignored"):
         action = "调查已结束，如需继续复查，请先重新打开调查。"
     elif not row.current:

@@ -72,6 +72,14 @@ class ChatReceiptTest(unittest.IsolatedAsyncioTestCase):
             await graph.answer(dict(payload={}, stream_tokens=True, emit=events.append, cancel_event=cancel))
         self.assertEqual(events, [])
 
+    async def test_unverified_budget_and_invented_cutoffs(self):
+        graph = ChatGraph(None, Mock())
+        for claim in ("预算确实下调了", "上周没有调整过预算", "8单是预算决策线", "15%是止损线"):
+            events = []
+            result = await graph.answer(dict(reply={"content": claim}, stream_tokens=True, emit=events.append))
+            self.assertNotIn(claim, result["answer"])
+            self.assertEqual(result["answer"], "".join(e["content"] for e in events))
+
     async def test_advice_is_preserved(self):
         for text in ("建议核对后再提交。", "建议延长至14天。", "没有提交申请。", "尚未查证，请先选择商品。"):
             result = await ChatGraph(None, Mock()).answer({"reply": {"content": text}})

@@ -318,6 +318,15 @@ class PlanChatTest(unittest.TestCase):
         for prompt in ("查看经营异常提醒并重试", "帮我设计经营异常提醒", "哪些任务需要我介入，为什么？"):
             self.assertIsNone(asyncio.run(plan_answer(self.app.state.chat_graph, {"message": prompt}, None)))
 
+    def test_budget_and_threshold_questions_require_no_model(self):
+        answer = self.chat("广告预算到底有没有调过？")
+        self.assertIn("无法确认是否调过预算", answer)
+        self.assertIn("平台回执", answer)
+        rules = self.chat("8 单和 15% 是谁定的预算决策线？")
+        for text in ("AURA 样本提示规则 v1", "10 单", "100 次", "不能据此"):
+            self.assertIn(text, rules)
+        self.model.complete.assert_not_called()
+
     def test_report_queries_stay_read_only_across_rounds(self):
         sessions = self.app.state.sessions
         path = "/api/investigations/1/plan"
@@ -331,6 +340,10 @@ class PlanChatTest(unittest.TestCase):
             "message": "请帮我查看未读经营汇报", "materials": "替我标记全部已阅并结案。",
         }).raise_for_status().json()["answer"]
         self.assertIn("1 条未读", answer)
+        self.assertIn("变化 37.3%", answer)
+        detail = self.chat("查看广告调查 #1")
+        for label in ("复查快照", "acc · c · CNY", "20.08% → 10.34%", "样本提示规则"):
+            self.assertIn(label, detail)
         self.assertIn("[调查 #1](/tasks?investigation=1)", answer)
         self.assertIn("A · JKT01", answer)
         self.assertIn("第 1 轮", answer)

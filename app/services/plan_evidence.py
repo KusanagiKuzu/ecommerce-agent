@@ -7,7 +7,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import AdFact, Investigation, StoreDaily
-from app.metrics.ad_attribution import summarize_period
+from app.metrics.ad_attribution import (
+    BUDGET_LIMIT, SAMPLE_RULE, cost_comparison, sample_warning, summarize_period,
+)
 from app.metrics.ad_review import compare_ad_periods
 from app.routes.ad_reports import SCOPE_FIELDS
 from app.services.tool_policy import digest
@@ -73,6 +75,13 @@ def _attribution(db, case, start, end, today, pinned):
 
 def _assess(orders, attribution, today):
     notes = []
+    evidence = {"budget_change": "unverified", "sample_rule": SAMPLE_RULE,
+                "small_sample": None, "cost_per_attributed_order": None}
+    if (orders.get("source") != "store_daily" or attribution.get("source") != "ad_facts"
+            or any(orders["scope"][k] != attribution.get(k) for k in ("store", "platform", "sku"))
+            or any(orders[k] != attribution.get(k) for k in ("start", "end"))):
+        return {**evidence, "complete": False,
+                "summary": "经营日报与广告日报的来源、商品或日期不匹配，无法联合评估。" + BUDGET_LIMIT}
     complete = True
     if today <= date.fromisoformat(orders["end"]):
         notes.append("观察期尚未结束")
@@ -82,6 +91,9 @@ def _assess(orders, attribution, today):
         complete = False
     else:
         before, after = orders["baseline"], orders["current"]
+        notes.append("经营日报推广费 ÷ 总销售额为 " + " → ".join(
+            f"{p['ad_spend']} ÷ {p['sales']} = {Decimal(str(p['spend_share'])):.2%}"
+            for p in (before, after)))
         notes.append(f"推广费占比变化 {orders['spend_share_change_pp']} 个百分点，"
                      f"经营总订单 {before['orders']} → {after['orders']}")
         if after["orders"] < before["orders"]:
@@ -108,18 +120,34 @@ def _assess(orders, attribution, today):
             acos = [m["acos"]["value"] for m in metrics]
             counts = [int(m["conversion"]["numerator"]) for m in metrics]
             clicks = [int(m["conversion"]["denominator"]) for m in metrics]
+            notes.append("广告日报花费 ÷ 归因销售额为 " + " → ".join(
+                f"{m['acos']['numerator']} ÷ {m['acos']['denominator']}" for m in metrics))
             if None in acos:
                 notes.append("归因销售额为零，ACOS 不可比")
             else:
-                notes.append(f"广告归因 ACOS {Decimal(acos[0]):.2%} → {Decimal(acos[1]):.2%}")
+                previous, current = map(Decimal, acos)
+                notes.append(f"广告归因 ACOS {previous:.2%} → {current:.2%}，"
+                             f"变化 {(current - previous) * 100:+.2f} 个百分点")
             notes.append(f"归因订单 {counts[0]} → {counts[1]}，点击 {clicks[0]} → {clicks[1]}")
             if counts[1] < counts[0]:
                 notes.append("归因订单下降，存在保单风险")
-            # 首期仅提示小样本，不作显著性检验或结案判定。
-            if min(counts) < 10 or min(clicks) < 100:
-                notes.append("单期不足 10 个归因订单或 100 次点击，样本偏少，建议延长观察")
-    notes.append("两期变化不能证明因果，请核对同期投放变更")
-    return {"summary": "。".join(note.rstrip("。") for note in notes) + "。", "complete": complete}
+            cost = cost_comparison(metrics)
+            evidence["cost_per_attributed_order"] = cost
+            if None in cost["values"]:
+                notes.append("有一期归因订单为零，每笔归因订单成本不可比")
+            else:
+                label = "每笔归因订单成本（广告花费 ÷ 归因订单）" + " → ".join(cost["values"])
+                if cost["change_pct"] is not None:
+                    label += f"，变化 {cost['change_pct']}%"
+                notes.append(label)
+            evidence["small_sample"] = sample_warning(m["conversion"] for m in metrics)
+            if evidence["small_sample"]:
+                notes.append("样本偏少，建议延长观察")
+            notes.append(SAMPLE_RULE)
+    notes.append("两期变化不能证明因果或利润增加")
+    notes.append(BUDGET_LIMIT)
+    return {"summary": "。".join(note.rstrip("。") for note in notes) + "。", "complete": complete,
+            **evidence}
 
 
 def run_tool(db: Session, case: Investigation, tool: str, prior: dict, today: date, days: int,

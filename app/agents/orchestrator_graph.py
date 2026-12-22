@@ -24,7 +24,7 @@ from app.agents.amazon_research import (
 from app.agents.llm import EVIDENCE_RULES, ModelError, has_tool_markup
 from app.agents.finance_recheck import recheck_finance
 from app.agents.plan_chat import plan_answer
-from app.agents.receipt_guard import guard_answer
+from app.agents.receipt_guard import evidence_question, guard_answer
 from app.agents.product_research_agent import research_context
 from app.db.models import DailyReport, Research, Watch
 from app.integrations.market_platforms import load_market_platforms
@@ -600,7 +600,9 @@ class OrchestratorGraph:
             context = {**context, "cancel_event": effective_cancel}
         _check_cancelled(effective_cancel)
 
-        recheck = await recheck_finance(self.chat_graph, context, effective_cancel)
+        clarification = evidence_question(context["message"])
+        recheck = ({"answer": clarification, "sources": []} if clarification
+                   else await recheck_finance(self.chat_graph, context, effective_cancel))
         if recheck is not None:
             _check_cancelled(effective_cancel)
             if context.get("stream_tokens") and callable(context.get("emit")):

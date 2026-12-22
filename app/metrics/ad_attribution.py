@@ -6,6 +6,36 @@ from zoneinfo import ZoneInfo
 from app.db.models import AdFact
 
 
+# 只用于提示是否需要更多样本。保留版本，历史汇报沿用当时的判断。
+MIN_ORDERS = 10
+MIN_CLICKS = 100
+SAMPLE_RULE = (f"AURA 样本提示规则 v1：任一期归因订单不足 {MIN_ORDERS} 单或点击不足 "
+               f"{MIN_CLICKS} 次时提示样本偏少。该规则不决定预算，也不代表统计显著性。")
+BUDGET_LIMIT = ("当前证据不含平台预算修改记录，无法确认是否调过预算。"
+                "请核对同一账户、活动的修改时间、修改前后金额和平台回执。")
+
+
+def sample_warning(conversions):
+    return any(int(m["numerator"]) < MIN_ORDERS or int(m["denominator"]) < MIN_CLICKS
+               for m in conversions)
+
+
+def cost_comparison(metrics):
+    """用原始广告花费与归因订单计算，兼容未保存 CPA 字段的旧计划。"""
+    costs = []
+    for period in metrics:
+        spend = Decimal(period["acos"]["numerator"])
+        orders = int(period["conversion"]["numerator"])
+        costs.append(spend / orders if orders else None)
+    before, after = costs
+    change = (after / before - 1) * 100 if before and after is not None else None
+    return {
+        "values": [str(c.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if c is not None else None
+                   for c in costs],
+        "change_pct": str(change.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)) if change is not None else None,
+    }
+
+
 def summarize_period(rows: list[AdFact], start: date, end: date) -> dict:
     by_day = {row.day: row for row in rows if start <= row.day <= end}
     missing, pending, sources = [], [], []

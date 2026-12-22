@@ -2,6 +2,7 @@
 
 | 日期 | 类型 | 用途 |
 |---|---|---|
+| 2026-12-22 | 产品研究 | [两份视频、P01 反馈与经营成果示例](2026-12-22/operating-outcomes.md) |
 | 2026-12-18 | 代码评审 | [架构差距与重算实验](../architecture_review_2026-12-18.md) |
 | 2026-12-17 | 产品研究 | [视频时间线](../video_reference_notes.md) · [SeaLeap 团队报告](../swanyo_sealeap_team_report.md) |
 | 2026-12-17 | 学习资料 | [上游版本与下载说明](../../references/README.md) |

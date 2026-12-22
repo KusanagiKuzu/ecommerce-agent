@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-22 · P0 网页验收与 P1 延期](handoff/2026-12-22/08-extension.md)
+**当前交接**　[2026-12-22 · P2 试用复盘与开发讨论准备](handoff/2026-12-22/10-outcomes.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 
@@ -8,7 +8,9 @@
 
 ## 按任务找资料
 
-广告调查下一阶段见[执行回执与新手验收计划](design/2026-12-21/assistant-receipts.md)及[聊天与后台复核](verification/2026-12-21/assistant-receipts.md)。
+[两份视频与首次试用复盘](research/2026-12-22/operating-outcomes.md) · [P01 现场记录](verification/2026-12-22/first-use.md)
+
+广告调查验收依据见[执行回执与新手验收计划](design/2026-12-21/assistant-receipts.md)及[聊天与后台复核](verification/2026-12-21/assistant-receipts.md)。
 
 | 要解决的问题 | 优先阅读 | 再核对 |
 |---|---|---|

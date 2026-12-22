@@ -28,6 +28,7 @@ from app.agents.receipt_guard import evidence_question, guard_answer
 from app.agents.product_research_agent import research_context
 from app.db.models import DailyReport, Research, Watch
 from app.integrations.market_platforms import load_market_platforms
+from app.services.chat_evidence import HIDDEN, ReplayAccess
 from app.services.competitors import history_items, product_identity
 from app.services.tool_policy import PermissionDenied, authorize, descriptor
 
@@ -612,9 +613,16 @@ class OrchestratorGraph:
         answer = await plan_answer(self.chat_graph, context, effective_cancel)
         if answer is not None:
             _check_cancelled(effective_cancel)
+            sources = context.get("plan_sources", [])
+            if sources:
+                # 练习站的模型解读可能耗时，发出正文前再次核对授权。
+                with self.sessions() as db:
+                    access = ReplayAccess(db, context["user_id"])
+                    if not access.check_sources(context["conversation_id"], sources):
+                        answer, sources = HIDDEN, []
             if context.get("stream_tokens") and callable(context.get("emit")):
                 context["emit"]({"type": "token", "content": answer})
-            return {"answer": answer, "sources": []}
+            return {"answer": answer, "sources": sources}
 
         state = self._new_state(context)
         if context.get("skill"):

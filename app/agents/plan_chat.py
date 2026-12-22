@@ -234,6 +234,16 @@ async def _interpret(graph, context, evidence, cancel_event):
         trace_stage.reset(token)
 
 
+def _bind_sources(context, items, tool, args):
+    context["plan_sources"] = [
+        {"ref": f"调查{item['case_id']}", "title": f"广告调查 #{item['case_id']} · 第 {item['round']} 轮",
+         "plan_scope": {key: item[key] for key in ("store", "platform", "sku")},
+         "case_id": item["case_id"], "round": item["round"],
+         "evidence_tool": tool, "evidence_args": args}
+        for item in items
+    ]
+
+
 async def plan_answer(graph, context, cancel_event):
     """隔离于聊天历史、材料和其他工具。仅处理当前用户明确发出的完整指令。"""
     message = context["message"].strip()
@@ -268,6 +278,7 @@ async def plan_answer(graph, context, cancel_event):
             emit({"type": "tool_start", "tool": tool, "args": args})
         try:
             page = await _invoke(turn, name, args, cancel_event)
+            _bind_sources(context, page["items"], name, args)
             if interventions:
                 answer = _intervention_list(page)
             elif reports:
@@ -332,6 +343,8 @@ async def plan_answer(graph, context, cancel_event):
                     or event.get("detail", {}).get("status") != "waiting_approval"
                     or not event["detail"].get("approval")):
                 return UNCONFIRMED
+        if plan:
+            _bind_sources(context, [plan], "read_plan", {"case_id": args["case_id"]})
         answer = _render(args["case_id"], plan)
         if writing:
             action = "延期申请" if extension else "调查计划"

@@ -8,7 +8,8 @@ from sqlalchemy import select
 
 from app.agents.receipt_guard import UNVERIFIED, needs_fresh_data
 from app.agents.tools import finance_window
-from app.db.models import User
+from app.db.models import ConversationMessage, Investigation, User
+from app.services.chat_evidence import HIDDEN, ReplayAccess, case_matches
 from app.services.tool_policy import PermissionDenied, authorize, current, descriptor, digest, evaluate, execution
 
 _PREFIX = r"(?:请)?(?:帮我)?(?:重新查(?:询)?|再查|重查|再帮我查|重新核对|再核对)(?:一下)?\s*"
@@ -49,21 +50,35 @@ def _cancel(event):
         raise asyncio.CancelledError
 
 
-async def _case_scope(turn, case_id, cancel):
+def _case_scope(db, turn, case_id):
     from app.services.business_plans import read
 
-    args = {"case_id": case_id}
-    permission = await _permission(turn, "read_plan", args)
-    _cancel(cancel)
-    with execution(permission), turn.sessions() as db:
-        plan = read(db, turn.owner, case_id)
-    if not plan:
-        return None
+    plan = read(db, turn.owner, case_id)
+    if not plan or not case_matches(plan, db.get(Investigation, case_id)):
+        raise PermissionDenied(_DENIED)
     first = date.fromisoformat(plan["date"])
     days = plan["days"]
     return dict(store=plan["store"], sku=plan["sku"], platform=plan["platform"],
                 start=(first - timedelta(days=days)).isoformat(),
-                end=(first + timedelta(days=days - 1)).isoformat())
+                end=(first + timedelta(days=days - 1)).isoformat()), plan["round"]
+
+
+def _prior(turn, context, replay):
+    # 仅接受服务端提供的相邻消息编号，不能从历史文字、材料或模型回复恢复权限。
+    with turn.sessions() as db:
+        access = ReplayAccess(db, turn.owner)
+        row = db.get(ConversationMessage, context["prior_message_id"])
+        if (not row or row.conversation_id != turn.conversation or row.role != "assistant"
+                or len(row.sources or []) != 1 or not row.sources[0].get("finance_scope")):
+            raise PermissionDenied(_DENIED)
+        if replay:
+            content = access.content(row, replay=True)
+            if content == HIDDEN:
+                raise PermissionDenied(_DENIED)
+            return {"answer": content, "sources": row.sources}
+        if not access.allowed(row):
+            raise PermissionDenied(_DENIED)
+        return row.sources[0]
 
 
 def _render(report, scope):
@@ -94,7 +109,8 @@ def _render(report, scope):
 
 async def recheck_finance(graph, context, cancel):
     message = context["message"].strip().rstrip("。！？!?")
-    if not needs_fresh_data(message):
+    replay = message in {"回看上次经营数据", "查看上次经营数据", "回放上次经营数据"}
+    if not replay and not needs_fresh_data(message):
         return None
     explicit, case = _EXPLICIT.fullmatch(message), _CASE.fullmatch(message)
     previous = context.get("prior_finance_scope")
@@ -105,21 +121,38 @@ async def recheck_finance(graph, context, cancel):
     if not (explicit or case or finance_followup
             or re.search(r"推广费|销售额|经营日报|经营数据|广告调查|预算|广告归因|单品缺数", message)):
         return None
-    if not (explicit or case or repeat):
+    if not (explicit or case or repeat or replay):
         return {"answer": UNVERIFIED + " " + SCOPE_HELP, "sources": []}
     turn = current.get()
     skill = context.get("skill")
     if not turn or (skill and "query_finance" not in skill["tools"]):
         return {"answer": _DENIED, "sources": []}
+    case_id = int(case[1]) if case else None
     try:
+        if not explicit and not case:
+            if not previous:
+                return {"answer": SCOPE_HELP, "sources": []}
+            prior = _prior(turn, context, replay)
+            if replay:
+                return prior
+            # 旧的调查日报仅记录商品和日期，无法证明仍是同一轮。
+            if not prior.get("evidence_tool"):
+                return {"answer": SCOPE_HELP, "sources": []}
+            case_id = prior.get("case_id")
         if explicit:
             store = explicit["store"] or explicit["shop"]
             scope = dict(store=store, platform=_platform(turn, store), sku=explicit["sku"],
                          start=explicit["start"], end=explicit["end"] or explicit["start"])
-        elif case:
+        elif case_id:
             if not getattr(graph, "plans_enabled", False) or (skill and skill["id"] != "builtin:ad-audit"):
                 return {"answer": _DENIED, "sources": []}
-            scope = await _case_scope(turn, int(case[1]), cancel)
+            read_args = {"case_id": case_id}
+            permission = await _permission(turn, "read_plan", read_args)
+            _cancel(cancel)
+            with execution(permission), turn.sessions() as db:
+                scope, number = _case_scope(db, turn, case_id)
+            if not case and (scope != previous or number != prior.get("round")):
+                return {"answer": "调查轮次或查询范围已变化，请先查看最新调查，再明确要重查的日期。", "sources": []}
         else:
             scope = previous
         if not scope or not all(scope.get(k) for k in ("store", "sku", "start", "end")):
@@ -141,13 +174,27 @@ async def recheck_finance(graph, context, cancel):
                 emit({"type": "tool_start", "tool": "重查单品经营日报", "args": args})
             report = await asyncio.to_thread(graph.chat_tools.query_finance, **args)
             _cancel(cancel)
+            if _platform(turn, scope["store"]) != scope["platform"]:
+                return {"answer": _DENIED, "sources": []}
+            with turn.sessions() as db:
+                item = descriptor(None, "query_finance", args)
+                if evaluate(db, turn, item, digest(args)) == "deny":
+                    return {"answer": _DENIED, "sources": []}
+                if case_id:
+                    if evaluate(db, turn, descriptor(None, "read_plan", read_args), digest(read_args)) == "deny":
+                        return {"answer": _DENIED, "sources": []}
+                    if _case_scope(db, turn, case_id) != (scope, number):
+                        return {"answer": UNVERIFIED, "sources": []}
             result = _render(report, scope)
-            if case and result["sources"]:
+            if result["sources"]:
+                result["sources"][0].update(evidence_tool="query_finance", evidence_args=args)
+            if case_id and result["sources"]:
+                result["sources"][0].update(case_id=case_id, round=number)
                 first = date.fromisoformat(scope["start"])
                 last = date.fromisoformat(scope["end"])
                 middle = first + timedelta(days=((last - first).days + 1) // 2)
                 result["answer"] = (
-                    f"广告调查 #{case[1]} 的基期为 {first} 至 {middle - timedelta(days=1)}，"
+                    f"广告调查 #{case_id} 第 {number} 轮的基期为 {first} 至 {middle - timedelta(days=1)}，"
                     f"观察期为 {middle} 至 {last}。\n\n" + result["answer"]
                 )
             if callable(emit):

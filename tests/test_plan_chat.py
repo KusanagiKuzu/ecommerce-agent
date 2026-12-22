@@ -127,6 +127,131 @@ class PlanChatTest(unittest.TestCase):
             self.assertIn("授权", self.chat("重查 A店 JKT01 2026-12-08 的销售额"))
             query.assert_not_called()
 
+    def turn(self, message, conversation=None):
+        body = {"message": message}
+        if conversation:
+            body["conversation_id"] = conversation
+        return self.client.post("/chat", json=body).raise_for_status().json()
+
+    def test_replay_is_historical_and_revocation_hides_all_copies(self):
+        tools = self.finance_fixture()
+        cid = self.turn("重查 A店 JKT01 2026-12-08 的推广费")["conversation_id"]
+        with self.app.state.sessions.begin() as db:
+            db.scalar(select(StoreDaily).filter_by(sku="JKT01")).ad_spend = 20
+        with patch.object(tools, "query_finance", wraps=tools.query_finance) as query:
+            old = self.turn("回看上次经营数据", cid)
+            self.assertIn("历史记录", old["answer"])
+            self.assertIn("5.00%", old["answer"])
+            self.assertNotIn("本轮新查", old["answer"])
+            query.assert_not_called()
+            self.assertIn("10.00%", self.turn("再查一下", cid)["answer"])
+            query.assert_called_once()
+        history = f"/chat/history?conversation_id={cid}"
+        export = f"/chat/sessions/{cid}/export"
+        search = "/chat/sessions/search"
+        rows = self.client.get(history).json()
+        self.assertIn("记录时间（北京时间）", rows[1]["content"])
+        self.assertNotIn("未重新查询", rows[1]["content"])
+        self.assertIn("未重新查询", rows[3]["content"])
+        self.assertIn("5.00%", rows[3]["content"])
+        self.assertIn("10.00%", rows[5]["content"])
+        self.assertIn("历史记录", self.client.get(export).text)
+        self.assertTrue(self.client.get(search, params={"q": "5.00%"}).json())
+        with self.app.state.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        for url in (history, export):
+            text = self.client.get(url).raise_for_status().text
+            self.assertIn("已隐藏", text)
+            for invalid in ("5.00%", "10.00%", "200.00", "重查单品经营日报"):
+                self.assertNotIn(invalid, text)
+        self.assertFalse(self.client.get(search, params={"q": "5.00%"}).json())
+        memory = self.app.state.memory
+        self.assertNotIn("200.00", memory.build_context(cid, user_id="admin"))
+        with self.app.state.sessions() as db:
+            self.assertNotIn("200.00", str(memory.build_turn_context(db, cid, user_id="admin")))
+        self.assertIn("权限", self.turn("回看上次经营数据", cid)["answer"])
+        self.model.complete.assert_not_called()
+
+    def test_membership_revoked_while_model_interprets_plan(self):
+        self.client.post("/api/investigations/1/plan", json={"goal": "保订单", "days": 1}).raise_for_status()
+        self.app.state.live_demo = True
+
+        def revoke(*args, **kwargs):
+            with self.app.state.sessions.begin() as db:
+                db.execute(delete(StoreMembership))
+            return {"content": "敏感的模拟结论"}
+
+        self.model.complete.side_effect = revoke
+        answer = self.turn("查看广告调查 #1")
+        self.assertIn("已隐藏", answer["answer"])
+        self.assertNotIn("敏感的模拟结论", str(answer))
+        self.assertEqual(answer["sources"], [])
+
+    def test_revocation_during_read_and_tool_deny_on_replay(self):
+        from app.services.tool_policy import descriptor, save_rule
+        tools = self.finance_fixture()
+        cid = self.turn("重查 A店 JKT01 2026-12-08 的推广费")["conversation_id"]
+        original = tools.query_finance
+
+        def revoke(**args):
+            result = original(**args)
+            with self.app.state.sessions.begin() as db:
+                save_rule(db, "admin", "*", descriptor(None, "query_finance", {}), "deny")
+            return result
+
+        with patch.object(tools, "query_finance", side_effect=revoke):
+            result = self.turn("再查一下", cid)
+            self.assertIn("权限", result["answer"])
+            self.assertNotIn("5.00%", str(result))
+        self.assertNotIn("5.00%", self.client.get(f"/chat/history?conversation_id={cid}").text)
+
+    def test_multi_source_legacy_and_store_switch_do_not_guess(self):
+        from app.db.models import ConversationMessage
+        tools = self.finance_fixture()
+        first = "重查 A店 JKT01 2026-12-08 的推广费"
+        cid = self.turn(first)["conversation_id"]
+        with self.app.state.sessions.begin() as db:
+            admin = db.scalar(select(User).filter_by(username="admin"))
+            db.add(StoreMembership(user_id=admin.id, store="B", platform="tmall"))
+            db.add(StoreDaily(store="B", platform="tmall", sku="JKT01", day=date(2026, 12, 8),
+                              sales=200, ad_spend=80))
+        self.assertIn("40.00%", self.turn("重查 B店 JKT01 2026-12-08 的推广费", cid)["answer"])
+        self.assertIn("40.00%", self.turn("再查一下", cid)["answer"])
+        for legacy in (False, True):
+            cid = self.turn(first)["conversation_id"]
+            with self.app.state.sessions.begin() as db:
+                row = db.scalar(select(ConversationMessage).filter_by(conversation_id=cid, role="assistant"))
+                row.sources = [] if legacy else [*row.sources, {"ref": "另一来源"}]
+            with patch.object(tools, "query_finance") as query:
+                self.assertIn("请明确", self.turn("再查一下", cid)["answer"])
+                query.assert_not_called()
+        self.model.complete.assert_not_called()
+
+    def test_followup_rejects_changed_round_and_revoked_plan_history(self):
+        from app.services.tool_policy import descriptor, save_rule
+        self.seed_review()
+        with self.app.state.sessions.begin() as db:
+            save_rule(db, "admin", "*", descriptor(None, "query_finance", {}), "allow")
+        path = "/api/investigations/1/plan"
+        self.client.post(path, json={"goal": "保订单", "days": 1}).raise_for_status()
+        self.client.post(path + "/action", json={"version": 1, "action": "approve"}).raise_for_status()
+        for _ in range(4):
+            run_once(self.app.state.sessions)
+        plan_id = self.turn("查看广告调查 #1")["conversation_id"]
+        cid = self.turn("重查广告调查 #1 的经营数据")["conversation_id"]
+        self.assertIn("第 1 轮", self.turn("再查一下", cid)["answer"])
+        self.assertIn("第 2 轮", self.chat("延长广告调查 #1 至2天"))
+        with patch.object(self.app.state.chat_graph.chat_tools, "query_finance") as query:
+            self.assertIn("轮次", self.turn("再查一下", cid)["answer"])
+            query.assert_not_called()
+        with self.app.state.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        for conversation in (cid, plan_id):
+            text = self.client.get(f"/chat/history?conversation_id={conversation}").text
+            self.assertIn("已隐藏", text)
+            self.assertNotIn("20.08%", text)
+            self.assertNotIn("200.00", text)
+
     def test_recheck_plan_uses_both_historical_periods(self):
         self.finance_fixture()
         self.client.post("/api/investigations/1/plan", json={"goal": "保订单", "days": 7}).raise_for_status()

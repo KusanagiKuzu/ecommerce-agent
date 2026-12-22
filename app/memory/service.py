@@ -21,6 +21,7 @@ from app.db.models import (
 from app.db.session import begin_immediate
 from app.memory.short_term import InMemoryShortTermMemory
 from app.services.chat_trace import clean_trace
+from app.services.chat_evidence import HIDDEN, ReplayAccess, model_history, protected
 
 MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table").disable("image")
 TOOL_MARKUP = re.compile(
@@ -155,19 +156,17 @@ class MemoryService:
             sections.append("【长期记忆】")
             sections.extend(f"- {item.content}" for item in memories)
 
-        recent_messages = self.short_term.get_recent_messages(conversation_id, limit=recent_limit)
-        if not recent_messages and self.session_factory is not None:
+        if self.session_factory is None:
+            recent_messages = self.short_term.get_recent_messages(conversation_id, limit=recent_limit)
+        else:
+            # 短期缓存只有正文，没有来源与权限信息。
             with self.session_factory() as db:
                 rows = db.scalars(
-                    _history(conversation_id)
-                    .where(ConversationMessage.role != "tool")
-                    .limit(recent_limit)
+                    _history(conversation_id).where(ConversationMessage.role != "tool").limit(recent_limit)
                 ).all()
-                recent_messages = [
-                    {"role": r.role, "content": r.content[:1500]}
-                    for r in reversed(rows)
-                    if r.role != "assistant" or not _has_tool_markup(r.content)
-                ]
+                recent_messages = model_history(
+                    (r for r in reversed(rows) if r.role != "assistant" or not _has_tool_markup(r.content)), 1500
+                )
 
         if recent_messages:
             sections.append("【最近对话】")
@@ -258,10 +257,13 @@ class MemoryService:
 
         allowed_users = self._visible_user_ids(user_id)
         pattern = f"%{_escape_like(q)}%"
-        msg_match_subquery = select(ConversationMessage.conversation_id).where(
-            ConversationMessage.role != "tool",
-            ConversationMessage.content.ilike(pattern, escape="\\"),
+        matches = select(ConversationMessage).join(ConversationSession).where(
+            ConversationSession.user_id.in_(allowed_users),
+            ConversationMessage.role != "tool", ConversationMessage.content.ilike(pattern, escape="\\"),
         )
+        access = ReplayAccess(db, user_id)
+        matching_ids = {m.conversation_id for m in db.scalars(matches)
+                        if not protected(m) or access.allowed(m)}
         rows = db.execute(
             select(
                 ConversationSession,
@@ -277,7 +279,7 @@ class MemoryService:
                 or_(
                     ConversationSession.title.ilike(pattern, escape="\\"),
                     ConversationSession.summary.ilike(pattern, escape="\\"),
-                    ConversationSession.id.in_(msg_match_subquery),
+                    ConversationSession.id.in_(matching_ids),
                 ),
             )
             .group_by(ConversationSession.id)
@@ -528,6 +530,7 @@ class MemoryService:
         quote_id = active_quote_id(workflow, rows)
         clarification = workflow.get("data_clarification")
         messages = []
+        access = ReplayAccess(db, user_id or self.user_id)
         for row in reversed(rows):
             if row.role == "assistant" and _has_tool_markup(row.content):
                 messages.append(
@@ -539,18 +542,23 @@ class MemoryService:
                     }
                 )
                 continue
+            content = access.content(row)
+            if content == HIDDEN:
+                messages.append({"id": row.id, "role": row.role, "content": HIDDEN,
+                                 "rendered": MARKDOWN.render(HIDDEN), "sources": [], "trace": []})
+                continue
             row_sources = row.sources or []
             item: dict[str, Any] = {
                 "id": row.id,
                 "role": row.role,
-                "content": row.content,
+                "content": content,
                 "sources": [reference(source) for source in row_sources if isinstance(source, dict) and "ref" in source],
                 "tool_name": row.tool_name,
                 "skill": (row.metadata_json or {}).get("skill"),
                 "created_at": row.created_at.isoformat() if row.created_at else "",
             }
             if row.role == "assistant":
-                item["rendered"] = MARKDOWN.render(row.content)
+                item["rendered"] = MARKDOWN.render(content)
                 item["trace"] = clean_trace((row.metadata_json or {}).get("trace"))
                 if str(row.id) in pending:
                     item["pending_id"] = row.id
@@ -580,11 +588,9 @@ class MemoryService:
             _history(conversation_id).where(ConversationMessage.role != "tool").limit(12)
         ).all()
         previous = rows[0].id if rows else None
-        history = [
-            {"role": row.role, "content": row.content[:4500]}
-            for row in reversed(rows)
-            if row.role != "assistant" or not _has_tool_markup(row.content)
-        ]
+        history = model_history(
+            (r for r in reversed(rows) if r.role != "assistant" or not _has_tool_markup(r.content)), 4500
+        )
         allowed_users = self._visible_user_ids(uid)
         preferences = list(
             db.scalars(
@@ -598,10 +604,10 @@ class MemoryService:
         workflow = context.data if context else {}
         # 只允许紧邻的一条助手回复提供重查范围。历史正文和用户材料均不作凭据。
         prior_sources = (rows[0].sources or []) if rows and rows[0].role == "assistant" else []
-        finance_scope = prior_sources[0].get("finance_scope") if len(prior_sources) == 1 else None
+        source = prior_sources[0] if len(prior_sources) == 1 and isinstance(prior_sources[0], dict) else {}
         return {
-            "prior_finance_scope": finance_scope,
-            "prior_has_finance": any("finance_scope" in source for source in prior_sources),
+            "prior_finance_scope": source.get("finance_scope"),
+            "prior_has_finance": any(protected(r) for r in rows),
             "history": history,
             "preferences": preferences,
             "workflow_context": workflow,

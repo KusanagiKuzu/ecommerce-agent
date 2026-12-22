@@ -28,6 +28,7 @@ from app.db.models import (
     utc_now,
 )
 from app.deps import get_db
+from app.services.chat_evidence import HIDDEN, ReplayAccess
 from app.memory.service import MARKDOWN, _has_tool_markup, reference
 from app.services.chat_tasks import ChatTaskManager, get_chat_task_manager
 from app.skills.registry import Registry
@@ -290,6 +291,7 @@ def export_chat_session_markdown(
         "",
     ]
 
+    access = ReplayAccess(db, current_user.username)
     turn_index = 0
     pending_tools: list[ConversationMessage] = []
     for row in rows:
@@ -311,7 +313,10 @@ def export_chat_session_markdown(
         if row.role == "assistant":
             if turn_index == 0:
                 turn_index = 1
-            if pending_tools or row.sources:
+            visible = access.content(row)
+            if visible == HIDDEN:
+                pending_tools = []
+            elif pending_tools or row.sources:
                 lines.extend(["### 工具执行摘要", ""])
                 seen_tools: set[str] = set()
                 for tool_msg in pending_tools:
@@ -332,7 +337,7 @@ def export_chat_session_markdown(
             content = (
                 "这条回复生成异常，请重新发送问题。"
                 if _has_tool_markup(row.content)
-                else (row.content or "")
+                else (visible or "")
             )
             lines.extend(
                 [

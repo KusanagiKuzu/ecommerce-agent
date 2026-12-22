@@ -744,6 +744,8 @@ class ChatGraph:
                             report = json.loads(data)
                             scope = report.get("scope", {})
                             if report.get("source") == "store_daily":
+                                source.update(evidence_tool=tool.name, evidence_args=parsed_args,
+                                              history_scope={k: scope.get(k) for k in ("store", "platform")})
                                 source["finance_scope"] = {
                                     key: scope.get(key) for key in ("store", "platform", "sku", "start", "end")
                                 } if report.get("exact_sku") else None

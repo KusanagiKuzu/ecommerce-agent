@@ -23,6 +23,12 @@
 
 恢复后运行 .venv/Scripts/python.exe -X utf8 scripts/qa_gate.py --timeout 240，编译及 284 项通过。在 PostgreSQL 一次性库的六个独立 schema 中分别运行[路由专项测试](../../../tests/test_plan_chat.py)，六项通过。复现时让 PlanChatTest.setUp 的数据库 URL 指向独立空 schema，每项使用不同 schema，禁用外部服务。覆盖换店和多来源、回放标签与导出搜索、换轮、模型解读中撤权、取数中拒绝及新导入后固定日期。测试站均已停止，临时库均已移除。
 
+## 追加复测（822a12b）
+
+运行 `.venv/Scripts/python.exe -X utf8 -m unittest tests.test_plan_chat`，25 项通过。新增 test_history_after_each_stream_marks_only_explicit_replay，按页面行为每轮流式应答结束后读取历史，逐条检查北京时间、回放标记和占比。按上文 PostgreSQL 方法加入该用例，16.16 一次性库 7 项通过，已删除临时库。
+
+另将三次历史接口返回的助手消息交给前端 MarkdownContent，用 React renderToStaticMarkup 渲染，逐轮检查全部已有消息，最终占比依次为 5%、5%、10%，仅中间一条提示未重新查询。无模型调用。该检查未运行浏览器内的自动刷新逻辑。
+
 ## 剩余页面验收
 
 在无付费模型、预置财务读取授权的临时站，发送「重查 A店 JKT01 2026-12-08 的推广费」，修改模拟推广费后发送「回看上次经营数据」「再查一下」。等页面自动加载历史后检查三条记录，只有中间一条显示「未重新查询」，两次实际查询分别显示旧值和新值。不要重复调用真实模型。

@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-21 · 国内实测与样本复用](handoff/2026-12-21/07-domestic-live.md)
+**当前交接**　[2026-12-22 · 主动接续规则](handoff/2026-12-22/01-continuity.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

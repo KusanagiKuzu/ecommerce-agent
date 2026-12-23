@@ -610,7 +610,10 @@ class OrchestratorGraph:
                 context["emit"]({"type": "token", "content": recheck["answer"]})
             return recheck
 
-        answer = await plan_answer(self.chat_graph, context, effective_cancel)
+        from app.services.order_investigations import followup
+        answer = followup(self.sessions, context)
+        if answer is None:
+            answer = await plan_answer(self.chat_graph, context, effective_cancel)
         if answer is not None:
             _check_cancelled(effective_cancel)
             sources = context.get("plan_sources", [])

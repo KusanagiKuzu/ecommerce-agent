@@ -19,7 +19,7 @@ def protected(row):
         return True
     for source in row.sources or []:
         if isinstance(source, dict) and (
-            "finance_scope" in source or "plan_scope" in source
+            "order_case_id" in source or "finance_scope" in source or "plan_scope" in source
             or str(source.get("title", "")).endswith(("query_finance", "query_profit"))
         ):
             return True
@@ -75,6 +75,12 @@ class ReplayAccess:
                 start_date=scope.get("start"), end_date=scope.get("end"))
             if evaluate(self.db, turn, descriptor(None, tool, args), digest(args)) == "deny":
                 return False
+            if "order_case_id" in src:
+                case = self.db.get(Investigation, src["order_case_id"])
+                if (not case or case.owner != self.username or case.alert_type != "orders_drop"
+                        or case.date.isoformat() != scope.get("end")
+                        or any(scope.get(k) != getattr(case, k) for k in ("store", "platform", "sku"))):
+                    return False
             case_id = src.get("case_id")
             if case_id:
                 if case_id not in self.cases:

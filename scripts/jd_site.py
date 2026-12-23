@@ -1,0 +1,103 @@
+"""独立持久化京东开发站，默认关闭外部模型，容器仅监听本机。"""
+import json
+import os
+import secrets
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from subprocess import check_output
+
+import psycopg
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+HOME = ROOT / "local-evaluations" / "jd-sim-v1"
+NAME = "aura-jd-sim-v1"
+
+
+def docker(*args, **kwargs):
+    return check_output(["docker", *args], text=True, timeout=45, **kwargs).strip()
+
+
+def configure(live=False):
+    HOME.mkdir(parents=True, exist_ok=True)
+    secret = HOME / "keys.json"
+    found = docker("ps", "-aq", "--filter", f"name=^/{NAME}$")
+    if not secret.exists():
+        if found:
+            raise RuntimeError("本机密钥缺失，不接管已有容器")
+        with secret.open("x") as file:
+            json.dump([secrets.token_hex(32) for _ in range(3)], file)
+    password, admin, jwt = json.loads(secret.read_text())
+    if not found:
+        docker("run", "--pull=never", "--name", NAME, "--label", "aura.site=jd-sim-v1",
+               "-d", "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD",
+               "-e", "POSTGRES_DB=jd_sim", "postgres:16-alpine",
+               env=dict(os.environ, POSTGRES_PASSWORD=password))
+    info = json.loads(docker("inspect", NAME))[0]
+    if info["Config"]["Labels"].get("aura.site") != "jd-sim-v1":
+        raise RuntimeError("非模拟站容器")
+    if not info["State"]["Running"]:
+        docker("start", NAME)
+    host, port = docker("port", NAME, "5432/tcp").split(":")
+    if host != "127.0.0.1" or int(port) == 5432:
+        raise RuntimeError("模拟库端口不安全")
+    for _ in range(60):
+        try:
+            with psycopg.connect(host=host, port=port, user="postgres", dbname="jd_sim",
+                                 password=password, connect_timeout=2):
+                break
+        except psycopg.OperationalError:
+            time.sleep(.5)
+    else:
+        raise RuntimeError("模拟库未就绪")
+    os.environ.update(DATABASE_URL=f"postgresql+psycopg://postgres:{password}@{host}:{port}/jd_sim",
+                      ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=admin, JWT_SECRET=jwt,
+                      SCHEDULER_ENABLED="1", DAILY_REPORT_HOUR="0", REDIS_URL=" ",
+                      RAG_EMBEDDING_MODEL=" ", HF_HUB_OFFLINE="1", INVESTIGATIONS_ENABLED="1",
+                      AD_REPORTS_ENABLED="1", LLM_PROVIDER="deepseek" if live else "missing")
+    if not live:
+        os.environ["DEEPSEEK_API_KEY"] = " "
+    return admin
+
+
+def prepare(app):
+    from sqlalchemy import select
+    from app.db.models import DailyReport, McpConnection, StoreMembership, User
+    from app.db.session import dialect_insert
+    from app.services.daily_analysis import run_daily_analysis
+    from app.services.order_investigations import open_alerts
+    from app.services.competitors import SHANGHAI
+    from app.services.simulated_store import STORE, advance, metadata
+    sessions = app.state.sessions
+    with sessions() as db:
+        if db.scalar(select(McpConnection.id).where(McpConnection.enabled)):
+            raise RuntimeError("隔离站不接受已启用的外部连接")
+    metadata.create_all(sessions.kw["bind"])
+    sessions.configure(info={"jd_simulation": True})
+    scheduler = app.state.scheduler
+    scheduler.operations_agent = None
+    scheduler.tasks["competitor_monitor"].enabled = False
+    scheduler.before_daily = lambda now: advance(sessions, now.date() - timedelta(days=1))
+    scheduler.after_daily = lambda day: open_alerts(sessions, day)
+    day = scheduler.before_daily(datetime.now(SHANGHAI))
+    with sessions.begin() as db:
+        report = db.get(DailyReport, day)
+        # 首次初始化或从未启用订单规则的模拟站迁移。后续撤销成员不自动补回。
+        legacy = report and not any("order_comparison" in m for m in report.data.get("metrics", []))
+        if not db.scalar(select(DailyReport.day)) or legacy:
+            uid = db.scalar(select(User.id).filter_by(username="admin"))
+            db.execute(dialect_insert(db, StoreMembership).values(
+                store=STORE, user_id=uid, platform="jd").on_conflict_do_nothing())
+        if legacy:
+            run_daily_analysis(db, day)
+    return day
+
+
+if __name__ == "__main__":
+    configure()
+    import uvicorn
+    from app.main import app
+    prepare(app)
+    uvicorn.run(app, host="127.0.0.1", port=18770)

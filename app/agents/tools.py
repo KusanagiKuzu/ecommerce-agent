@@ -187,7 +187,11 @@ class ChatTools:
             if bounds:
                 start, end = bounds
             else:
-                end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
+                if db.info.get("jd_simulation"):
+                    from app.services.simulated_store import clock
+                    end = db.scalar(select(clock.c.through))
+                else:
+                    end = db.scalar(query.with_only_columns(func.max(StoreDaily.day)))
                 if end is None:
                     return {}, []
                 start = end - timedelta(days=days - 1)
@@ -206,8 +210,19 @@ class ChatTools:
             scope["platform"] = norm_platform
         return scope, rows
 
+    def _comparison(self, scope, days, sku, store, columns):
+        if not scope or not getattr(self.sessions, "kw", {}).get("info", {}).get("jd_simulation"):
+            return {}
+        from app.services.simulated_store import STORE, comparison
+        if store and store != STORE:
+            return {}
+        with self.sessions() as db:
+            report = comparison(db, scope["end"], days, sku, columns=columns)
+        return {"comparison": report} if report else {}
+
     def query_sales(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
         scope, rows = self._get_rows(sku, days, store)
+        extra = self._comparison(scope, days, sku, store, ("sales", "units"))
         by_day = defaultdict(list)
         by_sku = defaultdict(list)
         for row in rows:
@@ -237,9 +252,10 @@ class ChatTools:
         ]
         return {
             "scope": scope,
+            **extra,
             "rows": data,
-            "total_units": known_sum(rows, "units"),
-            "total_sales": known_sum(rows, "sales"),
+            "total_units": extra["comparison"].get("current", {}).get("units") if extra else known_sum(rows, "units"),
+            "total_sales": extra["comparison"].get("current", {}).get("sales") if extra else known_sum(rows, "sales"),
             "top_skus": {
                 metric: sorted(
                     (row for row in products if row[metric] is not None),
@@ -253,11 +269,15 @@ class ChatTools:
     def query_traffic(self, sku: str = "", days: int = 7, store: str = "") -> dict[str, Any]:
         scope, rows = self._get_rows(sku, days, store)
         matched = [row for row in rows if row.orders is not None and row.visitors is not None]
+        extra = self._comparison(scope, days, sku, store, ("orders", "visitors"))
+        current = extra["comparison"]["current"] if extra else None
         return {
             "scope": scope,
-            "visitors": known_sum(rows, "visitors"),
-            "orders": known_sum(rows, "orders"),
-            "conversion": ratio(known_sum(matched, "orders"), known_sum(matched, "visitors")),
+            **extra,
+            "visitors": current.get("visitors") if current else known_sum(rows, "visitors"),
+            "orders": current.get("orders") if current else known_sum(rows, "orders"),
+            "conversion": (ratio(current.get("orders"), current.get("visitors")) if current else
+                           ratio(known_sum(matched, "orders"), known_sum(matched, "visitors"))),
             "comparable_records": len(matched),
         }
 

@@ -199,6 +199,19 @@ class ChatTaskManager:
                 )
             self._push_event(state, event)
 
+        def save_interruption():
+            if not trace:
+                return
+            try:
+                with session_factory() as db:
+                    memory_service.finalize_assistant_turn(
+                        user_id=state.user_id, conversation_id=state.conversation_id,
+                        assistant_content="本轮回答未完成。已保留调用记录，费用与执行结果请先核实，避免重复请求。",
+                        trace=trace, db=db,
+                    )
+            except Exception:
+                logger.exception("中断回执保存失败")
+
         try:
             result = await runner(emit, state.cancel_event)
             if state.cancel_event.is_set():
@@ -250,6 +263,7 @@ class ChatTaskManager:
             )
         except (asyncio.CancelledError, NodeCancelledError):
             if state.shutting_down and not state.manual_stop:
+                save_interruption()
                 return
             state.cancel_event.set()
             state.stopped = True
@@ -302,6 +316,7 @@ class ChatTaskManager:
                 },
             )
         except (ModelError, McpError) as exc:
+            save_interruption()
             self._push_event(state, {"type": "error", "content": str(exc)})
             self._push_event(
                 state,

@@ -11,6 +11,20 @@ from tests.test_mcp_query_cache import _make_tool, _setup_memory_db
 
 
 class DomesticProductTests(IsolatedAsyncioTestCase):
+    async def test_exhaustion_stops_before_backup_or_upgrade(self):
+        from app.integrations.kleardata import run_detail_with_escalation, run_with_failover
+
+        for result in ({"error": {"status": 402}}, {"read_error": {"code": "quota_exceeded"}}):
+            primary, backup = AsyncMock(), AsyncMock()
+            primary.run.return_value = result
+            sources = [primary, backup]
+            self.assertEqual(await run_with_failover(sources, "search_products", {}, "k"),
+                             (primary, result))
+            self.assertEqual((await run_detail_with_escalation(sources, "tmall", "1", "k"))[:2],
+                             (primary, result))
+            self.assertEqual(primary.run.await_count, 2)
+            backup.run.assert_not_called()
+
     async def test_product_preview_only(self):
         sessions, engine, conn_id = _setup_memory_db()
         self.addCleanup(engine.dispose)

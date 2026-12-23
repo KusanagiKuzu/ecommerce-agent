@@ -28,6 +28,7 @@ from app.integrations.kleardata import (
     SALES_DATASETS,
     KlearData,
     approval_requested,
+    credit_exhausted,
     extract_data_through,
     is_closed_calendar_month,
     latest_closed_calendar_month,
@@ -1448,14 +1449,15 @@ async def execute_chat_tool(
         return json.dumps({"dry_run": True, "upper_bound_credits": estimate}), False
     if isinstance(data, dict) and approval_requested(data):
         raise McpError("当前查询数据量较大，请缩小查询范围或换更具体的类目重试")
-    if isinstance(data, dict) and data.get("error"):
-        err = data.get("error")
+    if isinstance(data, dict) and (data.get("error") or credit_exhausted(data)):
+        err = data.get("error") or data.get("read_error")
         code = str(err.get("code") or "").lower() if isinstance(err, dict) else ""
         status = err.get("status") if isinstance(err, dict) else None
-        if code == "insufficient_credits" or status == 402:
+        if credit_exhausted(data):
             raise McpError(
                 "外部市场数据源当前可用额度已用尽，暂时无法拉取外部平台数据，"
-                "请联系管理员检查数据源账户状态（请直接如实告知用户，不要反复重试其他关键词）。"
+                "请联系管理员检查数据源账户状态（请直接如实告知用户，不要反复重试其他关键词）。",
+                error_code="insufficient_credits",
             )
         if code in {"permission_denied", "capability_not_found"} or status == 404:
             raise McpError("外部数据源暂未开放该平台的此项查询能力，可优先尝试天猫或抖音等已开放平台。")

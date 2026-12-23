@@ -210,6 +210,7 @@ class ChatState(TypedDict, total=False):
     stream_tokens: bool
     cancel_event: asyncio.Event | None
     tool_results: list[dict]
+    credits_exhausted: bool
 
 
 class ChatGraph:
@@ -671,6 +672,7 @@ class ChatGraph:
         observations = dict(state["observations"])
         remaining, directory_calls = state["remaining"], state["directory_calls"]
 
+        credits_exhausted = state.get("credits_exhausted", False)
         for call in calls:
             _check_cancelled(cancel_event)
             name = call["function"].get("name")
@@ -703,6 +705,8 @@ class ChatGraph:
                     permission_id = await authorize(descriptor(None, tool.name, parsed_args), parsed_args)
                 except (PermissionDenied, McpError, ValueError) as exc:
                     denied = str(exc)
+            if credits_exhausted and tool and tool.connection_id:
+                denied = "外部数据源额度不足，本轮已停止外部查询。"
             if denied:
                 content = denied
             elif result_key in observations and not (permission_context.get() and tool and tool.connection_id):
@@ -733,6 +737,8 @@ class ChatGraph:
                             inferred_scope=bool(state.get("assumed_platform")),
                         )
                 except (McpError, PermissionDenied) as exc:
+                    if isinstance(exc, McpError) and exc.error_code in {"insufficient_credits", "quota_exceeded"}:
+                        credits_exhausted = True
                     content = f"{label}：{exc}"
                 else:
                     trace_meta = _extract_tool_trace_meta(data)
@@ -776,6 +782,7 @@ class ChatGraph:
             "observations": observations,
             "remaining": remaining,
             "directory_calls": directory_calls,
+            "credits_exhausted": credits_exhausted,
             "tool_results": tool_results,
         }
 
@@ -788,6 +795,11 @@ class ChatGraph:
 
     @staticmethod
     def after_tools(state: ChatState) -> str:
+        if state.get("credits_exhausted") and not any(
+            not tool.connection_id for tool in state.get("tool_bindings", {}).values()
+            if tool.name in LOCAL_TOOLS
+        ):
+            return "answer"
         return "agent" if state["remaining"] and state["rounds"] < MAX_MCP_CALLS else "answer"
 
     async def answer(self, state: ChatState) -> dict:
@@ -812,6 +824,11 @@ class ChatGraph:
                 if stream_tokens:
                     emit({"type": "token", "content": SCOPE_HELP})
                 return {"answer": SCOPE_HELP}
+        if state.get("credits_exhausted") and not fresh:
+            notice = "外部市场数据源额度不足，本轮已停止外部查询。未取得新的市场证据，请联系管理员核实额度。"
+            if stream_tokens:
+                emit({"type": "token", "content": notice})
+            return {"answer": notice}
         if needs_fresh_data(state.get("message", "")) and not fresh:
             if stream_tokens:
                 emit({"type": "token", "content": UNVERIFIED})

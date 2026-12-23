@@ -52,6 +52,27 @@ class ChatTraceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state.events[1:3], [self.start, end])
         self.assertEqual(trace, self.history(state.conversation_id))
 
+    async def test_interrupted_after_tool_preserves_receipt_only(self):
+        from app.agents.llm import ModelError
+
+        async def run(emit, cancel):
+            emit(self.start)
+            emit(dict(self.start, type="model_end", status="success", total_tokens=31))
+            emit(dict(type="tool_end", tool="历史候选", result="secret"))
+            raise ModelError("secret")
+
+        state = self.launch(run)
+        await state.task
+        trace = self.history(state.conversation_id)
+        self.assertEqual(trace[1]["total_tokens"], 31)
+        self.assertEqual(trace[-1], dict(type="tool_end", tool="历史候选"))
+        self.assertTrue(state.events[-1]["error"])
+        with self.sessions() as db:
+            rows = db.query(ConversationMessage).all()
+            self.assertEqual(len(rows), 2)
+            self.assertIn("未完成", rows[-1].content)
+            self.assertNotIn("secret", str(rows[-1].metadata_json) + rows[-1].content)
+
     async def test_stop_closes_outstanding_model_request(self):
         started = asyncio.Event()
 

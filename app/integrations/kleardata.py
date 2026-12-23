@@ -121,7 +121,7 @@ _CREDIT_EXHAUSTED_CODES = frozenset(
 )
 
 
-def _is_credit_exhausted(payload: Any) -> bool:
+def credit_exhausted(payload: Any) -> bool:
     """判断是否因账户积分/额度耗尽失败（用于决定是否跳过更贵的详情档位）。"""
     if not isinstance(payload, dict):
         return False
@@ -237,14 +237,13 @@ async def run_with_failover(
     wait_seconds: int = 12,
     extra_run_args: dict | None = None,
 ) -> tuple["KlearData", dict]:
-    """按优先级依次尝试全部已启用 MCP 连接；任一节点报错、异常或无有效数据时自动继续下查。"""
+    """按优先级尝试连接。额度不足、拒绝或超时立即停止。"""
     import asyncio
 
     if not providers:
         raise ProviderError("暂无可用的市场数据源连接")
     first_empty: tuple["KlearData", dict] | None = None
     first_service_error: tuple["KlearData", dict] | None = None
-    last_credit_error: tuple["KlearData", dict] | None = None
     last_exc: Exception | None = None
     for idx, provider in enumerate(providers):
         attempt_key = key if idx == 0 else uuid4().hex
@@ -274,7 +273,7 @@ async def run_with_failover(
         except (asyncio.CancelledError, PermissionDenied, TimeoutError):
             raise
         except Exception as exc:
-            if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout"}:
+            if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout", *_CREDIT_EXHAUSTED_CODES}:
                 raise
             last_exc = exc
             if idx + 1 < len(providers):
@@ -287,13 +286,11 @@ async def run_with_failover(
                 continue
             break
 
-        if not should_try_next_provider(result):
+        if credit_exhausted(result) or not should_try_next_provider(result):
             return provider, result
 
         if is_failover_error(result):
-            if _is_credit_exhausted(result):
-                last_credit_error = (provider, result)
-            elif first_service_error is None:
+            if first_service_error is None:
                 first_service_error = (provider, result)
             err = result.get("error") or result.get("read_error") or (result.get("completion") or {})
             if idx + 1 < len(providers):
@@ -321,8 +318,6 @@ async def run_with_failover(
         return first_empty
     if first_service_error is not None:
         return first_service_error
-    if last_credit_error is not None:
-        return last_credit_error
     if last_exc is not None:
         if isinstance(last_exc, McpError):
             raise last_exc
@@ -381,12 +376,10 @@ async def run_detail_with_escalation(
     active_providers = list(providers[:1] if single_query else providers)
     first_empty: tuple["KlearData", dict, str] | None = None
     first_service_error: tuple["KlearData", dict, str] | None = None
-    last_credit_error: tuple["KlearData", dict, str] | None = None
     last_exc: Exception | None = None
 
     for tier_idx, (operation, tier_credits) in enumerate(chain):
         budget = min(MCP_QUERY_CREDIT_LIMIT, tier_credits, credit_limit_for("detail"))
-        tier_had_non_credit_attempt = False
 
         for p_idx, provider in enumerate(active_providers):
             attempt_key = key if (tier_idx == 0 and p_idx == 0) else uuid4().hex
@@ -397,6 +390,8 @@ async def run_detail_with_escalation(
                     attempt_key,
                     credits=budget,
                 )
+                if credit_exhausted(payload):
+                    return provider, payload, operation
                 # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
                 digest = approval_digest(payload)
                 upper = approval_upper_bound(payload)
@@ -409,6 +404,8 @@ async def run_detail_with_escalation(
                         digest=digest,
                     )
                 for _ in range(poll_attempts):
+                    if credit_exhausted(payload):
+                        return provider, payload, operation
                     if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
                         await asyncio.sleep(poll_interval)
                         payload = await provider.refresh(payload)
@@ -427,9 +424,8 @@ async def run_detail_with_escalation(
             except (asyncio.CancelledError, PermissionDenied, TimeoutError):
                 raise
             except Exception as exc:
-                if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout"}:
+                if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout", *_CREDIT_EXHAUSTED_CODES}:
                     raise
-                tier_had_non_credit_attempt = True
                 last_exc = exc
                 logger.warning(
                     "单品详情 %s/%s (%s) 连接 id=%s 异常（%s），自动顺延下一连接",
@@ -444,21 +440,15 @@ async def run_detail_with_escalation(
             if not _detail_failed_or_empty(payload) and not approval_requested(payload):
                 return provider, payload, operation
 
-            if _is_credit_exhausted(payload):
-                last_credit_error = (provider, payload, operation)
-                continue
+            if credit_exhausted(payload):
+                return provider, payload, operation
 
-            tier_had_non_credit_attempt = True
             if is_failover_error(payload) or approval_requested(payload):
                 if first_service_error is None:
                     first_service_error = (provider, payload, operation)
             else:
                 if first_empty is None:
                     first_empty = (provider, payload, operation)
-
-        # 若本档位全部连接均因额度不足失败，无需继续升级更贵接口
-        if not tier_had_non_credit_attempt and last_credit_error is not None:
-            break
 
         if tier_idx + 1 < len(chain):
             logger.warning(
@@ -473,8 +463,6 @@ async def run_detail_with_escalation(
         return first_empty
     if first_service_error is not None:
         return first_service_error
-    if last_credit_error is not None:
-        return last_credit_error
     if last_exc is not None:
         if isinstance(last_exc, McpError):
             raise last_exc

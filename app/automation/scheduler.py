@@ -28,6 +28,7 @@ from app.integrations.kleardata import (
     KlearData,
     _summarize_exception,
     approval_requested,
+    credit_exhausted,
     is_failover_error,
     run_detail_with_escalation,
     run_with_failover,
@@ -102,6 +103,8 @@ class AutomationScheduler:
         self.engine = sessions.kw["bind"]
         self.settings = settings
         self.operations_agent = operations_agent
+        self.before_daily: Callable | None = None
+        self.after_daily: Callable | None = None
         self.competitor_day = None
         self.detail_capabilities: dict[tuple[int, str], bool] = {}
         self.tasks: dict[str, AutomationTask] = {}
@@ -225,6 +228,8 @@ class AutomationScheduler:
     async def tick(self, now: datetime) -> None:
         if now.hour < self.settings.daily_hour:
             return
+        if self.before_daily:
+            await asyncio.to_thread(self.before_daily, now)
         day = now.date()
         daily = None
         daily_task = self.tasks.get("daily_analysis")
@@ -264,6 +269,8 @@ class AutomationScheduler:
                 else []
             )
 
+        if self.after_daily and latest:
+            await asyncio.to_thread(self.after_daily, latest)
         if daily is not None:
             if daily_task:
                 daily_task.last_run = now
@@ -370,6 +377,11 @@ class AutomationScheduler:
         summary = {"total": len(work), "succeeded": 0, "pending": 0, "failed": 0, "skipped": 0}
         if not providers:
             return summary
+        # 本日已有额度不足回执时，重启或下一次轮询也不能换源继续。
+        with self.sessions() as db:
+            saved = db.scalars(select(WatchProviderTask.result).where(WatchProviderTask.day == day))
+            if any(credit_exhausted(result) for result in saved):
+                return {**summary, "skipped": len(work)}
         for watch in work:
             claim = utc_now()
             with self.sessions.begin() as db:
@@ -437,7 +449,7 @@ class AutomationScheduler:
                     try:
                         payload = await active_provider.refresh(payload)
                         if (
-                            payload.get("state") == "finished"
+                            not credit_exhausted(payload) and payload.get("state") == "finished"
                             and "result_pages" not in payload
                             and "results" not in payload
                         ):
@@ -445,7 +457,8 @@ class AutomationScheduler:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        payload = {"error": {"code": "mcp_error", "message": str(exc) or type(exc).__name__}}
+                        code = getattr(exc, "error_code", None) or "mcp_error"
+                        payload = {"error": {"code": code, "message": str(exc) or type(exc).__name__}}
                     # 若原异步任务失败或完成但无有效商品字段，自动顺延其余连接重试
                     refreshed_pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                     refreshed_fields = (
@@ -453,7 +466,7 @@ class AutomationScheduler:
                         if not refreshed_pending and not is_failover_error(payload) and not approval_requested(payload)
                         else {}
                     )
-                    if not refreshed_pending and not refreshed_fields:
+                    if not refreshed_pending and not refreshed_fields and not credit_exhausted(payload):
                         backups = [p for p in live_providers if p.reference != active_provider.reference]
                         if backups:
                             active_provider, payload, _used_op = await run_detail_with_escalation(
@@ -477,9 +490,8 @@ class AutomationScheduler:
                 if approval_required:
                     problem = "MCP 需要额外授权后才能采集"
                 elif isinstance(error, dict):
-                    code = str(error.get("code") or "").lower()
-                    if code == "insufficient_credits" or error.get("status") == 402:
-                        problem = "外部数据源可用额度不足（请补充额度或启用备用数据源）"
+                    if credit_exhausted(payload):
+                        problem = "外部数据源可用额度不足，已停止本批采集，请核实额度"
                     else:
                         problem = error.get("message") or error.get("code")
                 elif error:
@@ -489,7 +501,7 @@ class AutomationScheduler:
                 else:
                     problem = None
                 failed_result = bool(error) or is_failover_error(payload)
-                done = bool(fields) or approval_required or (
+                done = bool(fields) or credit_exhausted(payload) or approval_required or (
                     not pending and not failed_result and not payload.get("read_error")
                 )
             except asyncio.CancelledError:
@@ -500,6 +512,8 @@ class AutomationScheduler:
                         poll.claimed_at = None
                 raise
             except Exception as exc:
+                if isinstance(exc, McpError) and credit_exhausted({"error": {"code": exc.error_code}}):
+                    payload = {"error": {"code": exc.error_code}}
                 err_text = _summarize_exception(exc)
                 logger.warning(
                     "关注商品 %s/%s (watch_id=%s) 定时采集异常，已记录错误并继续采集其余商品：%s",
@@ -541,4 +555,7 @@ class AutomationScheduler:
                     )
                 poll.claimed_at = None
                 poll.done = done
+            if credit_exhausted(payload):
+                summary["skipped"] = summary["total"] - sum(summary[k] for k in ("succeeded", "failed", "pending"))
+                break
         return summary

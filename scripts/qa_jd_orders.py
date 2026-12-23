@@ -31,6 +31,14 @@ def run(browser, password):
         print(day, result["previous"], result["current"], flush=True)
     with serve(app) as base:
         page = open_report(browser, base, password, 1366)
+        reports = page.locator(".markdown-body").filter(has_text="全店订单变化")
+        previous = reports.count()
+        page.locator("textarea[aria-label]").first.fill("最近三天生意怎么样？")
+        page.locator('button[aria-label="发送"]').click()
+        report = reports.nth(previous).inner_text()
+        if not all(k in report for k in ("108/108", "通勤-500ml-黑", "模拟", str(day))):
+            raise RuntimeError("三日经营报告不完整")
+        print(report, flush=True)
         replies = page.locator(".markdown-body").filter(has_text="-176.0")
         previous = replies.count()
         page.locator("textarea[aria-label]").first.fill(FOLLOWUP)

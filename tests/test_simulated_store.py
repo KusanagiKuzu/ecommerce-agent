@@ -81,6 +81,8 @@ class ShopTests(TestCase):
             self.assertEqual(db.query(ConversationMessage).count(), 2)
             cid = db.scalar(select(ConversationSession.id).filter_by(title="模拟店经营汇报"))
         ctx = dict(conversation_id=cid, user_id="admin", message="原因不明，继续查")
+        review = dict(ctx, message="最近三天生意怎么样？")
+        self.assertIn("108/108", followup(self.sessions, review))
         answer = followup(self.sessions, ctx)
         for value in ("500", "314", "-10.0", "-176.0", "无法认定"):
             self.assertIn(value, answer)
@@ -88,6 +90,7 @@ class ShopTests(TestCase):
             db.execute(delete(StoreMembership))
             self.assertEqual(ReplayAccess(db, "admin").content(db.scalar(select(ConversationMessage))), HIDDEN)
         self.assertEqual(followup(self.sessions, ctx), HIDDEN)
+        self.assertEqual(followup(self.sessions, review), HIDDEN)
 
     def test_low_volume_and_historical_noise(self):
         from app.metrics.calculator import order_comparison

@@ -74,10 +74,46 @@ def open_alerts(sessions, day):
             db.flush()
 
 
+def recent_report(db, context):
+    day = db.scalar(select(clock.c.through))
+    scope = dict(store=STORE, platform="jd", start=(day - timedelta(days=5)).isoformat(),
+                 end=day.isoformat())
+    sources = [dict(ref=tool, title="模拟店经营日报", history_scope=scope, jd_report=True,
+                    evidence_tool=tool) for tool in ("query_sales", "query_traffic")]
+    if not ReplayAccess(db, context["user_id"]).check_sources(context["conversation_id"], sources):
+        return HIDDEN
+    context["plan_sources"] = sources
+    report = comparison(db, day, 3, columns=("orders", "visitors", "sales", "units"))
+    old, new = report["previous"], report["current"]
+    lines = [f"{STORE}，按已结束的经营日比较。"]
+    for period in (old, new):
+        count, expected = period["complete_sku_days"], period["expected_sku_days"]
+        line = (f"{period['start']} 至 {period['end']}，商品日报覆盖 {count}/{expected}"
+                f"（{count / expected:.1%}）。")
+        if gaps := period["missing_or_incomplete_by_date"]:
+            line += "缺报或字段不全：" + "、".join(f"{d} 缺 {n} 条" for d, n in gaps.items())
+        else:
+            line += (f"销售额 {period['sales']:.2f} 元，{period['orders']} 单，"
+                     f"售出 {period['units']} 件，访客 {period['visitors']}。")
+        lines.append(line)
+    if "orders" in old and "orders" in new:
+        lead = report["largest_changes"][0]
+        lines.append(f"全店订单变化 {new['orders'] - old['orders']:+d} 单，"
+                     f"变化最大的商品是 {lead['sku']}，从 {lead['previous']['orders']} 单"
+                     f"变为 {lead['current']['orders']} 单。")
+    else:
+        lines.append("缺报期间不计算全店增减，补齐后再比。")
+    return "\n\n".join(lines)
+
+
 def followup(sessions, context):
     if not getattr(sessions, "kw", {}).get("info", {}).get("jd_simulation"):
         return None
     text = context["message"]
+    if re.fullmatch(r"(?:请|帮我|分析一下|看看|说说)*(?:最近|近|过去)[三3]天(?:的)?"
+                    r"(?:生意|经营|营业)(?:情况|状态|表现)?(?:怎么样|如何|怎样)?[？。?！!]*", text):
+        with sessions() as db:
+            return recent_report(db, context)
     if not re.search(r"继续查|接着查|原因不明|为什么掉单|订单为什么|掉单原因|查一下原因", text):
         return None
     cid, username = context["conversation_id"], context["user_id"]
@@ -95,7 +131,9 @@ def followup(sessions, context):
             query = query.where(Investigation.id == meta["order_case_id"])
         cases = db.scalars(query).all()
         access = ReplayAccess(db, username)
-        if not cases or not all(access.check_sources(cid, sources(c)) for c in cases):
+        if not cases:
+            return "当前会话没有进行中的掉单调查。"
+        if not all(access.check_sources(cid, sources(c)) for c in cases):
             return HIDDEN
         matched = [c for c in cases if c.sku in text]
         if len(matched or cases) != 1:

@@ -71,7 +71,7 @@ def build_director_report(run_date: str, alerts: list[dict[str, Any]]) -> dict[s
 
 
 def _module_for_alert(alert_type: str) -> str:
-    if alert_type in {"sales", "sales_drop", "sales_declining_3d"}:
+    if alert_type in {"orders_drop", "sales", "sales_drop", "sales_declining_3d"}:
         return "sales"
     if alert_type in {"conversion", "traffic_drop"}:
         return "traffic"

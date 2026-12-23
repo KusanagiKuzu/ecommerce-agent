@@ -10,7 +10,7 @@ from app.agents.llm import EVIDENCE_RULES, LLMClient, ModelError, has_tool_marku
 from app.agents.parser import parse_agent_response
 from app.agents.types import AgentResult, OpsGraphState
 
-SALES_ALERTS = {"sales", "sales_drop", "sales_declining_3d"}
+SALES_ALERTS = {"orders_drop", "sales", "sales_drop", "sales_declining_3d"}
 TRAFFIC_ALERTS = {"conversion", "traffic_drop"}
 REFUND_ALERTS = {"refund_rate", "quality_risk"}
 INVENTORY_ALERTS = {"stock", "inventory_below_safety", "inventory_below_replenishment"}
@@ -322,6 +322,7 @@ class OperationsAgent:
         )
         headings = {
             "sales": "销售复盘",
+            "orders_drop": "订单下降",
             "sales_drop": "销量骤降",
             "sales_declining_3d": "连续销量下滑",
             "conversion": "转化率下滑",

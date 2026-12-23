@@ -18,6 +18,7 @@ ALERT_TYPE_LABELS = {
     "stock": "库存不足",
     "conversion": "转化率下滑",
     "refund_rate": "退款率上升",
+    "orders_drop": "订单下降",
     "sales_drop": "销量骤降",
     "sales_declining_3d": "连续销量下滑",
 }

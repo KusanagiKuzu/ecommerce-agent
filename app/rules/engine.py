@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from math import ceil, sqrt
 from typing import Any
 
 
@@ -12,6 +13,20 @@ def detect_alerts(metrics: list[dict[str, Any]]) -> list[dict[str, Any]]:
         sku = item["sku"]
         date_val = item.get("date")
         reviews = item.get("recent_reviews", [])
+
+        # 订单和件数分开。两组三日合计的差至少超过约两倍历史波动。
+        comparison = item.get("order_comparison")
+        if comparison and comparison["previous"] >= 30:
+            previous, current = comparison["previous"], comparison["current"]
+            threshold = max(10, ceil(previous / 4), ceil(2 * sqrt(6) * comparison["daily_std"]))
+            if previous - current >= threshold:
+                alerts.append(_build_alert(
+                    date_val=date_val, store=store, sku=sku, code="orders_drop",
+                    label="订单下降", severity="high" if current * 3 <= previous * 2 else "medium",
+                    reason=f"最近三天订单从前期 {previous} 单降至 {current} 单，减少 {previous - current} 单",
+                    value=current, reference=previous, stock=item.get("stock"), reviews=reviews,
+                    unit="orders", extra_context={**comparison, "threshold": previous - threshold},
+                ))
 
         # 1. 转化率下滑（较前7日均值下降 >= 20%）
         conv, base_conv = item.get("conversion"), item.get("baseline_conversion")

@@ -4,6 +4,7 @@ from collections import defaultdict
 from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from statistics import pstdev
 
 MONEY_QUANT = Decimal("0.01")
 
@@ -76,6 +77,23 @@ def _window_avg_units(series, end_day: date, days: int) -> float | None:
     return round(float(Decimal(sum(samples)) / len(samples)), 2)
 
 
+def order_comparison(day, by_day):
+    """按自然日比相邻三天。波动样本只用本期以前的数据。"""
+    def values(offsets):
+        return [by_day[d].orders for offset in offsets
+                if (d := day - timedelta(days=offset)) in by_day and by_day[d].orders is not None]
+
+    current, previous = values(range(3)), values(range(3, 6))
+    history = values(range(3, 17))
+    if len(current) != 3 or len(previous) != 3 or len(history) < 10:
+        return None
+    return dict(current=sum(current), previous=sum(previous),
+                start=(day - timedelta(days=2)).isoformat(), end=day.isoformat(),
+                previous_start=(day - timedelta(days=5)).isoformat(),
+                previous_end=(day - timedelta(days=3)).isoformat(),
+                history_days=len(history), daily_std=round(pstdev(history), 4))
+
+
 def calculate_daily_metrics(day: date, rows: list[Any]):
     groups = defaultdict(list)
     for row in rows:
@@ -134,6 +152,7 @@ def calculate_daily_metrics(day: date, rows: list[Any]):
                 "three_day_sales_decline": three_day_decline,
                 "visitors": current.visitors,
                 "orders": current.orders,
+                "order_comparison": order_comparison(day, by_day),
                 "refunds": current.refunds,
                 "conversion": ratio(current.orders, current.visitors),
                 "refund_rate": ratio(current.refunds, current.orders),

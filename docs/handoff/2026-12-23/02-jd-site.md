@@ -9,3 +9,5 @@
 - 独立容器 aura-jd-sim-v1 保留运行，日常库健康。网页测试已结束。密钥、样本、计费标记只在已忽略的 local-evaluations 中，禁止上传、重建或删除。P01 未接管。本轮不碰原有六个文件，仍为 frontend/src/api/businessPlans.ts、frontend/src/components/operations/InvestigationPanel.tsx、PlanPanel.tsx、scripts/qa_skills_browser.py、scripts/qa_first_use.py、tests/first_use.js。未新建对话。
 
 > 继续 AURA，按导航核对当前现场。先复核同站模型中断与计费记录，禁止重发，再推进模拟京东掉单调查、授权竞品证据及调价复盘。阶段 6 前不邀请真人。
+
+同步状态：本轮代码及首份记录已在本地提交至 1ba5f9f。自动审批拒绝推送至 KusanagiKuzu/ecommerce-agent 的 integration/aura-mcp，原因是无法确认外部仓库归属和具体发布授权。未通过其他渠道上传。需确认该目的地后再推送，包括本条交接更新。接手时先核对远端差异。

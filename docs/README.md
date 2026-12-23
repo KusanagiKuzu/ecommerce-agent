@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-22 · P2 试用复盘与开发讨论准备](handoff/2026-12-22/10-outcomes.md)
+**当前交接**　[2026-12-23 · 阶段 0 网页验收与后续联测](handoff/2026-12-23/01-stage0.md)
+
+[已批准产品规划](design/2026-12-23/aura-plan.md) · [阶段 0–7 开发与验收](design/2026-12-23/stage-roadmap.md) · [阶段 0 实测](verification/2026-12-23/stage0.md)
 
 [什么时候换对话、如何接手](handoff/README.md)
 

@@ -70,7 +70,8 @@ def serve(app):
         thread.join(15)
         if thread.is_alive():
             raise RuntimeError("后端没有退出")
-        app.state.sessions.kw["bind"].dispose()
+        if hasattr(app.state, 'sessions'):
+            app.state.sessions.kw["bind"].dispose()
 
 
 def login(browser, base, password):
@@ -96,6 +97,8 @@ def capped_model():
 
     def limit(fn):
         def wrapper(*args, **kwargs):
+            if not str(kwargs.get("url") or args[-1]).startswith("https://api.deepseek.com/"):
+                return fn(*args, **kwargs)
             if next(remaining, None) is None:
                 raise RuntimeError("达到单次验收模型上限")
             kwargs["json"]["max_tokens"] = 800
@@ -118,6 +121,17 @@ def verify_receipt(calls, tools, answer):
         raise RuntimeError("请核查三天合计销售额和订单数")
 
 
+def check_balance(settings):
+    if settings.deepseek_url.rstrip("/") != "https://api.deepseek.com" or not settings.deepseek_key:
+        raise RuntimeError("需配置官方 DeepSeek")
+    balance = httpx.get("https://api.deepseek.com/user/balance", trust_env=False,
+                        headers={"Authorization": "Bearer " + settings.deepseek_key}).raise_for_status().json()
+    if not balance["is_available"] or not any(
+        b["currency"] == "CNY" and float(b["total_balance"]) >= 1 for b in balance["balance_infos"]
+    ):
+        raise RuntimeError("余额不足或不可核实")
+
+
 def run(url, browser, live):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
@@ -129,14 +143,7 @@ def run(url, browser, live):
     from app.env import Settings
     settings = Settings.from_env()
     if live:
-        if settings.deepseek_url.rstrip("/") != "https://api.deepseek.com" or not settings.deepseek_key:
-            raise RuntimeError("需配置官方 DeepSeek")
-        balance = httpx.get("https://api.deepseek.com/user/balance", trust_env=False,
-                            headers={"Authorization": "Bearer " + settings.deepseek_key}).raise_for_status().json()
-        if not balance["is_available"] or not any(
-            b["currency"] == "CNY" and float(b["total_balance"]) >= 1 for b in balance["balance_infos"]
-        ):
-            raise RuntimeError("余额不足或不可核实")
+        check_balance(settings)
     from app.main import app, create_app
     from app.db.models import StoreDaily, ConversationMessage, Watch
     with app.state.sessions.begin() as db:

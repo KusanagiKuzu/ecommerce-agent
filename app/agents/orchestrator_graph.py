@@ -757,6 +757,14 @@ class OrchestratorGraph:
             "告警",
         ) or _has(message, "我们店", "店铺", "经营表", "销售表", "导入的", "上传的经营数据")
 
+        # 日常经营复盘常省略“本店”。只在近期时间窗明确且没有外部对象时补全。
+        if (not external and not NON_LOOKUP_QUESTION.search(message)
+                and re.fullmatch(r"(?:请)?(?:帮我)?(?:(?:分析|看看|看|总结)(?:一下)?)?\s*"
+                                 r"(?:最近|近|过去)\s*[一二两三四五六七八九十百\d]+\s*天的?\s*"
+                                 r"(?:营业状态|营业情况|经营情况|经营状况|生意)(?:怎么样|如何)?[呢？?。！!]*",
+                                 message.strip())):
+            internal = True
+
         source = context.get("data_source")
         if source:
             internal, external = source == "local", source == "external"

@@ -39,6 +39,17 @@ class TestAgentUniversalMcp(unittest.TestCase):
         self.sessions.kw["bind"].dispose()
         self._tmpdir.cleanup()
 
+    def test_recent_business_review_routes_to_local_tools(self):
+        model = _StubLLM([])
+        orch = OrchestratorGraph(chat_graph=ChatGraph(self.sessions, model), sessions=self.sessions, llm=model)
+        for question in ("帮我分析一下近三天的营业状态", "最近三天生意怎么样？", "过去 3 天经营情况如何"):
+            with self.subTest(question=question):
+                state = orch._new_state({"message": question})
+                self.assertTrue(state["local_only"] and state["use_local_tools"])
+        for question in ("最近三天竞品生意怎么样", "近三天的市场经营情况", "近三天的营业状态是什么意思"):
+            with self.subTest(question=question):
+                self.assertFalse(orch._new_state({"message": question})["local_only"])
+
     def test_generic_compaction_preserves_all_ten_heavy_items(self):
         """多条超长记录（每条自带几千字 skus/attributes）先通用瘦身，10 条商品全部完整保留，不再被砍成 1 条。"""
         heavy_items = [

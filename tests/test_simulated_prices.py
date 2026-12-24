@@ -383,3 +383,88 @@ class TrialTests(TestCase):
             self.assertIn("继续观察", state["history"][-2]["receipt"])
             row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + 2 * DAY))
             self.assertEqual(row.sales, row.units * 74)
+
+    def test_natural_price_decision(self):
+        self.propose()
+        self.assertIn("未变更", self.ask("把第1版改成73元？"))
+        self.assertIn("v2", self.ask("请把第1版调价方案改为73元"))
+        self.assertIn("不匹配", self.ask("我同意第1版72元的模拟调价"))
+        self.assertIn("不匹配", self.ask("批准第2版72元模拟试价"))
+        self.assertIn("未变更", self.ask("我同意第2版73元的模拟调价？"))
+        self.assertIn("管理员", followup(self.sessions, dict(conversation_id=self.cid, user_id="admin",
+                                                    message="批准第2版73元模拟试价", skill="read")))
+        self.assertEqual(self.advance(1), self.day)
+        for _ in range(2):
+            self.assertIn("已批准", self.ask("我同意第2版73元的模拟调价"))
+        with self.sessions() as db:
+            self.assertEqual(sum(e["status"] == "已批准" for e in read(db, 1)["history"]), 1)
+
+    def test_stale_review_and_corrected_receipt(self):
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        self.advance(1)
+
+        def revise():
+            with self.sessions.begin() as db:
+                row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + DAY))
+                row.orders += 1
+                return row.orders
+
+        revise()
+        self.advance(2)
+        self.assertIn("第1次", self.ask("核对结算差异"))
+        orders = revise()
+        self.assertIn("未确认", self.ask("确认复核 #1 v1 第1次"))
+        self.assertIn("第2次", self.ask("核对结算差异"))
+        self.assertIn("未确认", self.ask("确认复核 #1 v1 第1次"))
+        self.assertIn(f"共 {orders} 单", self.ask("确认复核 #1 v1 第2次"))
+        self.advance(4)
+        with self.sessions() as db:
+            self.assertEqual(read(db, 1)["status"], "已复核")
+            row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + 3 * DAY))
+            self.assertEqual(row.sales, 74 * row.units)
+
+    def campaign(self, action):
+        self.propose()
+        self.assertIn("已拒绝", self.ask("拒绝第1版72元的模拟调价"))
+        self.assertIn("v2", self.ask(f"提出模拟{action}方案"))
+        self.assertIn("不匹配", self.ask("批准模拟调价 #1 v2"))
+        self.assertIn("不匹配", self.ask(f"批准模拟{action} #1 v1"))
+        self.assertEqual(self.advance(1), self.day)
+        self.assertIn("已批准", self.ask(f"批准模拟{action} #1 v2"))
+        self.advance(4)
+        with self.sessions() as db:
+            state = read(db, 1)
+            self.assertEqual(state["restored"], str(self.day + 4 * DAY))
+            rows = db.scalars(select(StoreDaily).filter_by(sku=CATALOG[3]).where(
+                StoreDaily.day > self.day).order_by(StoreDaily.day)).all()
+            self.assertEqual(len(state["ledger"]), 3)
+            self.assertEqual(rows[3].sales, rows[3].units * 74)
+            self.assertEqual(state["spent"], sum(e["cost"] for e in state["ledger"].values()))
+            return state, rows
+
+    def test_coupon_only_redeemed(self):
+        state, rows = self.campaign("商家券")
+        for row in rows[:3]:
+            entry = state["ledger"][str(row.day)]
+            self.assertLess(entry["redeemed"], entry["issued"])
+            self.assertEqual(row.sales, row.units * 74 - entry["redeemed"] * 3)
+        self.assertIn("停止发券", self.ask("查看经营复盘"))
+
+    def test_ads_actual_spend(self):
+        state, rows = self.campaign("广告预算")
+        for row in rows:
+            original = next(r for r in daily(row.day, self.day) if r["sku"] == row.sku)
+            self.assertEqual(row.sales, original["sales"])
+            self.assertEqual(row.ad_spend, min(180 if row != rows[-1] else 300, original["ad_spend"]))
+        self.assertEqual(state["spent"], sum(row.ad_spend for row in rows[:3]))
+        self.assertIn("恢复模拟日预算", self.ask("查看经营复盘"))
+
+    def test_zero_and_low_cost(self):
+        from app.services.simulated_campaigns import settle
+        for action, cost in (("商家券", 0), ("广告预算", 87)):
+            state = dict(action=action, version=1, budget=180, before=74, status="已批准", ledger={}, days=3)
+            row = dict(orders=1, units=1, refunds=0, refund_amount=0, sales=74, ad_spend=87)
+            settle(state, self.day, row)
+            self.assertEqual(state["spent"], cost)
+            self.assertEqual(row["sales"], 74)

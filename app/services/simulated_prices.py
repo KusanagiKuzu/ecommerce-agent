@@ -7,15 +7,24 @@ from decimal import Decimal
 from sqlalchemy import insert, select, update
 
 from app.db.models import Investigation, StoreDaily
+from app.services import simulated_campaigns as campaigns
 from app.services.chat_evidence import ReplayAccess
 from app.services.competitors import SHANGHAI
 from app.services.simulated_store import STORE, CATALOG, clock, trials, comparison
 
 REVISION = r"修订模拟调价 #([0-9]{1,9}) v([0-9]{1,6}) 为([0-9]{1,4})元"
+NATURAL = re.compile(
+    r"(?:请)?(?:把|将)?(?:第\s*([1-9][0-9]{0,5})\s*版|v([1-9][0-9]{0,5}))\s*"
+    r"(?:模拟)?(?:调价方案|试价方案)?(?:改到|改成|改为|调整为)\s*([0-9]{1,4})\s*元")
+DECISION = re.compile(
+    r"(?:我)?(批准|同意|拒绝|停止)\s*(?:第\s*([1-9][0-9]{0,5})\s*版|v([1-9][0-9]{0,5}))"
+    r"\s*([0-9]{1,4})\s*元的?模拟(?:调价|试价)(?:方案)?")
+REVIEW = re.compile(r"确认复核 #([0-9]{1,9}) v([0-9]{1,6}) 第([0-9]{1,9})次")
 COMMAND = re.compile(
-    r"(?:" + REVISION + r"|对比调价版本|查看调价复盘 #[0-9]{1,9} v[0-9]{1,6}|"
+    r"(?:" + NATURAL.pattern + "|" + DECISION.pattern + "|" + REVIEW.pattern + "|核对结算差异|" + REVISION + r"|对比调价版本|查看调价复盘 #[0-9]{1,9} v[0-9]{1,6}|"
     r"分析竞品|查看竞品|提出调价方案|查看调价复盘|查看调价记录|确认关联模拟竞品 A #[0-9]{1,9}|"
-    r"(?:批准|拒绝|停止)模拟调价 #[0-9]{1,9} v[0-9]{1,6})[。？?]?")
+    r"提出模拟(?:商家券|广告预算)方案|查看经营复盘|"
+    r"(?:批准|拒绝|停止)模拟(?:调价|商家券|广告预算) #[0-9]{1,9} v[0-9]{1,6})[。？?]?")
 ACTIVE = ("已批准", "观察中")
 DAY = timedelta(days=1)
 
@@ -39,12 +48,58 @@ def summary(state):
     return state["receipt"]
 
 
+def is_decision(text):
+    text = text.rstrip("。？?")
+    return (text.startswith(("批准", "拒绝", "停止", "确认", "修订", "提出", "核对结算差异"))
+            or NATURAL.fullmatch(text) or DECISION.fullmatch(text))
+
+
+def review_settlement(db, case_id, state, text, day):
+    if state["status"] != "冲突" or not state.get("disputed"):
+        return "暂无需要复核的日报修订。"
+    rows, notes = {}, []
+    for key, prior in state["settled"].items():
+        row = db.scalar(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=state["sku"],
+                                                   day=date.fromisoformat(key)).with_for_update())
+        if (not row or not row.units or row.units < 0 or row.orders is None or row.orders < 0
+                or row.refunds is None or not 0 <= row.refunds <= row.units
+                or row.sales != state["price"] * row.units):
+            return f"{key} 原日明细不全或与批准价不符，保留冲突，请人工核对。"
+        rows[key] = [row.orders, row.units, row.refunds, int(row.sales)]
+        if prior != rows[key]:
+            changes = [f"{field}从 {a} 变为 {b}" for field, a, b in zip(
+                ("订单数", "售出件数", "退款件数", "成交额（元）"), prior, rows[key]) if a != b]
+            notes.append(f"{key} " + "，".join(changes) + "。")
+    attempt = state.get("review_no", 0)
+    version = state["version"]
+    if text == "核对结算差异":
+        if state.get("pending_review") != rows:
+            attempt += 1
+        state.update(review_no=attempt, pending_review=rows,
+                     receipt=("模拟结算复核。" + ("".join(notes) or "原日报已恢复。")
+                              + f"仅重算已结算日，不重启试价。请核对后回复“确认复核 #{case_id} v{version} 第{attempt}次”。"))
+    elif (text != f"确认复核 #{case_id} v{version} 第{attempt}次" or state.get("pending_review") != rows):
+        return "复核版本或日报已变化，未确认。请重新核对结算差异。"
+    else:
+        orders = sum(r[0] for r in rows.values())
+        delta = state["before"] - state["price"]
+        spent = sum(r[1] for r in rows.values()) * delta
+        loss = sum(r[1] - r[2] for r in rows.values()) * delta
+        note = "超过原审批上限，请复查成本。" if spent > state["budget"] or loss > state["loss_limit"] else ""
+        state.pop("pending_review")
+        state.update(status="已复核", notice_day=str(day), settled=rows, orders=orders, spent=spent, loss=loss,
+                     receipt=f"{day} 模拟复核完成，已结算 {len(rows)} 日共 {orders} 单，"
+                             f"让利 {spent} 元，同销量毛利损失 {loss} 元。{note}未重启试价，不推断效果。")
+    save(db, case_id, state)
+    return summary(state)
+
+
 def handle(db, case, text, day):
     # 仅演练第一款，历史真实候选没有可比价，不能替代真实商品的关联。
     if case.sku != CATALOG[3]:
         return "该款没有同规格、同期的已核实报价，未提出调价。"
     state = read(db, case.id)
-    if text.endswith(("?", "？")) and text.startswith(("批准", "拒绝", "停止", "确认关联", "修订", "提出")):
+    if text.endswith(("?", "？")) and is_decision(text):
         return "这是询问，未变更关联或调价决定。"
     text = text.rstrip("。？?")
     key = f"#{case.id}"
@@ -67,12 +122,28 @@ def handle(db, case, text, day):
     if (state["owner"], state["sku"], state["case_day"]) != (case.owner, case.sku, case.date.isoformat()):
         return "调查对象已变化，暂停处理。"
     version = state.get("version", 1)
+    action = state.get("action", "调价")
+    requested = campaigns.PROPOSALS.get(text)
+    if action != "调价" and (NATURAL.fullmatch(text) or DECISION.fullmatch(text)):
+        return "当前为模拟" + action + "方案，与调价指令不匹配，未执行。"
+    if match := NATURAL.fullmatch(text):
+        text = f"修订模拟调价 {key} v{match[1] or match[2]} 为{match[3]}元"
+    if match := DECISION.fullmatch(text):
+        if (match[2] or match[3]) != str(version) or str(state.get("price")) != match[4]:
+            return "方案版本或金额不匹配，未执行。请核对任务中心的当前方案。"
+        verb = "批准" if match[1] == "同意" else match[1]
+        text = f"{verb}模拟调价 {key} v{version}"
+    if text == "核对结算差异" or REVIEW.fullmatch(text):
+        return review_settlement(db, case.id, state, text, day)
     options = [*state.get("archive", []), state]
     if text == "对比调价版本":
         if not state.get("version"):
             return "尚未提出调价方案。"
         lines = [f"{label} · 版本复盘（模拟）"]
         for item in options:
+            if item.get("action"):
+                lines.append(f"v{item['version']} · 模拟{item['action']} · {item['status']} · 已用 {item.get('spent', 0)} 元")
+                continue
             totals = (f"累计 {item['orders']} 单，让利 {item['spent']} 元" if "orders" in item
                       else "无已结算试价日")
             lines.append(f"v{item['version']} · {item['price']} 元 · {item['status']} · {totals}")
@@ -85,25 +156,25 @@ def handle(db, case, text, day):
     if text == "查看调价记录":
         return "\n\n".join(f"{i}. {event['receipt']}" for i, event in
                              enumerate((e for item in options for e in item.get("history", [])), 1)) or summary(state)
-    if text == "查看调价复盘":
+    if text in ("查看调价复盘", "查看经营复盘"):
         return summary(state)
     cursor = db.execute(select(clock)).one()
-    if text == f"停止模拟调价 {key} v{version}":
+    if text == f"停止模拟{action} {key} v{version}":
         if state["status"] not in ACTIVE:
             return summary(state)
         state.update(status="已停止", stopped=str(day),
-                     receipt=f"{label} v{version} 已人工停止。保留已结算日报，后续不再试价。")
-    elif text == "提出调价方案" or re.fullmatch(REVISION, text):
+                     receipt=f"{label} v{version} 已人工停止。保留已结算日报，后续不再执行该实验。")
+    elif requested or text == "提出调价方案" or re.fullmatch(REVISION, text):
         revision = re.fullmatch(REVISION, text)
         price = 72
         if revision:
-            if (revision[1] != str(case.id) or revision[2] != str(version)
+            if (action != "调价" or revision[1] != str(case.id) or revision[2] != str(version)
                     or state["status"] not in ("待批准", "已拒绝")):
                 return "只能修订当前待批准或已拒绝的版本，未修改。"
             price = int(revision[3])
             if not 1 <= price < state["before"] or price == state["price"]:
                 return "请选择不同于当前方案且低于原价的正整数价格。"
-        elif state["status"] != "已关联":
+        elif state["status"] not in ("已关联", "已拒绝"):
             return summary(state)
         result = comparison(db, day, 3, case.sku, columns=("orders", "units", "sales"))
         new, old = result["current"], result["previous"]
@@ -112,13 +183,15 @@ def handle(db, case, text, day):
             return "近期降幅、原价或模拟报价时效无法核实，建议维持原价。"
         if price < 72:
             return "本次模拟只支持 72 或 73 元，未修改。"
-        if revision:
+        if state.get("version"):
             prior = deepcopy(state)
             archive = prior.pop("archive", [])
             if prior["status"] == "待批准":
                 prior.update(status="已替代", receipt=f"{label} v{version} 已替代，未执行。")
             state["archive"] = [*archive, prior]
             state["history"] = []
+            state.pop("action", None)
+            state.pop("ledger", None)
             version += 1
         state.update(status="待批准", version=version, proposed=str(day), before=74, price=price,
                      days=3, budget=900, loss_limit=800, baseline=new["orders"],
@@ -127,11 +200,13 @@ def handle(db, case, text, day):
                               "让利上限 900 元，同销量毛利损失上限 800 元。缺报暂停，宽限 1 日。"
                               f"到期或触限恢复原价。仅本经营日有效。回复“批准模拟调价 {key} v{version}”"
                               f"或“拒绝模拟调价 {key} v{version}”。也可回复“修订模拟调价 {key} v{version} 为{73 if price != 73 else 72}元”。"))
+        if requested:
+            campaigns.propose(state, requested, label, key, version)
         if cursor.mode == "accelerated":
             if cursor.decision and cursor.decision != f"trial:{case.id}":
                 return "已有待处理决策，请先处理原决策。"
             db.execute(update(clock).values(decision=f"trial:{case.id}"))
-    elif text in (f"批准模拟调价 {key} v{version}", f"拒绝模拟调价 {key} v{version}"):
+    elif text in (f"批准模拟{action} {key} v{version}", f"拒绝模拟{action} {key} v{version}"):
         if state["status"] != "待批准":
             return summary(state)
         today = day if cursor.mode == "accelerated" else datetime.now(SHANGHAI).date()
@@ -142,7 +217,7 @@ def handle(db, case, text, day):
         else:
             effective = max(day, today) + DAY
             state.update(status="已批准", approved=str(today), effective=str(effective),
-                         receipt=f"{label} v{version} 已批准，计划 {effective} 生效，尚未执行。如需停止，回复“停止模拟调价 {key} v{version}”。")
+                         receipt=f"{label} v{version} 已批准，模拟{action}计划 {effective} 生效，尚未执行。如需停止，回复“停止模拟{action} {key} v{version}”。")
         db.execute(update(clock).where(clock.c.decision == f"trial:{case.id}").values(decision=None))
     else:
         return "调查编号或方案版本不匹配，未执行。"
@@ -183,11 +258,24 @@ def settle_day(db, day, rows):
             state.update(status="已过期", receipt="模拟方案已过期，未执行调价。")
             save(db, case_id, state)
             continue
-        if state["status"] in (*ACTIVE, "已到期") and state.get("settled"):
+        if state.get("action"):
+            if state["status"] not in (*ACTIVE, "已到期") or day < date.fromisoformat(state["effective"]):
+                continue
+            if not authorized(db, case_id, state, day):
+                state.update(status="已停止", receipt="调查状态或权限变化，停止模拟实验。")
+            elif changed := changed_campaign_day(db, state):
+                state.update(status="冲突", notice_day=str(day), receipt=f"{changed} 已结算日报变化，停止模拟实验，请核对原始账单。")
+            elif not state.get("restored"):
+                campaigns.settle(state, day, next((r for r in rows if r["sku"] == state["sku"]), None))
+            else:
+                continue
+            save(db, case_id, state)
+            continue
+        if state["status"] in (*ACTIVE, "已到期", "已复核") and state.get("settled"):
             changed = changed_day(db, state)
             if changed:
-                state.update(status="冲突", receipt=f"{changed} 已结算日报缺失或修订，原复盘暂停采信。"
-                             "请人工核对订单、销量、退款与成交额，保留原回执，不再自动试价。")
+                state.update(status="冲突", notice_day=str(day), disputed=changed, receipt=f"{changed} 已结算日报缺失或修订，原复盘暂停采信。"
+                             "请人工核对订单、销量、退款与成交额，保留原回执，不再自动试价。可回复“核对结算差异”。")
                 save(db, case_id, state)
                 continue
         if state["status"] == "已到期" and not state.get("restored"):
@@ -217,6 +305,15 @@ def settle_day(db, day, rows):
                 else:
                     state.update(status="冲突", receipt=state["receipt"] + " 当前价格异常，请人工核查。")
         save(db, case_id, state)
+
+
+def changed_campaign_day(db, state):
+    for key, expected in state["ledger"].items():
+        row = db.scalar(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=state["sku"],
+                                                   day=date.fromisoformat(key)))
+        if not row or any(getattr(row, k) != expected[k] for k in ("orders", "units", "refunds", "sales", "ad_spend")):
+            return key
+    return None
 
 
 def changed_day(db, state):

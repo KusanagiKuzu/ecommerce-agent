@@ -47,7 +47,7 @@ def trial_tasks(db, username):
             for item in (state, *reversed(state.get("archive", []))):
                 view = {k: item[k] for k in ("version", "price", "before", "days", "status", "budget",
                         "loss_limit", "baseline", "orders", "spent", "loss", "effective", "restored",
-                        "gap", "receipt", "proposed") if k in item}
+                        "gap", "receipt", "proposed", "disputed", "review_no", "action") if k in item}
                 view["history"] = [event["receipt"] for event in item.get("history", [])]
                 versions.append(view)
         tasks.append(dict(case_id=case.id, sku=case.sku, day=case.date, through=through,
@@ -63,7 +63,9 @@ def progress(db, case, day):
     prior, current = result["previous"], result["current"]
     trial = prices.read(db, case.id)
     receipt = ""
-    if trial and trial.get("approved") and (trial.get("restored") or str(day)) >= str(day):
+    if trial and trial.get("approved") and (
+            trial.get("notice_day") == str(day) or
+            (not trial.get("notice_day") and (trial.get("restored") or str(day)) >= str(day))):
         receipt = "\n\n" + prices.summary(trial)
     prefix = f"{day} 跟进（模拟） · {case.sku}，"
     gaps = [str(p["end"]) for p in (prior, current) if p["missing_or_incomplete_by_date"]]
@@ -304,7 +306,7 @@ def followup(sessions, context):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
         if command:
-            if text.startswith(("批准", "拒绝", "停止", "确认关联", "提出", "修订")) and (
+            if prices.is_decision(text) and (
                     context.get("skill") or username != "admin"):
                 return "仅模拟店管理员本人可在普通对话中处理该决定。"
             if market or text.rstrip("。？?") in ("分析竞品", "查看竞品"):

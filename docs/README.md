@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-24 · 详情回执与竞品复盘](handoff/2026-12-24/04-jd-monitor.md)
+**当前交接**　[2026-12-24 · 采集接管与多版本复盘](handoff/2026-12-24/05-jd-review.md)
+
+[京东请求诊断、人工接管和试价补报](verification/2026-12-24/jd-review.md)
 
 [京东详情实查与监测验证](verification/2026-12-24/jd-monitor.md)
 

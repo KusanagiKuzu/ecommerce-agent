@@ -218,6 +218,31 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
             self.assertEqual(summary["skipped"], 1)
             run.assert_awaited_once()
 
+    def test_terminal_detail_failure_does_not_create_snapshot_or_repeat(self):
+        from fastapi import HTTPException
+        from app.routes.competitors import collect_watch_now
+        conn_id, ids = self._seed_watches_and_mcp()
+        failed = dict(task_ref="test", state="finished", completion={"kind": "failed"},
+                      steps=[dict(state="failed", reason_code="collection_failed")],
+                      results=[{"price": "88.00"}])
+        with patch.object(KlearData, "run", new=AsyncMock(return_value=failed)) as run:
+            for status in (502, 409):
+                with self.sessions() as db, self.assertRaises(HTTPException) as error:
+                    asyncio.run(collect_watch_now(ids[0], db))
+                self.assertEqual(error.exception.status_code, status)
+            with self.sessions() as db:
+                provider = KlearData(db.get(McpConnection, conn_id))
+                work = [db.get(Watch, ids[1])]
+            scheduler = AutomationScheduler(self.sessions, self.settings)
+            for key in ("failed", "skipped"):
+                result = asyncio.run(scheduler.poll_watches(date(2026, 12, 9), [provider], work))
+                self.assertEqual(result[key], 1)
+            self.assertEqual(run.await_count, 2)
+        with self.sessions() as db:
+            self.assertEqual(db.query(WatchSnapshot).count(), 0)
+            for wid in ids[:2]:
+                self.assertIn("collection_failed", db.get(Watch, wid).last_error)
+
     def test_manual_collect_endpoint_pending_error_and_success_contracts(self):
         """手动采集接口：采集中(202)返回 ok=False/status=pending，失败返回 503 且写 last_error，成功返回 ok=True/status=completed。"""
         conn_id, watch_ids = self._seed_watches_and_mcp()

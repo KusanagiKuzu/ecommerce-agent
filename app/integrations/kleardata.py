@@ -325,6 +325,18 @@ async def run_with_failover(
     raise ProviderError("所有已启用的市场数据源连接均调用失败")
 
 
+def terminal_detail_error(payload):
+    """已终止的采集不能生成快照。授权额度不代表实际结算。"""
+    if payload.get("state") == "cancelled":
+        return "商品采集已取消，未生成新快照。"
+    if payload.get("state") != "finished" or _object_at(payload, "completion").get("kind") != "failed":
+        return None
+    failed = any(isinstance(step, dict) and step.get("reason_code") == "collection_failed"
+                 for step in payload.get("steps") or [])
+    reason = "供应商采集失败（collection_failed）" if failed else "商品详情任务失败"
+    return reason + "，未生成新快照。价格和促销均未核实。"
+
+
 def _detail_failed_or_empty(payload: Any) -> bool:
     """判断单品详情任务是否明确失败或无有效返回（可用于触发切换下一 MCP 或升级高配接口）。"""
     if not isinstance(payload, dict):

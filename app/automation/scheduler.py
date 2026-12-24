@@ -31,6 +31,7 @@ from app.integrations.kleardata import (
     approval_requested,
     credit_exhausted,
     is_failover_error,
+    terminal_detail_error,
     run_detail_with_escalation,
     run_with_failover,
 )
@@ -451,15 +452,18 @@ class AutomationScheduler:
                 error = payload.get("error") or payload.get("read_error")
                 pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                 approval_required = approval_requested(payload)
+                terminal = terminal_detail_error(payload)
                 fields = (
                     detail_snapshot(payload)
-                    if not pending and not approval_required and not error
+                    if not terminal and not pending and not approval_required and not error
                     else {}
                 )
                 if fields:
                     error = None
                 if approval_required:
                     problem = "MCP 需要额外授权后才能采集"
+                elif terminal:
+                    problem = terminal
                 elif isinstance(error, dict):
                     if credit_exhausted(payload):
                         problem = "外部数据源可用额度不足，已停止本批采集，请核实额度"
@@ -472,7 +476,7 @@ class AutomationScheduler:
                 else:
                     problem = None
                 failed_result = bool(error) or is_failover_error(payload)
-                done = bool(fields) or credit_exhausted(payload) or approval_required or bool(error and not payload.get("task_ref")) or (
+                done = bool(terminal) or bool(fields) or credit_exhausted(payload) or approval_required or bool(error and not payload.get("task_ref")) or (
                     not pending and not failed_result and not payload.get("read_error")
                 )
             except asyncio.CancelledError:

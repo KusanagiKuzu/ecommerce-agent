@@ -22,6 +22,7 @@ from app.integrations.kleardata import (
     approval_requested,
     approval_upper_bound,
     is_failover_error,
+    terminal_detail_error,
     market_provider,
     market_providers,
     run_detail_with_escalation,
@@ -423,7 +424,8 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
         raise HTTPException(409, "回执与原任务不符，未保存快照。")
     if ref:
         current.task_ref = ref
-    current.blocked = approval_requested(payload) or credit_exhausted(payload)
+    terminal = terminal_detail_error(payload)
+    current.blocked = bool(terminal) or approval_requested(payload) or credit_exhausted(payload)
     db.commit()
     if approval_requested(payload):
         msg = "采集报价已变更，原审批失效，未自动重试。" if stale_quote(payload) else "本次采集需要额外确认。"
@@ -433,6 +435,9 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
         msg = "外部数据源可用额度不足，已停止采集。"
         _record_watch_error(db, watch_id, msg)
         raise HTTPException(409, msg)
+    if terminal:
+        _record_watch_error(db, watch_id, terminal)
+        raise HTTPException(502, terminal)
     if not error and payload.get("state") in {"queued", "running", "cancel_requested"}:
         pending_msg = "数据源仍在采集中，暂未生成新快照，请稍等几秒后再次点击「立即采集」。"
         _record_watch_error(db, watch_id, pending_msg)

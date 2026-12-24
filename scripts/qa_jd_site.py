@@ -42,10 +42,10 @@ class OfflineProbe:
                 "function": {"name": name, "arguments": "{}"}} for i in range(1 if self.history else 2)]}
 
 
-async def catalog(conn):
+async def catalog(conn, tool_name):
     async with McpClient(conn).session(10) as session:
         tool, = await listed_tools(session)
-        if tool.name != "jd_cup_history":
+        if tool.name != tool_name:
             raise RuntimeError("不是本机回放工具")
         return descriptor(conn, tool.name, {}, metadata(tool))
 
@@ -64,11 +64,17 @@ def replay(sessions, history):
             return {"error": {"code": "insufficient_credits", "status": 402}}
         return dict(sample, 采集日="2026-12-21", 价格="未取得", 来源="京东历史快照（本机回放）")
 
+    with local_tool(sessions, server, SOURCE, "jd_cup_history"):
+        yield hits
+
+
+@contextmanager
+def local_tool(sessions, server, source, tool_name):
     with serve(server.streamable_http_app()) as base:
         with sessions.begin() as db:
-            conn = db.scalar(select(McpConnection).filter_by(name=SOURCE))
+            conn = db.scalar(select(McpConnection).filter_by(name=source))
             if conn is None:
-                conn = McpConnection(name=SOURCE, transport="streamable_http")
+                conn = McpConnection(name=source, transport="streamable_http")
                 db.add(conn)
             conn.endpoint = base + "/mcp"
             conn.enabled = True
@@ -76,10 +82,10 @@ def replay(sessions, history):
             db.flush()
             # 仅隔离站的无参回放工具。每次随机端口和新版本，不批准真实服务。
             with ThreadPoolExecutor(1) as pool:
-                item = pool.submit(asyncio.run, catalog(conn)).result()
+                item = pool.submit(asyncio.run, catalog(conn, tool_name)).result()
             save_rule(db, "", "connection", item, "allow")
         try:
-            yield hits
+            yield
         finally:
             with sessions.begin() as db:
                 db.get(McpConnection, conn.id).enabled = False

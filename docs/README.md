@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-24 · 模拟店恢复、报价失效与跨日跟进](handoff/2026-12-24/01-jd-recovery.md)
+**当前交接**　[2026-12-24 · 真实模型虚构业务问答与单款模拟试价](handoff/2026-12-24/02-cup-trial.md)
+
+[模型问答与模拟审批复盘](verification/2026-12-24/cup-trial.md)
 
 [同站回执与跨日验证](verification/2026-12-24/jd-recovery.md)
 

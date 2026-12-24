@@ -531,6 +531,12 @@ class TrialTests(TestCase):
         self.advance(4)
         self.assertIn("试价 72 元", self.ask("这个商品以前试过什么？"))
         self.assertIn("自家试价时间不能说明竞品何时调价", self.ask("查看经营复盘"))
+        from app.agents.receipt_guard import guard_answer
+        from app.services.jd_experience import review_facts, render_review
+        with self.sessions() as db:
+            facts = review_facts(db, db.get(Investigation, 1), read(db, 1))
+            report = render_review(facts, checked=True)
+            self.assertEqual(guard_answer(report), report)
         with self.sessions() as db:
             db.scalar(select(StoreDaily).filter_by(day=self.day + DAY, sku=CATALOG[3])).orders += 1
             db.flush()

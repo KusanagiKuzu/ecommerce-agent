@@ -54,7 +54,7 @@ def review_facts(db, case, state):
 def render_review(data, *, checked=False):
     # 输出固定事实字段，模型自由文本和外部资料不得作为因果证据或平台指令。
     before, baseline, after = (data[k] for k in ("原三日订单", "掉单后三日订单", "观察三日订单"))
-    return (("模型复盘已按原回执核对，仅展示可核实项。" if checked else "")
+    return (("依据模拟店原回执，仅列出有记录的事实。" if checked else "")
             + f"模拟经营复盘。三期订单 {before} → {baseline} → {after} 单，观察期较提案前三日变化 "
             f"{after - baseline:+d} 单。获批 {data['获批价']} 元，让利 {data['让利元']} 元，"
             f"已恢复 {data['恢复价']} 元。缺少同期可比竞品报价，不能认定竞品降价。"

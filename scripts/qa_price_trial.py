@@ -12,7 +12,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market, gap, recover, campaign, conflict):
+def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -138,7 +138,7 @@ def run(url, browser, market, gap, recover, campaign, conflict):
             send("批准模拟调价 #1 v1", "尚未执行")
         page.context.close()
 
-    restored = create_app()
+    restored = create_app(llm=evidence) if evidence else create_app()
     sessions = restored.state.sessions
     sessions.configure(info={"jd_simulation": True})
     if campaign or conflict:
@@ -223,7 +223,8 @@ def run(url, browser, market, gap, recover, campaign, conflict):
             released.set()
         return response
 
-    with serve(restored) as base:
+    from contextlib import nullcontext
+    with (evidence.attach(sessions) if evidence else nullcontext()), serve(restored) as base:
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
         center("已到期")
@@ -235,6 +236,25 @@ def run(url, browser, market, gap, recover, campaign, conflict):
         if market:
             send("对比调价版本", "v2 · 73 元 · 已到期")
             send("查看调价复盘 #1 v1", "已替代")
+            if evidence:
+                evidence.verify(page, sessions)
+            send("查看经营经验", "不自动调整经营策略")
+            memory = browser.new_page(storage_state=page.context.storage_state(), viewport=page.viewport_size)
+            memory.goto(base + "/tasks")
+            region = memory.get_by_role("region", name="经营经验", exact=True)
+            region.get_by_role("button", name="纠正经验").click()
+            region.get_by_label("复盘意见").fill("下次需核对节假日影响")
+            region.get_by_role("button", name="保存意见").click()
+            region.get_by_text("下次需核对节假日影响", exact=False).wait_for(timeout=6000)
+            memory.reload()
+            region.get_by_text("下次需核对节假日影响", exact=False).wait_for(timeout=6000)
+            send("查看经营经验", "人工复盘意见已更新")
+            memory.once("dialog", lambda dialog: dialog.accept())
+            region.get_by_role("button", name="撤回经验").click()
+            region.wait_for(state="detached", timeout=6000)
+            memory.close()
+            send("查看经营经验", "暂无可引用")
+            print("PASS experience corrected and withdrawn", flush=True)
             hold.set()
             send("查看已关联竞品", "解除请回复", wait_history=False)
             if not delayed.wait(5):
@@ -303,12 +323,23 @@ if __name__ == "__main__":
     scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
     scenarios.add_argument("--campaign", choices=("商家券", "广告预算", "券与广告组合"))
     scenarios.add_argument("--conflict", action="store_true", help="验证结算修订后的人工复核")
+    scenarios.add_argument("--evidence", choices=("offline", "replay", "live"), help="本机 MCP 离线验证或已授权单次联测")
     args = parser.parse_args()
+    evidence = None
+    if args.evidence:
+        if not args.market:
+            parser.error("联测需 --market 历史回执")
+        from qa_trial_evidence import TrialEvidence
+        if args.evidence == "live":
+            from qa_jd_receipt import connection, Settings
+            evidence = TrialEvidence(Settings.from_env(), connection())
+        else:
+            evidence = TrialEvidence(replay=args.evidence == "replay")
     if args.market and (args.campaign or args.conflict):
         parser.error("单项实验和冲突用例只使用独立模拟场景")
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict)
+            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence)
         finally:
             browser.close()

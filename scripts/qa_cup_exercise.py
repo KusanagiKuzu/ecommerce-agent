@@ -39,14 +39,16 @@ class Budget:
 class Exercise:
     api_key = ""
 
-    def __init__(self, client):
+    def __init__(self, client, *, question=QUESTION, fixture=FIXTURE):
+        self.question = question
+        self.fixture = fixture
         self.client = client
         self.step = 0
 
     def complete(self, messages, tools=None, **kwargs):
         self.step += 1
-        prompt = [{"role": "user", "content": QUESTION}]
-        if self.step == 1 and any(m.get("role") == "user" and QUESTION in m["content"] for m in messages):
+        prompt = [{"role": "user", "content": self.question}]
+        if self.step == 1 and any(m.get("role") == "user" and self.question in m["content"] for m in messages):
             name, = [t["function"]["name"] for t in tools if t["function"]["name"].startswith("mcp_")]
             if self.client:
                 reply = self.client.complete(prompt, tools=[TOOL])
@@ -58,15 +60,17 @@ class Exercise:
                     "function": {"name": name, "arguments": "{}"}}]}
         if self.step == 2 and messages[-1]["role"] == "tool":
             evidence = json.loads(messages[-1]["content"].split("\n", 1)[1])
-            if evidence != FIXTURE:
+            if evidence != self.fixture:
                 raise ModelError("虚构工具结果不一致")
             if self.client:
                 # 固定白名单输入，绝不转发站内对话、工具标识或回执原文。
                 prompt.append({"role": "assistant", "content": None, "tool_calls": [
                     {"id": "sample", "type": "function", "function": {"name": "read_comparison", "arguments": "{}"}}]})
                 prompt.append({"role": "tool", "tool_call_id": "sample",
-                               "content": json.dumps(FIXTURE, ensure_ascii=False)})
+                               "content": json.dumps(self.fixture, ensure_ascii=False)})
                 return self.client.complete(prompt, concise=True)
+            if self.question != QUESTION:
+                return {"content": "模拟。订单500降至314，获批73元，观察期309单，让利324元，恢复74元。缺同期价格，不能认定竞品降价。"}
             return {"content": "模拟。访客均为2000，订单120降至80，转化率6%降至4%。规格不同，缺价格，无法断定竞品降价。"}
         raise ModelError("禁止重复执行")
 

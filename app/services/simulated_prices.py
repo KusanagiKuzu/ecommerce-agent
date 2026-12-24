@@ -10,8 +10,8 @@ from app.services.chat_evidence import ReplayAccess
 from app.services.competitors import SHANGHAI
 from app.services.simulated_store import STORE, CATALOG, clock, trials, comparison
 
-COMMAND = re.compile(r"(?:分析竞品|查看竞品|提出调价方案|查看调价复盘|确认关联模拟竞品 A #[0-9]{1,9}|"
-                     r"(?:批准|拒绝)模拟调价 #[0-9]{1,9} v[0-9]{1,6})[。？?]?")
+COMMAND = re.compile(r"(?:分析竞品|查看竞品|提出调价方案|查看调价复盘|查看调价记录|确认关联模拟竞品 A #[0-9]{1,9}|"
+                     r"(?:批准|拒绝|停止)模拟调价 #[0-9]{1,9} v[0-9]{1,6})[。？?]?")
 ACTIVE = ("已批准", "观察中")
 DAY = timedelta(days=1)
 
@@ -21,6 +21,11 @@ def read(db, case_id):
 
 
 def save(db, case_id, state):
+    # 限定在单个方案的有限状态转换。保留旧回执，不能从后来的日报反推当时的决定。
+    entry = {k: state[k] for k in ("status", "receipt", "orders", "spent", "loss") if k in state}
+    history = state.setdefault("history", [])
+    if not history or history[-1] != entry:
+        history.append(entry)
     db.execute(update(trials).where(trials.c.case_id == case_id).values(state=state))
 
 
@@ -35,7 +40,7 @@ def handle(db, case, text, day):
     if case.sku != CATALOG[3]:
         return "该款没有同规格、同期的已核实报价，未提出调价。"
     state = read(db, case.id)
-    if text.endswith(("?", "？")) and text.startswith(("批准", "拒绝", "确认关联")):
+    if text.endswith(("?", "？")) and text.startswith(("批准", "拒绝", "停止", "确认关联")):
         return "这是询问，未变更关联或调价决定。"
     text = text.rstrip("。？?")
     key = f"#{case.id}"
@@ -57,10 +62,18 @@ def handle(db, case, text, day):
         return summary(state)
     if (state["owner"], state["sku"], state["case_day"]) != (case.owner, case.sku, case.date.isoformat()):
         return "调查对象已变化，暂停处理。"
+    if text == "查看调价记录":
+        return "\n\n".join(f"{i}. {event['receipt']}" for i, event in
+                             enumerate(state.get("history", []), 1)) or summary(state)
     if text == "查看调价复盘":
         return summary(state)
     cursor = db.execute(select(clock)).one()
-    if text == "提出调价方案":
+    if text == f"停止模拟调价 {key} v1":
+        if state["status"] not in ACTIVE:
+            return summary(state)
+        state.update(status="已停止", stopped=str(day),
+                     receipt=f"{label} v1 已人工停止。保留已结算日报，后续不再试价。")
+    elif text == "提出调价方案":
         if state["status"] != "已关联":
             return summary(state)
         result = comparison(db, day, 3, case.sku, columns=("orders", "units", "sales"))
@@ -90,12 +103,39 @@ def handle(db, case, text, day):
         else:
             effective = max(day, today) + DAY
             state.update(status="已批准", approved=str(today), effective=str(effective),
-                         receipt=f"{label} v1 已批准，计划 {effective} 生效，尚未执行。")
+                         receipt=f"{label} v1 已批准，计划 {effective} 生效，尚未执行。如需停止，回复“停止模拟调价 {key} v1”。")
         db.execute(update(clock).where(clock.c.decision == f"trial:{case.id}").values(decision=None))
     else:
         return "调查编号或方案版本不匹配，未执行。"
     save(db, case.id, state)
     return summary(state)
+
+
+def authorized(db, case_id, state, day):
+    from app.services.order_investigations import sources
+    case = db.get(Investigation, case_id)
+    owner = state["owner"]
+    return (case is not None and case.status in ("processing", "needs_data")
+            and case.store == STORE and case.platform == "jd" and case.alert_type == "orders_drop"
+            and case.sku == state["sku"] and case.owner == owner and str(case.date) == state["case_day"]
+            and ReplayAccess(db, owner).check_sources("", sources(case, day)))
+
+
+def still_waiting(db, cursor):
+    """撤权或结案使待批方案失效。保留其他决策点，不代替审批。"""
+    match = re.fullmatch(r"trial:([0-9]+)", cursor.decision or "")
+    if not match:
+        return bool(cursor.decision)
+    case_id = int(match[1])
+    state = read(db, case_id)
+    if not state or state["status"] != "待批准":
+        return True
+    if authorized(db, case_id, state, cursor.through):
+        return True
+    state.update(status="已取消", receipt="调查已关闭或权限变化，待批方案已取消，未试价。")
+    save(db, case_id, state)
+    db.execute(update(clock).where(clock.c.decision == cursor.decision).values(decision=None))
+    return False
 
 
 def settle_day(db, day, rows):
@@ -115,14 +155,8 @@ def settle_day(db, day, rows):
             continue
         if state["status"] not in ACTIVE or day < date.fromisoformat(state["effective"]):
             continue
-        from app.services.order_investigations import sources
-        case = db.get(Investigation, case_id)
-        owner = state["owner"]
         row = next((r for r in rows if r["sku"] == state["sku"]), None)
-        if (not case or case.status not in ("processing", "needs_data") or case.store != STORE
-                or case.sku != state["sku"] or case.owner != owner or case.platform != "jd"
-                or str(case.date) != state["case_day"]
-                or not ReplayAccess(db, owner).check_sources("", sources(case, day))):
+        if not authorized(db, case_id, state, day):
             state.update(status="已停止", receipt="调查状态或权限变化，停止模拟试价。")
         else:
             apply_trial(state, day, row)

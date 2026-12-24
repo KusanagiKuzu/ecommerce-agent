@@ -189,3 +189,31 @@ class TrialTests(TestCase):
             self.assertEqual(row.name, "手动关注")
             db.delete(row)
         self.assertIn("已失效", self.ask("查看已关联竞品"))
+
+    def test_cancel_pending_on_closed_case(self):
+        self.propose()
+        with self.sessions.begin() as db:
+            db.get(Investigation, 1).status = "closed"
+        self.assertEqual(self.advance(3), self.day + 3 * DAY)
+        with self.sessions() as db:
+            self.assertEqual(read(db, 1)["status"], "已取消")
+            row = db.scalar(select(StoreDaily).filter_by(day=self.day + DAY, sku=CATALOG[3]))
+            self.assertEqual(row.sales, row.units * 74)
+
+    def test_stop_and_read_receipts(self):
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        self.advance(1)
+        self.assertIn("未变更", self.ask("停止模拟调价 #1 v1？"))
+        for _ in range(2):
+            self.assertIn("已人工停止", self.ask("停止模拟调价 #1 v1"))
+        self.advance(4)
+        history = self.ask("查看调价记录")
+        self.assertIn("让利上限", history)
+        self.assertIn("已批准", history)
+        self.assertIn("继续观察", history)
+        self.assertEqual(history.count("已人工停止"), 1)
+        with self.sessions() as db:
+            for n in (1, 2, 3, 4):
+                row = db.scalar(select(StoreDaily).filter_by(day=self.day + n * DAY, sku=CATALOG[3]))
+                self.assertEqual(row.sales, row.units * (72 if n == 1 else 74))

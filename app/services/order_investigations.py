@@ -248,7 +248,7 @@ def followup(sessions, context):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
         if command:
-            if text.startswith(("批准", "拒绝", "确认关联", "提出")) and (
+            if text.startswith(("批准", "拒绝", "停止", "确认关联", "提出")) and (
                     context.get("skill") or username != "admin"):
                 return "仅模拟店管理员本人可在普通对话中处理该决定。"
             if market or text.rstrip("。？?") in ("分析竞品", "查看竞品"):

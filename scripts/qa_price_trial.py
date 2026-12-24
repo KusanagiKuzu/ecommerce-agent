@@ -84,6 +84,10 @@ def run(url, browser, market):
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
         send("查看调价复盘", f"已核实 {origin + timedelta(days=4)} 恢复 74 元")
+        send("查看调价记录", "让利上限")
+        history = page.locator(".markdown-body").last.inner_text()
+        if not all(k in history for k in ("继续观察", "已批准", "恢复 74 元")):
+            raise RuntimeError("调价恢复后历史回执不完整")
         if market:
             send("查看已关联竞品", "解除请回复")
             page.goto(base + "/competitors")

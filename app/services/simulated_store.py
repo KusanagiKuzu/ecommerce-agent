@@ -74,12 +74,12 @@ def advance(sessions, target: date, *, mode="daily", origin=None, decision_at=No
             raise ValueError("请使用独立副本")
         state = states[0]
         end = state.through or state.origin - timedelta(days=180)
+        from app.services.simulated_prices import settle_day, still_waiting
+        if end < target and mode == "accelerated" and still_waiting(db, state):
+            return end
         while end < target:
-            if state.decision and mode == "accelerated":
-                break
             end += timedelta(days=1)
             rows = list(daily(end, state.origin))
-            from app.services.simulated_prices import settle_day
             settle_day(db, end, rows)
             db.execute(insert(StoreDaily), rows)
             if mode == "accelerated" and decision_at and end >= state.origin:

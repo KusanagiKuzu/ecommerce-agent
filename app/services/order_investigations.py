@@ -11,7 +11,8 @@ from app.db.models import (
 )
 from app.db.session import begin_immediate, dialect_insert
 from app.services.chat_evidence import HIDDEN, ReplayAccess
-from app.services.simulated_store import STORE, clock, comparison
+from app.services import simulated_prices as prices
+from app.services.simulated_store import CATALOG, STORE, clock, comparison
 
 
 def sources(case, through=None):
@@ -28,13 +29,17 @@ def progress(db, case, day):
         return ""
     result = comparison(db, day, 1, case.sku)
     prior, current = result["previous"], result["current"]
+    trial = prices.read(db, case.id)
+    receipt = ""
+    if trial and trial.get("approved") and (trial.get("restored") or str(day)) >= str(day):
+        receipt = "\n\n" + prices.summary(trial)
     prefix = f"{day} 跟进（模拟） · {case.sku}，"
     gaps = [str(p["end"]) for p in (prior, current) if p["missing_or_incomplete_by_date"]]
     if gaps:
-        return prefix + "、".join(gaps) + " 日报缺失或不完整，暂不判断恢复情况。"
+        return prefix + "、".join(gaps) + " 日报缺失或不完整，暂不判断恢复情况。" + receipt
     rate = f"{current['orders'] / current['visitors']:.2%}" if current["visitors"] else "无法计算"
     return (prefix + f"订单从 {prior['end']} 的 {prior['orders']} 单变为 {current['orders']} 单，"
-            f"当日访客 {current['visitors']}，转化率 {rate}。单日变化不足以判断是否恢复。")
+            f"当日访客 {current['visitors']}，转化率 {rate}。单日变化不足以判断是否恢复。" + receipt)
 
 
 def report_progress(db, owner, day):
@@ -83,40 +88,80 @@ def open_alerts(sessions, day):
                 (Investigation.date == day) | Investigation.status.in_(["processing", "needs_data"])))
             if existing:
                 continue
-            now = utc_now()
-            stmt = dialect_insert(db, Investigation).values(
-                **key, date=day, platform="jd", owner=owner.username, status="processing",
-                version=1, created_at=now, updated_at=now).on_conflict_do_nothing()
-            case_id = db.scalar(stmt.returning(Investigation.id))
-            if not case_id:
-                continue
-            case = db.get(Investigation, case_id)
-            evidence = sources(case)
-            if not ReplayAccess(db, owner.username).check_sources("", evidence):
-                db.delete(case)
-                db.flush()
-                continue
-            db.add(EvidenceSnapshot(store=STORE, investigation_id=case.id, source="alert_tasks",
-                                    source_id=alert.id, captured_at=now, severity=alert.severity,
-                                    reason=alert.reason, rule_context=alert.rule_context))
-            db.add(CaseEvent(store=STORE, investigation_id=case.id, version=1,
-                             actor="AURA", status="processing", created_at=now))
-            message = (f"{STORE} · {case.sku} · 截至 {day}，{alert.reason}。"
-                       "已建立掉单调查。原因尚未核实，可继续查访客和转化。")
-            for kind, title in (("main", "模拟店经营汇报"), ("case", "掉单调查 · " + case.sku)):
-                conversation = None
-                if kind == "main":
-                    conversation = db.scalar(select(ConversationSession).filter_by(
-                        user_id=owner.username).where(ConversationSession.metadata_json["jd_main"].as_boolean().is_(True)))
-                if not conversation:
-                    conversation = ConversationSession(id=str(uuid4()), user_id=owner.username, title=title,
-                        metadata_json={"jd_main": True} if kind == "main" else {"order_case_id": case.id})
-                    db.add(conversation)
-                    db.flush()
-                conversation.updated_at = now
-                db.add(ConversationMessage(conversation_id=conversation.id, role="assistant",
-                                           content=message, sources=evidence, created_at=now))
+            create_case(db, key, owner, day, "alert_tasks", alert.id, alert.reason,
+                        alert.severity, alert.rule_context, "AURA")
+
+
+def create_case(db, key, owner, day, source, source_id, reason, severity, details, actor):
+    now = utc_now()
+    stmt = dialect_insert(db, Investigation).values(
+        **key, date=day, platform="jd", owner=owner.username, status="processing",
+        version=1, created_at=now, updated_at=now).on_conflict_do_nothing()
+    case_id = db.scalar(stmt.returning(Investigation.id))
+    if not case_id:
+        return None
+    case = db.get(Investigation, case_id)
+    evidence = sources(case)
+    if not ReplayAccess(db, owner.username).check_sources("", evidence):
+        db.delete(case)
+        db.flush()
+        return None
+    db.add(EvidenceSnapshot(store=STORE, investigation_id=case.id, source=source,
+                            source_id=source_id, captured_at=now, severity=severity,
+                            reason=reason, rule_context=details))
+    db.add(CaseEvent(store=STORE, investigation_id=case.id, version=1,
+                     actor=actor, status="processing", created_at=now))
+    message = (f"{STORE} · {case.sku} · 截至 {day}，{reason}。"
+               "已建立掉单调查。原因尚未核实，可继续查访客和转化，或回复“分析竞品”。")
+    for kind, title in (("main", "模拟店经营汇报"), ("case", "掉单调查 · " + case.sku)):
+        conversation = None
+        if kind == "main":
+            conversation = db.scalar(select(ConversationSession).filter_by(
+                user_id=owner.username).where(ConversationSession.metadata_json["jd_main"].as_boolean().is_(True)))
+        if not conversation:
+            conversation = ConversationSession(id=str(uuid4()), user_id=owner.username, title=title,
+                metadata_json={"jd_main": True} if kind == "main" else {"order_case_id": case.id})
+            db.add(conversation)
             db.flush()
+        conversation.updated_at = now
+        db.add(ConversationMessage(conversation_id=conversation.id, role="assistant",
+                                   content=message, sources=evidence, created_at=now))
+    db.flush()
+    return case
+
+
+def requested_case(sessions, context, sku):
+    if sku not in CATALOG:
+        return "请指定模拟店的完整商品款式，例如“调查 通勤-500ml-黑 掉单”。"
+    username, cid = context["user_id"], context["conversation_id"]
+    with sessions.begin() as db:
+        begin_immediate(db)
+        day = db.scalar(select(clock.c.through).with_for_update())
+        session = db.get(ConversationSession, cid)
+        owner = db.scalar(select(User).filter_by(username=username, is_active=True))
+        if not day or not session or session.user_id != username or not owner:
+            return HIDDEN
+        key = dict(store=STORE, sku=sku, alert_type="orders_drop")
+        case = db.scalar(select(Investigation).filter_by(**key).where(
+            (Investigation.date == day) | Investigation.status.in_(["processing", "needs_data"])))
+        pinned = (session.metadata_json or {}).get("order_case_id")
+        if pinned and (not case or case.id != pinned):
+            return "此会话已有指定商品，请从经营汇报或新会话发起其他调查。"
+        if not case:
+            data = comparison(db, day, 3, sku)
+            old, new = data["previous"].get("orders"), data["current"].get("orders")
+            reason = ("日报不完整，需补齐" if None in (old, new) else
+                      f"两期各三日订单 {old} → {new} 单" + ("，未见下降" if new >= old else ""))
+            case = create_case(db, key, owner, day, "user_request", owner.id, reason,
+                               "info", {"previous": old, "current": new}, username)
+        if not case or not ReplayAccess(db, username).check_sources(cid, sources(case, day)):
+            return HIDDEN
+        if case.status not in ("processing", "needs_data"):
+            return "当日调查已结束，未重复建案。"
+        if not (session.metadata_json or {}).get("jd_main") and not pinned:
+            session.metadata_json = {**(session.metadata_json or {}), "order_case_id": case.id, "request_thread": True}
+        context["plan_sources"] = sources(case, day)
+        return f"{STORE} · {sku} 已关联掉单调查 #{case.id}。可追问“继续查”或“分析竞品”。"
 
 
 def recent_report(db, context):
@@ -154,26 +199,36 @@ def recent_report(db, context):
 def followup(sessions, context):
     if not getattr(sessions, "kw", {}).get("info", {}).get("jd_simulation"):
         return None
-    text = context["message"]
+    text = context["message"].strip()
+    if match := re.fullmatch(r"(?:请|帮我)?调查\s*(.+?)\s*(?:订单下降|掉单)[。！!]?", text):
+        return requested_case(sessions, context, match[1].strip())
     if re.fullmatch(r"(?:请|帮我|分析一下|看看|说说)*(?:最近|近|过去)[三3]天(?:的)?"
                     r"(?:生意|经营|营业)(?:情况|状态|表现)?(?:怎么样|如何|怎样)?[？。?！!]*", text):
         with sessions() as db:
             return recent_report(db, context)
-    if not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
+    command = prices.COMMAND.fullmatch(text)
+    if not command and not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
         return None
     cid, username = context["conversation_id"], context["user_id"]
-    with sessions() as db:
+    with sessions.begin() as db:
+        if command:
+            begin_immediate(db)
+            db.execute(select(clock).with_for_update()).one()
         session = db.get(ConversationSession, cid)
         if not session or session.user_id != username:
-            return None
+            return HIDDEN if command else None
         meta = session.metadata_json or {}
         if not (meta.get("jd_main") or meta.get("order_case_id")):
-            return None
+            return "请先打开模拟店经营汇报或对应掉单调查。" if command else None
         query = select(Investigation).filter_by(store=STORE, platform="jd", owner=username,
                                                alert_type="orders_drop").where(
             Investigation.status.in_(["processing", "needs_data"]))
         if meta.get("order_case_id"):
             query = query.where(Investigation.id == meta["order_case_id"])
+        if command:
+            if token := re.search(r"#(\d+)", text):
+                query = query.where(Investigation.id == int(token[1]))
+            query = query.with_for_update()
         cases = db.scalars(query).all()
         access = ReplayAccess(db, username)
         if not cases:
@@ -181,6 +236,8 @@ def followup(sessions, context):
         if not all(access.check_sources(cid, sources(c)) for c in cases):
             return HIDDEN
         matched = [c for c in cases if c.sku in text]
+        if not matched and any(sku in text for sku in CATALOG):
+            return "指定商品与当前调查不匹配，请核对商品后再查。"
         if len(matched or cases) != 1:
             return "有多个掉单调查，请在追问中指定商品。" + "、".join(c.sku for c in cases)
         case = (matched or cases)[0]
@@ -188,6 +245,11 @@ def followup(sessions, context):
         if not day or day < case.date or not access.check_sources(cid, sources(case, day)):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
+        if command:
+            if text.startswith(("批准", "拒绝", "确认关联", "提出")) and (
+                    context.get("skill") or username != "admin"):
+                return "仅模拟店管理员本人可在普通对话中处理该决定。"
+            return prices.handle(db, case, text, day)
         update = progress(db, case, day)
         if re.search(r"有新进展吗|掉单有好转吗|恢复了吗", text):
             return update or "本案尚无新的完整经营日，暂时无法判断是否恢复。"
@@ -199,6 +261,8 @@ def followup(sessions, context):
         if not old.get("visitors") or not new.get("visitors"):
             return prefix + "日报不完整或访客为零，暂时无法拆分。"
         prior, current = old["orders"], new["orders"]
+        if current >= prior:
+            return prefix + f"订单从 {prior} 单变为 {current} 单，这两期未见掉单。"
         expected = new["visitors"] * prior / old["visitors"]
         return (prefix + f"访客从 {old['visitors']} 变为 {new['visitors']}，订单从 {prior} 变为 {current}，"
                 f"转化率从 {prior / old['visitors']:.2%} 变为 {current / new['visitors']:.2%}。"

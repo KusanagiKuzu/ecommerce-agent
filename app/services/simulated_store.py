@@ -3,7 +3,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from random import Random
 
-from sqlalchemy import Column, Date, MetaData, String, Table, insert, select, update
+from sqlalchemy import JSON, Integer, Column, Date, MetaData, String, Table, insert, select, update
 
 from app.db.models import StoreDaily
 from app.db.session import begin_immediate, dialect_insert
@@ -15,6 +15,10 @@ metadata = MetaData()
 clock = Table("simulation_clock", metadata, Column("mode", String, primary_key=True),
               Column("origin", Date, nullable=False), Column("through", Date),
               Column("decision", String))
+
+
+trials = Table("simulation_price_trials", metadata,
+               Column("case_id", Integer, primary_key=True), Column("state", JSON, nullable=False))
 
 
 def daily(day, origin):
@@ -74,7 +78,10 @@ def advance(sessions, target: date, *, mode="daily", origin=None, decision_at=No
             if state.decision and mode == "accelerated":
                 break
             end += timedelta(days=1)
-            db.execute(insert(StoreDaily), list(daily(end, state.origin)))
+            rows = list(daily(end, state.origin))
+            from app.services.simulated_prices import settle_day
+            settle_day(db, end, rows)
+            db.execute(insert(StoreDaily), rows)
             if mode == "accelerated" and decision_at and end >= state.origin:
                 decision = decision_at(db, end)
                 if decision:

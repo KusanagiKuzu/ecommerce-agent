@@ -183,6 +183,13 @@ def settle_day(db, day, rows):
             state.update(status="已过期", receipt="模拟方案已过期，未执行调价。")
             save(db, case_id, state)
             continue
+        if state["status"] in (*ACTIVE, "已到期") and state.get("settled"):
+            changed = changed_day(db, state)
+            if changed:
+                state.update(status="冲突", receipt=f"{changed} 已结算日报缺失或修订，原复盘暂停采信。"
+                             "请人工核对订单、销量、退款与成交额，保留原回执，不再自动试价。")
+                save(db, case_id, state)
+                continue
         if state["status"] == "已到期" and not state.get("restored"):
             row = next((r for r in rows if r["sku"] == state["sku"]), None)
             if not row or not row.get("units") or row["sales"] != state["before"] * row["units"]:
@@ -210,6 +217,16 @@ def settle_day(db, day, rows):
                 else:
                     state.update(status="冲突", receipt=state["receipt"] + " 当前价格异常，请人工核查。")
         save(db, case_id, state)
+
+
+def changed_day(db, state):
+    # 最多三个经营日。核对实际入账的指标，保留审批时的版本和原始回执。
+    for key, expected in state["settled"].items():
+        row = db.scalar(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=state["sku"],
+                                                   day=date.fromisoformat(key)))
+        if not row or [row.orders, row.units, row.refunds, row.sales] != expected:
+            return key
+    return None
 
 
 def recover_gap(db, state, day):
@@ -245,6 +262,7 @@ def account_day(state, day, units, refunds, day_orders, *, backfill=False):
         else:
             state.update(status="已停止", receipt=prefix + f"预计超过{reason}上限，当日维持原价。")
         return False
+    state.setdefault("settled", {})[str(day)] = [day_orders, units, refunds, price * units]
     complete = day == start + DAY * (state["days"] - 1)
     note = (f"对比方案前三日 {state['baseline']} 单，变化 {orders - state['baseline']:+d} 单。"
             "不能单凭前后变化认定调价效果。观察到期，下一日恢复原价。" if complete else "继续观察。")
@@ -264,6 +282,10 @@ def apply_trial(state, day, row):
             state.update(status="已停止", receipt=prefix + "缺报超过宽限，停止试价。")
         else:
             state.update(gap=str(day), receipt=prefix + "缺报暂停，等待核实当日成交价，宽限一日。")
+        return
+    if (row["units"] < 0 or row["orders"] < 0 or row["visitors"] < 0
+            or not 0 <= row["refunds"] <= row["units"]):
+        state.update(status="冲突", receipt=prefix + "日报数值异常，未调价，请人工核查。")
         return
     if row["sales"] != before * row["units"]:
         state.update(status="冲突", receipt=prefix + "发现人工改价，未覆盖，转人工处理。")

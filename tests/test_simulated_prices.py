@@ -7,7 +7,7 @@ from app.db.models import Base, ConversationMessage, ConversationSession, Invest
 from app.db.session import build_session_factory
 from app.services.chat_evidence import HIDDEN
 from app.services.daily_analysis import run_daily_analysis
-from app.services.order_investigations import followup, open_alerts
+from app.services.order_investigations import followup, open_alerts, trial_tasks
 from app.services.simulated_prices import apply_trial, read
 from app.services.simulated_store import advance, CATALOG, daily, metadata, STORE
 
@@ -351,3 +351,35 @@ class TrialTests(TestCase):
         state, rows = self.backfill(71)
         self.assertEqual(state["status"], "冲突")
         self.assertEqual(rows[1].sales, 74 * rows[1].units)
+
+    def test_center_versions_and_access(self):
+        self.propose()
+        self.ask("修订模拟调价 #1 v1 为73元")
+        with self.sessions.begin() as db:
+            task, = trial_tasks(db, "admin")
+            self.assertTrue(task["conversation"])
+            self.assertEqual([(v["price"], v["status"]) for v in task["versions"]],
+                             [(73, "待批准"), (72, "已替代")])
+            self.assertNotIn("owner", task["versions"][0])
+            self.assertEqual(trial_tasks(db, "other"), [])
+            db.info["jd_simulation"] = False
+            self.assertEqual(trial_tasks(db, "admin"), [])
+            db.info["jd_simulation"] = True
+            db.execute(delete(StoreMembership))
+            self.assertEqual(trial_tasks(db, "admin"), [])
+
+    def test_revised_day_preserves_receipt_and_stops(self):
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        self.advance(1)
+        with self.sessions.begin() as db:
+            row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + DAY))
+            row.orders += 1
+        self.advance(3)
+        with self.sessions() as db:
+            state = read(db, 1)
+            self.assertEqual(state["status"], "冲突")
+            self.assertIn("暂停采信", state["receipt"])
+            self.assertIn("继续观察", state["history"][-2]["receipt"])
+            row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + 2 * DAY))
+            self.assertEqual(row.sales, row.units * 74)

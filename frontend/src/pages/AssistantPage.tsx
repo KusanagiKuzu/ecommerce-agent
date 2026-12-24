@@ -1,3 +1,4 @@
+import { useLocation, useNavigate } from "react-router-dom";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -57,10 +58,18 @@ const DEMO_PROMPTS = [
 
 export function AssistantPage() {
   const qc = useQueryClient();
-  const [activeId, setActiveId] = React.useState<string | null>(null);
+  const location = useLocation();
+  const navigate = useNavigate();
+  const { investigation, draft } = location.state ?? {};
+  const [activeId, setActiveId] = React.useState<string | null>(
+    typeof investigation === "string" ? investigation : null,
+  );
   const [messages, setMessages] = React.useState<ChatMessage[]>([]);
   const [sessionSearch, setSessionSearch] = React.useState("");
-  const [input, setInput] = React.useState("");
+  const [input, setInput] = React.useState(activeId && typeof draft === "string" ? draft : "");
+  React.useEffect(() => {
+    if (draft) navigate(location.pathname, { replace: true, state: { investigation } });
+  }, [draft, investigation, location.pathname, navigate]);
   const skills = useSkills(input, setInput, activeId);
   const [showContext, setShowContext] = React.useState(false);
   const [materials, setMaterials] = React.useState("");

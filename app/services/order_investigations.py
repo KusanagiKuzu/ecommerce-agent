@@ -23,6 +23,38 @@ def sources(case, through=None):
                  order_case_id=case.id) for tool in ("query_sales", "query_traffic", "query_alerts")]
 
 
+def trial_tasks(db, username):
+    if not db.info.get("jd_simulation"):
+        return []
+    through = db.scalar(select(clock.c.through))
+    if not through:
+        return []
+    access = ReplayAccess(db, username)
+    tasks = []
+    cases = select(Investigation).filter_by(owner=username, store=STORE, platform="jd",
+        alert_type="orders_drop", sku=CATALOG[3]).where(
+            Investigation.status.in_(("processing", "needs_data"))).order_by(Investigation.id.desc())
+    for case in db.scalars(cases):
+        if not access.check_sources("", sources(case, through)):
+            continue
+        state = prices.read(db, case.id)
+        if state and (state["owner"], state["sku"], state["case_day"]) != (username, case.sku, str(case.date)):
+            continue
+        cid = db.scalar(select(ConversationSession.id).filter_by(user_id=username).where(
+            ConversationSession.metadata_json["order_case_id"].as_integer() == case.id))
+        versions = []
+        if state and state.get("version"):
+            for item in (state, *reversed(state.get("archive", []))):
+                view = {k: item[k] for k in ("version", "price", "before", "days", "status", "budget",
+                        "loss_limit", "baseline", "orders", "spent", "loss", "effective", "restored",
+                        "gap", "receipt", "proposed") if k in item}
+                view["history"] = [event["receipt"] for event in item.get("history", [])]
+                versions.append(view)
+        tasks.append(dict(case_id=case.id, sku=case.sku, day=case.date, through=through,
+                          conversation=cid, linked=bool(state), versions=versions))
+    return tasks
+
+
 def progress(db, case, day):
     """保留首案日期。新增完整经营日只与前一日比较，缺报不移期。"""
     if day <= case.date:

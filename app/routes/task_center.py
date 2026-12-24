@@ -21,6 +21,12 @@ def pending_count(user=Depends(get_current_user), db=Depends(get_db)):
     return {"attention": attention_count(db, user.username)}
 
 
+@router.get("/api/business-tasks/jd")
+def jd_tasks(user=Depends(get_current_user), db=Depends(get_db)):
+    from app.services.order_investigations import trial_tasks
+    return trial_tasks(db, user.username)
+
+
 @router.get("/api/business-tasks")
 def tasks(status: TaskFilter = "all", store: str = Query("", max_length=100),
           q: str = Query("", max_length=128), page: int = Query(1, ge=1, le=1_000_000),

@@ -123,3 +123,69 @@ class TrialTests(TestCase):
         self.assertIn("暂停", state["receipt"])
         apply_trial(state, day + DAY, None)
         self.assertEqual(state["status"], "已停止")
+
+    def seed_market(self, collected=None):
+        from app.services.jd_market import import_receipt
+        data = [dict(product_id=str(n), product_url=f"https://item.jd.com/{n}.html",
+                     title=f"测试保温杯 500ml {n}") for n in (101, 102, 103)]
+        payload = dict(data=data, meta=dict(status="ambiguous", candidate_count=3, truncated=True,
+                       data_through={"JD": "2026-11"}, billing=dict(billing_mode="live", charged_credits=3)))
+        with self.sessions.begin() as db:
+            for _ in range(2):
+                import_receipt(db, payload, collected or self.day)
+            data[0]["product_url"] = data[1]["product_url"]
+            with self.assertRaises(ValueError):
+                import_receipt(db, payload, self.day)
+
+    def test_market_link_and_unlink(self):
+        from app.db.models import Watch
+        from app.services.jd_market import links
+        from app.services.chat_evidence import ReplayAccess
+        self.seed_market()
+        self.assertIn("结果截断", self.ask("分析竞品"))
+        ctx = dict(user_id="admin", conversation_id=self.cid, message="确认关注并关联京东商品 101 #1")
+        for _ in range(2):
+            self.assertIn("未发起采集", followup(self.sessions, ctx))
+        self.assertIn("解除请回复", self.ask("查看已关联竞品"))
+        self.assertIn("尚未关联模拟", self.ask("提出调价方案"))
+        with self.sessions() as db:
+            self.assertFalse(db.query(Watch).one().active)
+            self.assertEqual(db.execute(select(links)).one().sku, CATALOG[3])
+            self.assertTrue(ReplayAccess(db, "admin").check_sources(self.cid, ctx["plan_sources"]))
+        self.assertIn("已解除", self.ask("解除关联京东商品 101 #1"))
+        with self.sessions() as db:
+            self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, ctx["plan_sources"]))
+            self.assertEqual(db.query(Watch).count(), 1)
+        self.assertIn("暂无关联", self.ask("查看已关联竞品"))
+
+    def test_market_cutoff_and_denial(self):
+        from app.db.models import Watch
+        from app.services.tool_policy import descriptor, save_rule
+        self.seed_market(self.day + DAY)
+        command = "确认关注并关联京东商品 101 #1"
+        self.assertIn("未找到", self.ask(command))
+        self.assertNotIn("测试保温杯", self.ask("分析竞品"))
+        self.advance(1)
+        self.assertIn("测试保温杯", self.ask("查看京东候选"))
+        with self.sessions.begin() as db:
+            save_rule(db, "admin", "*", descriptor(None, "query_competitor_watches", {}), "deny")
+        self.assertIn("没有关注商品读取权限", self.ask(command))
+        self.assertIn("-176.0", self.ask("继续查"))
+        with self.sessions() as db:
+            self.assertEqual(db.query(Watch).count(), 0)
+
+    def test_existing_watch_scope(self):
+        from app.db.models import Watch
+        self.seed_market()
+        with self.sessions.begin() as db:
+            for pid, store in (("101", "其他店铺"), ("102", "")):
+                db.add(Watch(store=store, platform="jd", product_id=pid, product_type="杯",
+                             name="手动关注", active=True))
+        self.assertIn("未关联", self.ask("确认关注并关联京东商品 101 #1"))
+        self.assertIn("已关联", self.ask("确认关注并关联京东商品 102 #1"))
+        with self.sessions.begin() as db:
+            row = db.scalar(select(Watch).filter_by(product_id="102"))
+            self.assertTrue(row.active)
+            self.assertEqual(row.name, "手动关注")
+            db.delete(row)
+        self.assertIn("已失效", self.ask("查看已关联竞品"))

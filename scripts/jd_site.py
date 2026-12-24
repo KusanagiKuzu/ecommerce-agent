@@ -62,6 +62,18 @@ def configure(live=False):
     return admin
 
 
+def load_candidates(sessions):
+    from datetime import date
+    from app.services.jd_market import import_receipt
+    path = HOME / "cups500.json"
+    if not path.exists():
+        return 0
+    if not sessions.kw.get("info", {}).get("jd_simulation"):
+        raise RuntimeError("仅允许在隔离模拟库导入历史候选")
+    with sessions.begin() as db:
+        return import_receipt(db, json.loads(path.read_text(encoding="utf8")), date(2026, 12, 24))
+
+
 def prepare(app):
     from sqlalchemy import select
     from app.db.models import DailyReport, McpConnection, StoreMembership, User
@@ -76,6 +88,7 @@ def prepare(app):
             raise RuntimeError("隔离站不接受已启用的外部连接")
     metadata.create_all(sessions.kw["bind"])
     sessions.configure(info={"jd_simulation": True})
+    load_candidates(sessions)
     scheduler = app.state.scheduler
     scheduler.operations_agent = None
     scheduler.tasks["competitor_monitor"].enabled = False

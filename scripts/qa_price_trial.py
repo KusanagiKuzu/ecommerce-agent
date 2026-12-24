@@ -1,4 +1,5 @@
 """仅在一次性本机 PostgreSQL 副本通过 Chrome 演练模拟批准，绝不接管常驻站。"""
+import argparse
 import os
 import secrets
 from datetime import date, timedelta
@@ -9,7 +10,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser):
+def run(url, browser, market):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -24,7 +25,7 @@ def run(url, browser):
     sessions = app.state.sessions
     sessions.configure(info={"jd_simulation": True})
     metadata.create_all(sessions.kw["bind"])
-    origin = date(2026, 12, 22)
+    origin = date(2026, 12, 24 if market else 22)
 
     def close_day(offset):
         day = origin + timedelta(days=offset)
@@ -39,6 +40,12 @@ def run(url, browser):
         open_alerts(sessions, day)
         return end
 
+    from jd_site import load_candidates
+    from app.services.jd_market import candidates
+    if market and load_candidates(sessions) != 3:
+        raise RuntimeError("缺少本机京东历史回执")
+    with sessions() as db:
+        pid = db.scalar(select(candidates.c.product_id).order_by(candidates.c.product_id))
     close_day(0)
     with serve(app) as base:
         page = open_report(browser, base, password, 1366)
@@ -49,10 +56,13 @@ def run(url, browser):
             page.locator('button[aria-label="发送"]').click()
             page.locator(".markdown-body").last.filter(has_text=expected).wait_for()
             page.locator('button[aria-label="发送"]').wait_for()
-            print("PASS", question, expected, flush=True)
+            print("PASS", question.replace(pid, "[商品]") if market else question, expected, flush=True)
 
         send("原因不明，继续查", "-176.0")
         send("分析竞品", "不可比")
+        if market:
+            send("查看京东候选", "结果截断")
+            send(f"确认关注并关联京东商品 {pid} #1", "未发起采集或调价")
         send("确认关联模拟竞品 A #1", "已关联模拟竞品")
         send("提出调价方案", "让利上限")
         if close_day(1) != origin:
@@ -73,14 +83,24 @@ def run(url, browser):
     with serve(restored) as base:
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
-        send("查看调价复盘", "已核实 2026-12-26 恢复 74 元")
+        send("查看调价复盘", f"已核实 {origin + timedelta(days=4)} 恢复 74 元")
+        if market:
+            send("查看已关联竞品", "解除请回复")
+            page.goto(base + "/competitors")
+            with sessions() as db:
+                title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))
+            page.get_by_text(title, exact=True).first.wait_for()
+            print("PASS persisted candidate in watch list")
         page.context.close()
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--market", action="store_true", help="使用本机已保存的京东搜索回执")
+    args = parser.parse_args()
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser)
+            run(url, browser, args.market)
         finally:
             browser.close()

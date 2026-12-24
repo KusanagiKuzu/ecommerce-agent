@@ -11,7 +11,7 @@ from app.db.models import (
 )
 from app.db.session import begin_immediate, dialect_insert
 from app.services.chat_evidence import HIDDEN, ReplayAccess
-from app.services import simulated_prices as prices
+from app.services import jd_market, simulated_prices as prices
 from app.services.simulated_store import CATALOG, STORE, clock, comparison
 
 
@@ -206,7 +206,9 @@ def followup(sessions, context):
                     r"(?:生意|经营|营业)(?:情况|状态|表现)?(?:怎么样|如何|怎样)?[？。?！!]*", text):
         with sessions() as db:
             return recent_report(db, context)
-    command = prices.COMMAND.fullmatch(text)
+    change = jd_market.WRITE.fullmatch(text)
+    market = change or jd_market.READ.fullmatch(text)
+    command = market or prices.COMMAND.fullmatch(text)
     if not command and not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
         return None
     cid, username = context["conversation_id"], context["user_id"]
@@ -249,6 +251,20 @@ def followup(sessions, context):
             if text.startswith(("批准", "拒绝", "确认关联", "提出")) and (
                     context.get("skill") or username != "admin"):
                 return "仅模拟店管理员本人可在普通对话中处理该决定。"
+            if market or text.rstrip("。？?") in ("分析竞品", "查看竞品"):
+                source = dict(context["plan_sources"][0], ref="query_competitor_watches",
+                              title="京东历史候选与关注", evidence_tool="query_competitor_watches")
+                if not access.check_sources(cid, [source]):
+                    return "当前没有关注商品读取权限，未修改。可继续查访客与转化。"
+                context["plan_sources"].append(source)
+                if change:
+                    if username != "admin" or context.get("skill"):
+                        return "请由模拟店管理员本人处理关联。"
+                    return jd_market.change(db, case, day, change, source)
+                report = jd_market.report(db, case, source, only_linked=text.startswith("查看已关联"))
+                if market:
+                    return report
+                return report + "\n\n" + prices.handle(db, case, text, day)
             return prices.handle(db, case, text, day)
         update = progress(db, case, day)
         if re.search(r"有新进展吗|掉单有好转吗|恢复了吗", text):

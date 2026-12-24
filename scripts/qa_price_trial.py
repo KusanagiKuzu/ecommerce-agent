@@ -12,7 +12,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market, gap, recover):
+def run(url, browser, market, gap, recover, campaign, conflict):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -59,14 +59,21 @@ def run(url, browser, market, gap, recover):
         if tab.evaluate("document.documentElement.scrollWidth > innerWidth"):
             raise RuntimeError("任务中心横向溢出")
         if "待批准" in expected:
-            panel.get_by_role("link", name="批准 73 元草稿").click()
+            panel.get_by_role("link", name="批准 " + (campaign or "73 元") + "草稿").click()
             box = tab.locator("textarea[aria-label]").first
             box.wait_for()
-            if box.input_value() != "批准模拟调价 #1 v2" or close_day(1) != origin:
+            if box.input_value() != "批准模拟" + (campaign or "调价") + " #1 v2" or close_day(1) != origin:
                 raise RuntimeError("确认草稿错误或被自动发送")
         else:
             panel.get_by_role("link", name="继续调查").first.click()
         tab.locator(".markdown-body").filter(has_text="已建立掉单调查").first.wait_for(timeout=10000)
+        if "待批准" in expected:
+            tab.locator('button[aria-label="发送"]').click()
+            tab.locator(".markdown-body").last.filter(has_text="尚未执行").filter(
+                has_text="记录时间（北京时间）").wait_for(timeout=20000)
+            with sessions() as db:
+                if read(db, 1)["status"] != "已批准":
+                    raise RuntimeError("未保存确认后的审批")
         tab.close()
         print("PASS center", expected, flush=True)
 
@@ -112,13 +119,21 @@ def run(url, browser, market, gap, recover):
         send("提出调价方案", "让利上限")
         if close_day(1) != origin:
             raise RuntimeError("待批准仍推进了日期")
-        if market:
-            send("修订模拟调价 #1 v1 为73元", "74 → 73")
+        if campaign:
+            send("拒绝第1版72元的模拟试价", "已拒绝")
+            send(f"提出模拟{campaign}方案", "不叠加")
+            send("批准模拟调价 #1 v2", "不匹配")
+            center(f"当前 v2 · {campaign} · 待批准")
+        elif market:
+            send("请把第1版调价方案改成73元", "74 → 73")
             send("批准模拟调价 #1 v1", "不匹配")
             if close_day(1) != origin:
                 raise RuntimeError("旧版本错误解除暂停")
             center("当前 v2 · 74 → 73 元 · 待批准")
-            send("批准模拟调价 #1 v2", "尚未执行")
+            send("我同意第2版73元的模拟调价", "尚未执行")
+            with sessions() as db:
+                if sum(e["status"] == "已批准" for e in read(db, 1)["history"]) != 1:
+                    raise RuntimeError("重复批准产生了额外的执行记录")
         else:
             send("批准模拟调价 #1 v1", "尚未执行")
         page.context.close()
@@ -126,6 +141,27 @@ def run(url, browser, market, gap, recover):
     restored = create_app()
     sessions = restored.state.sessions
     sessions.configure(info={"jd_simulation": True})
+    if campaign or conflict:
+        close_day(1)
+        if conflict:
+            with sessions.begin() as db:
+                db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=origin + timedelta(days=1))).orders += 1
+        close_day(2)
+        with serve(restored) as base:
+            page = open_report(browser, base, password, 390)
+            if conflict:
+                center("冲突")
+                send("核对结算差异", "第1次")
+                send("确认复核 #1 v1 第1次", "未重启试价")
+                center("已复核")
+            else:
+                center("观察中")
+                close_day(3)
+                close_day(4)
+                center("已到期")
+                send("查看经营复盘", "已停止发券" if campaign == "商家券" else "已恢复模拟日预算")
+            page.context.close()
+        return
     if gap or recover:
         from unittest.mock import patch
         from app.services.simulated_store import daily
@@ -261,10 +297,14 @@ if __name__ == "__main__":
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument("--recover", action="store_true", help="验证模拟正向补报与恢复")
     scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
+    scenarios.add_argument("--campaign", choices=("商家券", "广告预算"))
+    scenarios.add_argument("--conflict", action="store_true", help="验证结算修订后的人工复核")
     args = parser.parse_args()
+    if args.market and (args.campaign or args.conflict):
+        parser.error("单项实验和冲突用例只使用独立模拟场景")
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market, args.gap, args.recover)
+            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict)
         finally:
             browser.close()

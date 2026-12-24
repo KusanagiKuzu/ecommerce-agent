@@ -11,7 +11,7 @@ from app.db.models import (
 )
 from app.db.session import begin_immediate, dialect_insert
 from app.services.chat_evidence import HIDDEN, ReplayAccess
-from app.services import jd_market, simulated_prices as prices
+from app.services import jd_market, jd_monitor, simulated_prices as prices
 from app.services.simulated_store import CATALOG, STORE, clock, comparison
 
 
@@ -42,6 +42,29 @@ def progress(db, case, day):
             f"当日访客 {current['visitors']}，转化率 {rate}。单日变化不足以判断是否恢复。" + receipt)
 
 
+def market_source(evidence):
+    return dict(evidence[0], ref="query_competitor_watches", title="京东历史候选与关注",
+                evidence_tool="query_competitor_watches")
+
+
+def report_market(db, session, case, day, evidence, access):
+    meta = session.metadata_json or {}
+    source = market_source(evidence)
+    if not access.check_sources(session.id, [source]):
+        return
+    report, versions = jd_monitor.monitor(db, case, day, source)
+    seen = meta.get("market_progress", {})
+    key = str(case.id)
+    if not versions or seen.get(key) == versions:
+        return
+    if not access.check_sources(session.id, [source]):
+        return
+    session.metadata_json = {**meta, "market_progress": {**seen, key: versions}}
+    session.updated_at = utc_now()
+    db.add(ConversationMessage(conversation_id=session.id, role="assistant", content=report,
+                               sources=[*evidence, source]))
+
+
 def report_progress(db, owner, day):
     cases = db.scalars(select(Investigation).filter_by(
         store=STORE, platform="jd", owner=owner.username, alert_type="orders_drop").where(
@@ -55,11 +78,12 @@ def report_progress(db, owner, day):
             | (ConversationSession.metadata_json["order_case_id"].as_integer() == case.id)
         ).with_for_update()).all()
         for session in sessions:
+            if not access.check_sources(session.id, evidence):
+                continue
+            report_market(db, session, case, day, evidence, access)
             meta = session.metadata_json or {}
             seen = meta.get("order_progress", {})
             if seen.get(str(case.id), "") >= day.isoformat():
-                continue
-            if not access.check_sources(session.id, evidence):
                 continue
             session.metadata_json = {**meta, "order_progress": {**seen, str(case.id): day.isoformat()}}
             session.updated_at = utc_now()
@@ -252,8 +276,7 @@ def followup(sessions, context):
                     context.get("skill") or username != "admin"):
                 return "仅模拟店管理员本人可在普通对话中处理该决定。"
             if market or text.rstrip("。？?") in ("分析竞品", "查看竞品"):
-                source = dict(context["plan_sources"][0], ref="query_competitor_watches",
-                              title="京东历史候选与关注", evidence_tool="query_competitor_watches")
+                source = market_source(context["plan_sources"])
                 if not access.check_sources(cid, [source]):
                     return "当前没有关注商品读取权限，未修改。可继续查访客与转化。"
                 context["plan_sources"].append(source)
@@ -261,6 +284,8 @@ def followup(sessions, context):
                     if username != "admin" or context.get("skill"):
                         return "请由模拟店管理员本人处理关联。"
                     return jd_market.change(db, case, day, change, source)
+                if text.startswith(("查看竞品复盘", "竞品价格有变化吗")):
+                    return jd_monitor.monitor(db, case, day, source)[0]
                 report = jd_market.report(db, case, source, only_linked=text.startswith("查看已关联"))
                 if market:
                     return report

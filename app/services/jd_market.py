@@ -19,7 +19,21 @@ links = Table("jd_watch_links", metadata,
     Column("watch_id", Integer, nullable=False), Column("case_id", Integer, nullable=False),
     Column("confirmed", Date, nullable=False))
 
-READ = re.compile(r"(?:查看京东候选|查看已关联竞品)(?: #[0-9]{1,9})?[。?？]?")
+attempts = Table("jd_detail_attempts", metadata,
+    Column("product_id", String(100), primary_key=True), Column("checked", Date, nullable=False),
+    Column("reason", String(64), nullable=False))
+
+
+def record_attempt(db, pid, checked, reason):
+    if reason not in ("approval_stale", "collection_failed"):
+        raise ValueError("不支持的京东详情状态")
+    if not db.scalar(select(candidates.c.product_id).filter_by(product_id=pid)):
+        raise ValueError("详情回执未匹配候选")
+    db.execute(dialect_insert(db, attempts).values(
+        product_id=pid, checked=checked, reason=reason).on_conflict_do_nothing())
+
+
+READ = re.compile(r"(?:查看京东候选|查看已关联竞品|查看竞品复盘|竞品价格有变化吗)(?: #[0-9]{1,9})?[。?？]?")
 WRITE = re.compile(r"(确认关注并关联|解除关联)京东商品 ([0-9]{1,32}) #([0-9]{1,9})[。]?")
 
 
@@ -59,10 +73,13 @@ def watch_matches(row, pid):
             and row.store in ("", STORE))
 
 
-def available(db):
+def cutoff_day(db):
     cursor = db.execute(select(clock)).one()
-    cutoff = cursor.through if cursor.mode == "accelerated" else datetime.now(SHANGHAI).date()
-    return select(candidates).where(candidates.c.collected <= cutoff)
+    return cursor.through if cursor.mode == "accelerated" else datetime.now(SHANGHAI).date()
+
+
+def available(db):
+    return select(candidates).where(candidates.c.collected <= cutoff_day(db))
 
 
 def report(db, case, source, *, only_linked=False):
@@ -80,6 +97,11 @@ def report(db, case, source, *, only_linked=False):
             status = f"关注已失效，清理请回复“解除关联京东商品 {pid} #{case.id}”"
         else:
             status = f"未关联，可回复“确认关注并关联京东商品 {pid} #{case.id}”"
+        attempt = db.execute(select(attempts).filter_by(product_id=pid).where(
+            attempts.c.checked <= cutoff_day(db))).first()
+        if attempt:
+            reason = "报价变更，未启动" if attempt.reason == "approval_stale" else "供应商采集失败"
+            status = f"{attempt.checked} 详情{reason}，当次未取得价格和促销。{status}"
         lines.append(f"- {item.title} · {item.collected} 采集，数据截至 {item.through}。{status}。")
     if not lines:
         return "该款暂无关联。" if only_linked else "本机没有已核验的京东候选，未联网。"

@@ -217,3 +217,68 @@ class TrialTests(TestCase):
             for n in (1, 2, 3, 4):
                 row = db.scalar(select(StoreDaily).filter_by(day=self.day + n * DAY, sku=CATALOG[3]))
                 self.assertEqual(row.sales, row.units * (72 if n == 1 else 74))
+
+    def add_snapshot(self, offset, price="68.00", **changes):
+        from app.db.models import Watch, WatchSnapshot
+        from app.services.competitors import local_day_bounds
+        with self.sessions.begin() as db:
+            watch = db.scalar(select(Watch).filter_by(product_id="101"))
+            fields = dict(price=price, title="模拟保温杯 500ml 黑色", price_basis="single_item_cny",
+                          promotion="无活动")
+            fields.update(changes)
+            row = WatchSnapshot(watch_id=watch.id, data=fields, source="simulation",
+                                captured_at=local_day_bounds(self.day + offset * DAY)[0])
+            db.add(row)
+            db.flush()
+            return row.id
+
+    def test_market_daily_review_and_replay(self):
+        from app.services.chat_evidence import ReplayAccess
+        from app.db.models import WatchSnapshot
+        self.seed_market()
+        self.ask("确认关注并关联京东商品 101 #1")
+        self.assertIn("暂无详情快照", self.ask("查看竞品复盘"))
+        self.add_snapshot(0, "75")
+        latest = self.add_snapshot(1)
+        self.assertNotIn("68.00", self.ask("查看竞品复盘"))
+        self.advance(1)
+        for _ in range(2):
+            open_alerts(self.sessions, self.day + DAY)
+        with self.sessions.begin() as db:
+            reports = db.scalars(select(ConversationMessage).where(
+                ConversationMessage.content.contains("竞品复盘（未联网）"))).all()
+            self.assertEqual(len(reports), 2)
+            for row in reports:
+                self.assertIn("变化 -7.00", row.content)
+                self.assertIn("模拟快照", row.content)
+                self.assertIn("不能认定", row.content)
+                self.assertTrue(ReplayAccess(db, "admin").allowed(row))
+        self.advance(2)
+        self.assertIn("当日缺报", self.ask("竞品价格有变化吗？"))
+        with self.sessions.begin() as db:
+            db.execute(delete(WatchSnapshot).filter_by(id=latest))
+            self.assertFalse(ReplayAccess(db, "admin").allowed(reports[0]))
+
+    def test_market_noncomparable_and_backfill(self):
+        self.seed_market()
+        self.ask("确认关注并关联京东商品 101 #1")
+        self.add_snapshot(0)
+        self.advance(1)
+        open_alerts(self.sessions, self.day + DAY)
+        for fields, message in ((dict(price="NaN"), "价格缺失"), (dict(promotion="满两件"), "券门槛"),
+                                (dict(title="保温杯 500ml 白色"), "未匹配"),
+                                (dict(promotion=None), "促销条件未知"),
+                                (dict(price_basis=None), "口径未核实")):
+            self.add_snapshot(1, **fields)
+            answer = self.ask("查看竞品复盘")
+            self.assertIn(message, answer)
+            self.assertNotIn("变化 +", answer)
+        self.add_snapshot(1, "70")
+        for _ in range(2):
+            open_alerts(self.sessions, self.day + DAY)
+        with self.sessions() as db:
+            reports = db.scalars(select(ConversationMessage).where(
+                ConversationMessage.content.contains("变化 +2.00"))).all()
+            self.assertEqual(len(reports), 2)
+        self.ask("解除关联京东商品 101 #1")
+        self.assertIn("暂无有效关联", self.ask("查看竞品复盘"))

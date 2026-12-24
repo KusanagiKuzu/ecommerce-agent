@@ -71,7 +71,45 @@ def load_candidates(sessions):
     if not sessions.kw.get("info", {}).get("jd_simulation"):
         raise RuntimeError("仅允许在隔离模拟库导入历史候选")
     with sessions.begin() as db:
-        return import_receipt(db, json.loads(path.read_text(encoding="utf8")), date(2026, 12, 24))
+        count = import_receipt(db, json.loads(path.read_text(encoding="utf8")), date(2026, 12, 24))
+        load_attempts(db)
+        return count
+
+
+def load_attempts(db):
+    """仅配对这批本机单件请求与终态回执，不恢复网络调用。"""
+    from app.integrations.kleardata import DETAIL_OPERATIONS, terminal_detail_error
+    from app.services.jd_detail import stale_receipt
+    from app.services.jd_market import candidates, record_attempt
+    from app.services.competitors import SHANGHAI
+    from sqlalchemy import select
+
+    def read(name):
+        return json.loads((HOME / name).read_text(encoding="utf8"))
+
+    for stem, color in (("white500", "白色"), ("navy500", "藏蓝色")):
+        if not (HOME / (stem + "-result.json")).exists():
+            continue
+        result = read(stem + "-result.json")
+        original = read("white500-request.json" if stem == "white500" else "navy500.sent")
+        pid = original["input"]["item_id"]
+        title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))
+        if not title or color not in title or original["operation"] != DETAIL_OPERATIONS["jd"]:
+            continue
+        if stem == "white500":
+            quote = read("white500-quote.json")
+            if original["idempotency_key"] != quote["control"]["idempotency_key"]:
+                continue
+            stale_receipt(quote, result)
+            reason = "approval_stale"
+        else:
+            if (not terminal_detail_error(result) or result["progress"].get("result_items") != 0
+                    or len(result["steps"]) != 1 or result["steps"][0].get("reason_code") != "collection_failed"
+                    or result["billing"].get("settled_credits") != 0
+                    or result["billing"].get("reserved_credits") != 0):
+                continue
+            reason = "collection_failed"
+        record_attempt(db, pid, datetime.fromisoformat(result["created_at"]).astimezone(SHANGHAI).date(), reason)
 
 
 def prepare(app):

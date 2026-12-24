@@ -4,7 +4,7 @@ import os
 import secrets
 from datetime import date, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
@@ -17,7 +17,7 @@ def run(url, browser, market):
                       RAG_EMBEDDING_MODEL=" ", HF_HUB_OFFLINE="1", INVESTIGATIONS_ENABLED="1",
                       AD_REPORTS_ENABLED="1", LLM_PROVIDER="missing", DEEPSEEK_API_KEY=" ")
     from app.main import app, create_app
-    from app.db.models import StoreDaily, StoreMembership, User
+    from app.db.models import ConversationMessage, ConversationSession, StoreDaily, StoreMembership, User
     from app.services.daily_analysis import run_daily_analysis
     from app.services.order_investigations import open_alerts
     from app.services.simulated_store import advance, CATALOG, metadata, STORE
@@ -51,17 +51,37 @@ def run(url, browser, market):
         page = open_report(browser, base, password, 1366)
 
         def send(question, expected):
+            with sessions() as db:
+                cid = db.scalars(select(ConversationSession.id).filter_by(title="模拟店经营汇报")).one()
+                stmt = select(func.max(ConversationMessage.id)).filter_by(conversation_id=cid, role="assistant")
+                before = db.scalar(stmt)
             box = page.locator("textarea[aria-label]").first
             box.fill(question)
             page.locator('button[aria-label="发送"]').click()
-            page.locator(".markdown-body").last.filter(has_text=expected).wait_for()
+            for _ in range(150):
+                with sessions() as db:
+                    latest = db.scalar(stmt)
+                    if latest and latest > before:
+                        answer = db.get(ConversationMessage, latest).content
+                        if expected not in answer:
+                            raise RuntimeError(f"新回答未含 {expected}")
+                        break
+                page.wait_for_timeout(100)
+            else:
+                raise RuntimeError(f"未保存包含 {expected} 的新回复")
             page.locator('button[aria-label="发送"]').wait_for()
+            # 等历史 API 完成回读，避免在流式占位符还未替换时发出下一问。
+            last = page.locator(".markdown-body").last
+            last.filter(has_text=expected).filter(has_text="记录时间（北京时间）").wait_for(timeout=20000)
             print("PASS", question.replace(pid, "[商品]") if market else question, expected, flush=True)
 
         send("原因不明，继续查", "-176.0")
         send("分析竞品", "不可比")
         if market:
             send("查看京东候选", "结果截断")
+            body = page.locator(".markdown-body").last.inner_text()
+            if not all(k in body for k in ("报价变更，未启动", "供应商采集失败", "当次未取得价格和促销")):
+                raise RuntimeError("缺少本次京东详情失败回执")
             send(f"确认关注并关联京东商品 {pid} #1", "未发起采集或调价")
         send("确认关联模拟竞品 A #1", "已关联模拟竞品")
         send("提出调价方案", "让利上限")
@@ -90,6 +110,7 @@ def run(url, browser, market):
             raise RuntimeError("调价恢复后历史回执不完整")
         if market:
             send("查看已关联竞品", "解除请回复")
+            send("查看竞品复盘", "暂无详情快照")
             page.goto(base + "/competitors")
             with sessions() as db:
                 title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))

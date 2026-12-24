@@ -425,7 +425,7 @@ def detail_snapshot(payload: dict) -> dict:
         or _nested_dict(value, "shop").get("name")
     )
 
-    return snapshot_data({
+    fields = snapshot_data({
         "title": value.get("title") or product_base.get("title") or value.get("name") or value.get("product_title"),
         "price": price,
         "main_image": main_image,
@@ -438,3 +438,8 @@ def detail_snapshot(payload: dict) -> dict:
         "sku_summary": sku_summary,
         "delivery_from": delivery_from,
     })
+    # 价格字段可能来自最低价或划线价，禁止仅凭数值认定单件价。
+    if (fields.get("price") and value.get("price_basis") == "single_item_cny"
+            and value.get("current_price") == price and not value.get("skus")):
+        fields["price_basis"] = "single_item_cny"
+    return fields

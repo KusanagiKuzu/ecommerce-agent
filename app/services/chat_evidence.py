@@ -84,12 +84,17 @@ class ReplayAccess:
                     return False
                 if "jd_links" in src:
                     from app.services.jd_market import linked, watch_matches
-                    from app.db.models import Watch
+                    from app.db.models import Watch, WatchSnapshot
                     if not self.db.info.get("jd_simulation"):
                         return False
                     valid = {(r.watch_id, r.product_id) for r in linked(self.db, case)}
                     for wid, pid in src["jd_links"]:
                         if (wid, pid) not in valid or not watch_matches(self.db.get(Watch, wid), pid):
+                            return False
+                    for wid, sid in src.get("jd_snapshots", []):
+                        snapshot = self.db.get(WatchSnapshot, sid)
+                        if not snapshot or snapshot.watch_id != wid or not any(
+                                pair[0] == wid for pair in src["jd_links"]):
                             return False
             case_id = src.get("case_id")
             if case_id:

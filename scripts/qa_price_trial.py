@@ -12,7 +12,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market):
+def run(url, browser, market, gap, recover):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -48,6 +48,28 @@ def run(url, browser, market):
         raise RuntimeError("缺少本机京东历史回执")
     with sessions() as db:
         pid = db.scalar(select(candidates.c.product_id).order_by(candidates.c.product_id))
+    def center(expected):
+        tab = browser.new_page(storage_state=page.context.storage_state(), viewport=page.viewport_size)
+        tab.goto(base + "/tasks")
+        panel = tab.get_by_role("region", name="京东模拟店经营调查")
+        panel.locator("summary").filter(has_text=expected).first.wait_for(timeout=10000)
+        if market:
+            panel.locator("summary").filter(has_text="历史 v1 · 74 → 72 元 · 已替代").click()
+            panel.get_by_text("已替代，未执行。", exact=False).first.wait_for(timeout=3000)
+        if tab.evaluate("document.documentElement.scrollWidth > innerWidth"):
+            raise RuntimeError("任务中心横向溢出")
+        if "待批准" in expected:
+            panel.get_by_role("link", name="批准 73 元草稿").click()
+            box = tab.locator("textarea[aria-label]").first
+            box.wait_for()
+            if box.input_value() != "批准模拟调价 #1 v2" or close_day(1) != origin:
+                raise RuntimeError("确认草稿错误或被自动发送")
+        else:
+            panel.get_by_role("link", name="继续调查").first.click()
+        tab.locator(".markdown-body").filter(has_text="已建立掉单调查").first.wait_for(timeout=10000)
+        tab.close()
+        print("PASS center", expected, flush=True)
+
     close_day(0)
     with serve(app) as base:
         page = open_report(browser, base, password, 1366)
@@ -95,6 +117,7 @@ def run(url, browser, market):
             send("批准模拟调价 #1 v1", "不匹配")
             if close_day(1) != origin:
                 raise RuntimeError("旧版本错误解除暂停")
+            center("当前 v2 · 74 → 73 元 · 待批准")
             send("批准模拟调价 #1 v2", "尚未执行")
         else:
             send("批准模拟调价 #1 v1", "尚未执行")
@@ -103,6 +126,44 @@ def run(url, browser, market):
     restored = create_app()
     sessions = restored.state.sessions
     sessions.configure(info={"jd_simulation": True})
+    if gap or recover:
+        from unittest.mock import patch
+        from app.services.simulated_store import daily
+        with patch("app.services.simulated_store.daily", side_effect=lambda d, origin: (
+                r for r in daily(d, origin) if r["sku"] != CATALOG[3])):
+            close_day(1)
+        with serve(restored) as base:
+            page = open_report(browser, base, password, 390)
+            center("缺报暂停")
+            if recover:
+                # 独立的模拟正向场景，补报不改变既有主线的销量或价格。
+                from decimal import Decimal
+                price = 73 if market else 72
+                row = next(r for r in daily(origin + timedelta(days=1), origin) if r["sku"] == CATALOG[3])
+                row.update(orders=140, units=145, refunds=0, refund_amount=0, sales=145 * price,
+                           logistics_fee=140 * 6, product_cost=37 * 145, platform_fee=Decimal("0.05") * 145 * price)
+                with sessions.begin() as db:
+                    db.add(StoreDaily(**row))
+                close_day(2)
+                center("观察中")
+                close_day(3)
+                close_day(4)
+                center("已到期")
+                send("查看调价复盘", "变化 +")
+                with sessions() as db:
+                    trial = read(db, 1)
+                    if not trial.get("restored") or sum("已核实原日补报" in e["receipt"]
+                                                         for e in trial["history"]) != 1:
+                        raise RuntimeError("未正确恢复或重复入账")
+                print("PASS simulated positive scenario after backfill")
+            else:
+                close_day(2)
+                center("已停止")
+                with sessions() as db:
+                    if "超过宽限" not in read(db, 1)["receipt"]:
+                        raise RuntimeError("未在宽限结束后停止")
+            page.context.close()
+        return
     for offset in range(1, 5):
         day = close_day(offset)
         with sessions() as db:
@@ -125,6 +186,7 @@ def run(url, browser, market):
     with serve(restored) as base:
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
+        center("已到期")
         send("查看调价复盘", f"已核实 {origin + timedelta(days=4)} 恢复 74 元")
         send("查看调价记录", "让利上限")
         history = page.locator(".markdown-body").last.inner_text()
@@ -149,14 +211,35 @@ def run(url, browser, market):
             from app.db.models import Watch, ManualCollection
             with sessions.begin() as db:
                 watch = db.scalar(select(Watch).filter_by(product_id=pid))
-                watch.last_error = "模拟采集失败"
-                db.add(ManualCollection(watch_id=watch.id, request_key="qa", blocked=True, connection={}))
+                db.add(ManualCollection(watch_id=watch.id, request_key="qa", blocked=False,
+                                        task_ref="fake-original", connection={}))
             page.goto(base + "/competitors")
             with sessions() as db:
                 title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))
             page.get_by_text(title, exact=True).first.wait_for()
             print("PASS persisted candidate in watch list")
             page.get_by_role("button", name="详情与报告").first.click()
+            from contextlib import nullcontext
+            from unittest.mock import patch, AsyncMock
+            from app.db.models import McpConnection
+            from app.integrations.kleardata import KlearData, McpError
+            provider = KlearData(McpConnection(id=1, transport="streamable_http", revision="test"))
+            provider.client.session = lambda **kw: nullcontext(object())
+            provider.run = AsyncMock(side_effect=AssertionError("不能重新提交"))
+            failed = {"state": "finished", "completion": {"kind": "failed"},
+                      "steps": [{"reason_code": "collection_failed"}]}
+            with patch.dict(os.environ, KLEARDATA_READ_ATTEMPTS="3"), \
+                    patch("app.routes.competitors.market_provider", return_value=provider), \
+                    patch("app.integrations.kleardata._call", new_callable=AsyncMock) as read_task:
+                read_task.side_effect = [McpError("模拟断网", error_code="mcp_http_503"), failed]
+                page.get_by_role("button", name="立即采集").click()
+                page.get_by_role("status").filter(has_text="第 2/3 次").first.wait_for(timeout=8000)
+                page.get_by_text("供应商采集失败", exact=False).first.wait_for(timeout=8000)
+                provider.run.assert_not_awaited()
+                if read_task.await_count != 2 or any(c.args[1] != "task" or
+                        c.args[2]["task_ref"] != "fake-original" for c in read_task.await_args_list):
+                    raise RuntimeError("只允许读取原任务")
+            print("PASS read retry shown and terminal failure stopped")
             page.get_by_role("button", name="接管并暂停采集").click()
             archive = page.get_by_role("button", name="确认已结束并核对账单并归档")
             archive.wait_for()
@@ -175,10 +258,13 @@ def run(url, browser, market):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--market", action="store_true", help="使用本机已保存的京东搜索回执")
+    scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--recover", action="store_true", help="验证模拟正向补报与恢复")
+    scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
     args = parser.parse_args()
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market)
+            run(url, browser, args.market, args.gap, args.recover)
         finally:
             browser.close()

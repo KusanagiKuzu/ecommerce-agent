@@ -58,9 +58,21 @@ def review_settlement(db, case_id, state, text, day):
     if state["status"] != "冲突" or not state.get("disputed"):
         return "暂无需要复核的日报修订。"
     rows, notes = {}, []
-    for key, prior in state["settled"].items():
+    campaign = bool(state.get("action"))
+    for key, prior in state["ledger" if campaign else "settled"].items():
         row = db.scalar(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=state["sku"],
                                                    day=date.fromisoformat(key)).with_for_update())
+        if campaign:
+            try:
+                rows[key] = campaigns.revised_entry(state, row, prior)
+            except ValueError as exc:
+                return f"{key} {exc}，保留冲突，请核对原始账单。"
+            changes = [f"{title}从 {prior[k]} 变为 {rows[key][k]}" for k, title in (
+                ("orders", "订单数"), ("units", "件数"), ("refunds", "退款件数"),
+                ("sales", "成交额"), ("ad_spend", "实际推广费")) if rows[key][k] != prior[k]]
+            if changes:
+                notes.append(f"{key} " + "，".join(changes) + f"。原核销 {prior['redeemed']} 张。")
+            continue
         if (not row or not row.units or row.units < 0 or row.orders is None or row.orders < 0
                 or row.refunds is None or not 0 <= row.refunds <= row.units
                 or row.sales != state["price"] * row.units):
@@ -75,11 +87,18 @@ def review_settlement(db, case_id, state, text, day):
     if text == "核对结算差异":
         if state.get("pending_review") != rows:
             attempt += 1
+        exit_notice = "不重启实验" if campaign else "不重启试价"
         state.update(review_no=attempt, pending_review=rows,
                      receipt=("模拟结算复核。" + ("".join(notes) or "原日报已恢复。")
-                              + f"仅重算已结算日，不重启试价。请核对后回复“确认复核 #{case_id} v{version} 第{attempt}次”。"))
+                              + f"仅重算已结算日，{exit_notice}。请核对后回复“确认复核 #{case_id} v{version} 第{attempt}次”。"))
     elif (text != f"确认复核 #{case_id} v{version} 第{attempt}次" or state.get("pending_review") != rows):
         return "复核版本或日报已变化，未确认。请重新核对结算差异。"
+    elif campaign:
+        try:
+            campaigns.review_totals(state, rows, day)
+        except ValueError as exc:
+            return f"{exc}，未确认，保留冲突。"
+        state.pop("pending_review")
     else:
         orders = sum(r[0] for r in rows.values())
         delta = state["before"] - state["price"]
@@ -90,6 +109,10 @@ def review_settlement(db, case_id, state, text, day):
         state.update(status="已复核", notice_day=str(day), settled=rows, orders=orders, spent=spent, loss=loss,
                      receipt=f"{day} 模拟复核完成，已结算 {len(rows)} 日共 {orders} 单，"
                              f"让利 {spent} 元，同销量毛利损失 {loss} 元。{note}未重启试价，不推断效果。")
+    if state["status"] == "已复核" and state.get("restored"):
+        memory = state.setdefault("experience", {})
+        memory["revision"] = memory.get("revision", 1) + 1
+        memory["needs_review"] = bool(memory.get("note"))
     save(db, case_id, state)
     return summary(state)
 
@@ -266,13 +289,13 @@ def settle_day(db, day, rows):
             save(db, case_id, state)
             continue
         if state.get("action"):
-            if state["status"] not in (*ACTIVE, "已到期") or day < date.fromisoformat(state["effective"]):
+            if state["status"] not in (*ACTIVE, "已到期", "已复核") or day < date.fromisoformat(state["effective"]):
                 continue
-            if not authorized(db, case_id, state, day):
+            if state["status"] in ACTIVE and not authorized(db, case_id, state, day):
                 state.update(status="已停止", receipt="调查状态或权限变化，停止模拟实验。")
             elif changed := changed_campaign_day(db, state):
-                state.update(status="冲突", notice_day=str(day), receipt=f"{changed} 已结算日报变化，停止模拟实验，请核对原始账单。")
-            elif not state.get("restored"):
+                state.update(status="冲突", disputed=changed, notice_day=str(day), receipt=f"{changed} 已结算日报变化，停止模拟实验，请核对原始账单。可回复“核对结算差异”。")
+            elif state["status"] != "已复核" and not state.get("restored"):
                 campaigns.settle(state, day, next((r for r in rows if r["sku"] == state["sku"]), None))
             else:
                 continue
@@ -318,7 +341,9 @@ def changed_campaign_day(db, state):
     for key, expected in state["ledger"].items():
         row = db.scalar(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=state["sku"],
                                                    day=date.fromisoformat(key)))
-        if not row or any(getattr(row, k) != expected[k] for k in ("orders", "units", "refunds", "sales", "ad_spend")):
+        if (not row or any(getattr(row, k) != expected[k] for k in ("orders", "units", "refunds", "sales"))
+                or row.ad_spend != Decimal(str(expected["ad_spend"]))
+                or row.refund_amount != state["before"] * expected["refunds"]):
             return key
     return None
 

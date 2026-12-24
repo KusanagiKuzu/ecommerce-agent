@@ -71,3 +71,36 @@ def settle(state, day, row):
             if complete else "继续观察。")
     state.update(status="已到期" if complete else "观察中", orders=orders, spent=total,
                  receipt=f"{label}，{detail}。累计 {orders} 单，已用 {total}/{state['budget']} 元。{note}")
+
+
+def revised_entry(state, row, original):
+    """用原核销凭据核对更正日报，禁止从成交差额倒推用券张数。"""
+    coupon, ads = state["action"] in (COUPON, BOTH), state["action"] in (ADS, BOTH)
+    if not row or any(x is None or x < 0 for x in (
+            row.orders, row.units, row.refunds, row.sales, row.ad_spend, row.refund_amount)):
+        raise ValueError("原日明细缺失或异常")
+    redeemed = original["redeemed"]
+    if (original["issued"] != (20 if coupon else 0) or not 0 <= redeemed <= original["issued"]
+            or row.refunds > row.units or redeemed > min(row.orders, row.units - row.refunds)
+            or original["discount"] != 3 * redeemed or row.sales != state["before"] * row.units - 3 * redeemed
+            or row.refund_amount != state["before"] * row.refunds):
+        raise ValueError("与原核销张数、标价或退款金额不符")
+    if row.ad_spend > (180 if ads else 300):
+        raise ValueError("实际推广费超过原日预算")
+    spend = row.ad_spend if ads else Decimal(0)
+    return dict(original, orders=row.orders, units=row.units, refunds=row.refunds, sales=int(row.sales),
+                ad_spend=float(row.ad_spend), cost=float(original["discount"] + spend))
+
+
+def review_totals(state, rows, day):
+    coupons = sum(r["discount"] for r in rows.values())
+    ads = (sum(Decimal(str(r["ad_spend"])) for r in rows.values())
+           if state["action"] in (ADS, BOTH) else Decimal(0))
+    if coupons > 180 or ads > 540 or coupons + ads > state["budget"]:
+        raise ValueError("累计超出原分项限额")
+    orders = sum(r["orders"] for r in rows.values())
+    state.update(ledger=rows, orders=orders, coupon_cost=coupons, ads_cost=float(ads),
+                 spent=float(coupons + ads), status="已复核", notice_day=str(day),
+                 receipt=f"{day} 模拟{state['action']}复核完成，已结算 {len(rows)} 日共 {orders} 单。"
+                         f"实验内核销成本 {coupons} 元，推广费 {ads:.2f} 元，共 {coupons + ads:.2f} 元。"
+                         "未重新发券或调整预算，不对单项归因。")

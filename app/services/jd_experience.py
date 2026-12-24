@@ -11,7 +11,7 @@ from app.services import simulated_prices as prices
 
 
 def confirmed(state):
-    return (state.get("status") == "已到期" and state.get("restored")
+    return (state.get("status") in ("已到期", "已复核") and state.get("restored")
             and len(state.get("ledger") or state.get("settled") or {}) == state.get("days"))
 
 
@@ -32,7 +32,7 @@ def current(db, case, state, username):
     action = state.get("action") or f"试价 {state['price']} 元"
     return dict(case_id=case.id, sku=case.sku, store=case.store, version=state["version"],
                 revision=memory.get("revision", 1), note=memory.get("note", ""),
-                updated=memory.get("updated"), action=action, approved=state["approved"],
+                needs_review=memory.get("needs_review", False), updated=memory.get("updated"), action=action, approved=state["approved"],
                 effective=state["effective"], restored=state["restored"], baseline=state["baseline"],
                 orders=state["orders"], spent=state["spent"])
 
@@ -110,7 +110,7 @@ def change(db, username, case_id, version, revision, note):
 
 
 def recall(db, case, context):
-    rows = entries(db, context["user_id"], case.sku)
+    rows = [(item, proof) for item, proof in entries(db, context["user_id"], case.sku) if not item["needs_review"]]
     if not rows:
         return "本店此商品暂无可引用的已完成复盘。"
     lines = [f"{STORE} · {case.sku} · 经营经验（模拟）。仅作历史参考，不自动调整经营策略。"]
@@ -121,4 +121,12 @@ def recall(db, case, context):
                      f"{item['effective']} 生效，{item['restored']} 已退出。前三日 {item['baseline']} 单，"
                      f"观察期 {item['orders']} 单，投入 {item['spent']} 元。不能据此认定因果。"
                      + ("人工复盘意见已更新，可在经营任务中心查看。" if item["note"] else ""))
+    if case.id != rows[0][0]["case_id"]:
+        item = rows[0][0]
+        delta = item["orders"] - item["baseline"]
+        if delta <= 0:
+            tip = "当时订单没有增加，建议先排除缺货、引流和活动差异，再考虑重试。"
+        else:
+            tip = "当时订单增加，但不能排除流量和活动差异，建议先核对可比性，不直接扩大投入。"
+        lines.append(f"上次{item['action']}较提案前三日变化 {delta:+d} 单。{tip}")
     return "\n\n".join(lines)

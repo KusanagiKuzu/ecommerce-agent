@@ -1,18 +1,20 @@
-"""京东模拟店的单项实验。只消费当天生成的模拟日报，不触碰平台。"""
+"""京东模拟店经营实验。只消费当天生成的模拟日报，不触碰平台。"""
 from decimal import Decimal
 
 COUPON = "商家券"
 ADS = "广告预算"
-PROPOSALS = {"提出模拟商家券方案": COUPON, "提出模拟广告预算方案": ADS}
+BOTH = "券与广告组合"
+PROPOSALS = {f"提出模拟{action}方案": action for action in (COUPON, ADS, BOTH)}
 
 
 def propose(state, action, label, key, version):
-    if action == COUPON:
-        terms = "每天发 20 张单件 3 元商家券，每单限一张，退款件不参与。仅按实际核销扣减成交额，到期停发"
-        budget = 180
-    else:
-        terms = "日预算从模拟上限 300 元下调至 180 元，只计实际推广费，到期恢复原预算"
-        budget = 540
+    coupon = "每天发 20 张单件 3 元商家券，每单限一张，退款件不参与。仅按实际核销扣减成交额，到期停发"
+    ads = "日预算从模拟上限 300 元下调至 180 元，只计实际推广费，到期恢复原预算"
+    terms, budget = {
+        COUPON: (coupon, 180),
+        ADS: (ads, 540),
+        BOTH: (coupon + "。" + ads + "。券上限 180 元，推广上限 540 元，不互相挪用，只评估组合效果", 720),
+    }[action]
     state.update(action=action, budget=budget, price=state["before"], ledger={},
                  receipt=f"{label} v{version} · 模拟{action}。保持标价 74 元，{terms}。"
                          f"观察 3 个完整经营日，总上限 {budget} 元。缺报或异常停止，不叠加其他实验。"
@@ -31,31 +33,38 @@ def settle(state, day, row):
         state.update(status="冲突", receipt=label + " 原价、退款或原预算异常，未覆盖，请人工处理。")
         return
     if state["status"] == "已到期":
-        note = "已停止发券" if action == COUPON else "已恢复模拟日预算 300 元"
+        note = {COUPON: "已停止发券", ADS: "已恢复模拟日预算 300 元",
+                BOTH: "已停止发券，已恢复模拟日预算 300 元"}[action]
         state.update(restored=str(day), receipt=state["receipt"] + f" {day} {note}。")
         return
 
     # 模拟核销与投放需求，保持原销量，不预设转化提升。
-    if action == COUPON:
-        redeemed = min(20, row["orders"] // 6, row["units"] - row["refunds"])
-        cost = 3 * redeemed
-        data = dict(issued=20, redeemed=redeemed)
-        detail = f"发券 20 张，核销 {redeemed} 张，商家承担 {cost} 元，已从成交额扣除"
-    else:
-        cost = min(180, row["ad_spend"])
-        data = dict(limit=180)
-        detail = f"日预算 180 元，实际推广费 {cost} 元"
-    total = state.get("spent", 0) + cost
-    if total > state["budget"]:
+    with_coupon, with_ads = action in (COUPON, BOTH), action in (ADS, BOTH)
+    redeemed = min(20, row["orders"] // 6, row["units"] - row["refunds"]) if with_coupon else 0
+    discount = 3 * redeemed
+    spend = min(180, row["ad_spend"]) if with_ads else 0
+    coupons = state.get("coupon_cost", 0) + discount
+    ads = state.get("ads_cost", 0) + spend
+    total = coupons + ads
+    if coupons > 180 or ads > 540 or total > state["budget"]:
         state.update(status="已停止", receipt=label + " 预计超出上限，当日未执行。")
         return
-    if action == COUPON:
-        row["sales"] -= cost
+    details = []
+    if with_coupon:
+        row["sales"] -= discount
         row["platform_fee"] = Decimal("0.05") * (row["sales"] - row["refund_amount"])
-    else:
-        row["ad_spend"] = cost
-    state["ledger"][str(day)] = dict(**data, cost=cost, sales=row["sales"], orders=row["orders"],
-                                    units=row["units"], refunds=row["refunds"], ad_spend=row["ad_spend"])
+        details.append(f"发券 20 张，核销 {redeemed} 张，商家承担 {discount} 元，已从成交额扣除")
+    if with_ads:
+        row["ad_spend"] = spend
+        details.append(f"日预算 180 元，实际推广费 {spend} 元")
+    if action == BOTH:
+        details.append(f"累计商家券 {coupons} 元，推广费 {ads} 元。仅评估组合效果，不对单项归因")
+    detail = "。".join(details)
+    state.update(coupon_cost=coupons, ads_cost=ads)
+    state["ledger"][str(day)] = dict(issued=20 if with_coupon else 0, redeemed=redeemed,
+                                    discount=discount, cost=discount + spend, sales=row["sales"],
+                                    orders=row["orders"], units=row["units"], refunds=row["refunds"],
+                                    ad_spend=row["ad_spend"])
     orders = state.get("orders", 0) + row["orders"]
     complete = len(state["ledger"]) == state["days"]
     note = (f"到期，较提案前三日变化 {orders - state['baseline']:+d} 单，不能单独认定因果。"

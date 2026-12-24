@@ -47,7 +47,7 @@ def trial_tasks(db, username):
             for item in (state, *reversed(state.get("archive", []))):
                 view = {k: item[k] for k in ("version", "price", "before", "days", "status", "budget",
                         "loss_limit", "baseline", "orders", "spent", "loss", "effective", "restored",
-                        "gap", "receipt", "proposed", "disputed", "review_no", "action") if k in item}
+                        "gap", "receipt", "proposed", "disputed", "review_no", "action", "coupon_cost", "ads_cost") if k in item}
                 view["history"] = [event["receipt"] for event in item.get("history", [])]
                 versions.append(view)
         tasks.append(dict(case_id=case.id, sku=case.sku, day=case.date, through=through,

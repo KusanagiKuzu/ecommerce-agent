@@ -468,3 +468,25 @@ class TrialTests(TestCase):
             settle(state, self.day, row)
             self.assertEqual(state["spent"], cost)
             self.assertEqual(row["sales"], 74)
+
+    def test_joint_settlement(self):
+        state, rows = self.campaign("券与广告组合")
+        self.assertEqual(state["ads_cost"], sum(row.ad_spend for row in rows[:3]))
+        self.assertEqual(state["coupon_cost"], sum(row.units * 74 - row.sales for row in rows[:3]))
+        self.assertEqual(state["spent"], state["ads_cost"] + state["coupon_cost"])
+        self.assertIn("仅评估组合效果", state["receipt"])
+        self.assertIn("已停止发券", state["receipt"])
+        self.assertIn("已恢复模拟日预算", state["receipt"])
+
+    def test_joint_limits_are_not_transferable(self):
+        from app.services.simulated_campaigns import settle
+        for bucket, cap in (("coupon_cost", 180), ("ads_cost", 540)):
+            state = dict(action="券与广告组合", version=1, budget=720, before=74, status="已批准",
+                         ledger={}, days=3)
+            state[bucket] = cap
+            row = dict(orders=6, units=6, refunds=0, refund_amount=0, sales=444, ad_spend=220)
+            original = row.copy()
+            settle(state, self.day, row)
+            self.assertEqual(state["status"], "已停止")
+            self.assertEqual(row, original)
+            self.assertFalse(state["ledger"])

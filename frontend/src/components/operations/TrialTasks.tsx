@@ -7,7 +7,8 @@ type Version = {
   version: number; price: number; before: number; days: number; status: string;
   budget: number; loss_limit: number; baseline: number; orders?: number; spent?: number;
   loss?: number; effective?: string; restored?: string; gap?: string;
-  disputed?: string; review_no?: number; action?: "商家券" | "广告预算";
+  disputed?: string; review_no?: number; action?: "商家券" | "广告预算" | "券与广告组合";
+  coupon_cost?: number; ads_cost?: number;
   proposed: string; receipt: string; history: string[];
 };
 type Trial = {
@@ -22,7 +23,8 @@ function TrialActions({ task }: { task: Trial }) {
   const actions: [string, string][] = [];
   const action = current?.action ?? "调价";
   if (task.linked && (!current || current.status === "已拒绝")) {
-    actions.push(["拟定商家券", "提出模拟商家券方案"], ["拟定广告预算", "提出模拟广告预算方案"]);
+    actions.push(["拟定商家券", "提出模拟商家券方案"], ["拟定广告预算", "提出模拟广告预算方案"],
+      ["拟定券与广告组合", "提出模拟券与广告组合方案"]);
   }
   if (!current) {
     if (task.linked) actions.push(["提出调价方案", "提出调价方案"]);
@@ -81,8 +83,10 @@ function TrialCard({ task }: { task: Trial }) {
             <div className="mt-2 space-y-2 border-t border-border-subtle pt-2 text-xs leading-5">
               <p>{v.proposed} 提案 · 观察 {v.days} 日 · 前三日 {v.baseline} 单
                 {v.effective && " · 计划生效 " + v.effective}{v.restored && " · 已恢复 " + v.restored}</p>
-              {v.action ? <p>标价 {v.before} 元 · 总上限 {v.budget} 元 · {v.action === "商家券" ? "只计核销金额，已扣入成交额" : "按实际推广费入账"}</p>
+              {v.action ? <p>标价 {v.before} 元 · 总上限 {v.budget} 元 · {v.action === "商家券" ? "只计核销金额，已扣入成交额"
+                : v.action === "广告预算" ? "按实际推广费入账" : "券与推广费分别记账，仅评估组合效果"}</p>
                 : <p>让利上限 {v.budget} 元 · 同销量毛利损失 {v.loss ?? "未结算"}{v.loss != null && " 元"}，上限 {v.loss_limit} 元</p>}
+              {v.action === "券与广告组合" && <p>核销成本 {v.coupon_cost ?? "—"} / 180 元 · 推广费 {v.ads_cost ?? "—"} / 540 元</p>}
               <ol className="list-decimal space-y-1 pl-4 text-muted-foreground">
                 {v.history.map((event, index) => <li key={index}>{event}</li>)}
                 {v.history.at(-1) !== v.receipt && <li>{v.receipt}</li>}

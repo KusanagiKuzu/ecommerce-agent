@@ -160,6 +160,10 @@ def run(url, browser, market, gap, recover, campaign, conflict):
                 close_day(4)
                 center("已到期")
                 send("查看经营复盘", "已停止发券" if campaign == "商家券" else "已恢复模拟日预算")
+                if campaign == "券与广告组合":
+                    body = page.locator(".markdown-body").last.inner_text()
+                    if not all(term in body for term in ("已停止发券", "仅评估组合效果", "累计商家券 159 元", "推广费 450 元", "609/720 元")):
+                        raise RuntimeError("组合回执缺失")
             page.context.close()
         return
     if gap or recover:
@@ -297,7 +301,7 @@ if __name__ == "__main__":
     scenarios = parser.add_mutually_exclusive_group()
     scenarios.add_argument("--recover", action="store_true", help="验证模拟正向补报与恢复")
     scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
-    scenarios.add_argument("--campaign", choices=("商家券", "广告预算"))
+    scenarios.add_argument("--campaign", choices=("商家券", "广告预算", "券与广告组合"))
     scenarios.add_argument("--conflict", action="store_true", help="验证结算修订后的人工复核")
     args = parser.parse_args()
     if args.market and (args.campaign or args.conflict):

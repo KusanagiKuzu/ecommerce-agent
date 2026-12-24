@@ -442,4 +442,6 @@ def detail_snapshot(payload: dict) -> dict:
     if (fields.get("price") and value.get("price_basis") == "single_item_cny"
             and value.get("current_price") == price and not value.get("skus")):
         fields["price_basis"] = "single_item_cny"
+        if value.get("price_stage") == "before_promotion":
+            fields["price_stage"] = "before_promotion"
     return fields

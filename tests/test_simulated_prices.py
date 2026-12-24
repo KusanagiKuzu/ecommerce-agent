@@ -282,3 +282,22 @@ class TrialTests(TestCase):
             self.assertEqual(len(reports), 2)
         self.ask("解除关联京东商品 101 #1")
         self.assertIn("暂无有效关联", self.ask("查看竞品复盘"))
+
+    def test_promotion_basis_and_eligibility(self):
+        self.seed_market()
+        self.ask("确认关注并关联京东商品 101 #1")
+        self.add_snapshot(0, "80")
+        self.advance(1)
+        for promotion, stage, expected in (
+            ("单件自动满70元减10元", "before_promotion", "变化 -15.00"),
+            ("单件自动满80减10", "before_promotion", "未达到门槛"),
+            ("单件自动满70减10", "unknown", "避免重复扣减"),
+            ("会员满70减10", "before_promotion", "人群限制"),
+            ("领券满70减10", "before_promotion", "领取资格"),
+            ("单件自动满50减60", "before_promotion", "金额异常"),
+        ):
+            self.add_snapshot(1, "75", promotion=promotion, price_stage=stage)
+            answer = self.ask("查看竞品复盘")
+            self.assertIn(expected, answer)
+            if expected not in ("变化 -15.00", "未达到门槛"):
+                self.assertNotIn("，变化 ", answer)

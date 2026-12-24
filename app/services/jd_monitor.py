@@ -10,6 +10,29 @@ from app.services.competitors import local_day_bounds, SHANGHAI
 from app.services.jd_market import candidates, linked, watch_matches, available
 
 
+def promotion_price(price, text):
+    """只计算明确适用于单件的自动满减，不猜领券、叠加、会员或凑单资格。"""
+    if not isinstance(text, str) or not text.strip():
+        return price, "促销条件未知"
+    text = re.sub(r"\s+", "", text)
+    if text == "无活动":
+        return price, ""
+    if re.search(r"会员|新客|新人|首单|专享", text):
+        return price, "会员或人群限制，资格未核实"
+    if re.search(r"券|领取", text):
+        return price, "需核实券门槛和领取资格"
+    if re.search(r"件|跨店|叠加", text) and not text.startswith("单件"):
+        return price, "多件或组合优惠，券门槛及单件价未核实"
+    num = r"([1-9][0-9]{0,7}(?:\.[0-9]{1,2})?)"
+    match = re.fullmatch(r"单件自动满" + num + "元?减" + num + "元?", text)
+    if not match:
+        return price, "有促销或券门槛，单件到手价未核实"
+    threshold, discount = map(Decimal, match.groups())
+    if discount >= threshold:
+        return price, "满减金额异常"
+    return (price - discount if price >= threshold else price), ""
+
+
 def quote(row, sku):
     """区分展示价和可比价。仅明确标明规格、单件口径和无活动时比较。"""
     data = row.data
@@ -26,13 +49,14 @@ def quote(row, sku):
     if (sizes != [capacity[:-2]] or colors != [color] or data.get("sku_summary")
             or "保温杯" not in title):
         return price, "容量、颜色或款式未匹配"
-    if not data.get("promotion"):
-        return price, "促销条件未知"
-    if data["promotion"] != "无活动":
-        return price, "有促销或券门槛，单件到手价未核实"
+    net, reason = promotion_price(price, data.get("promotion"))
+    if reason:
+        return price, reason
     if row.source not in ("simulation", "mcp") or data.get("price_basis") != "single_item_cny":
         return price, "单件人民币价格口径未核实"
-    return price, ""
+    if data.get("promotion") != "无活动" and data.get("price_stage") != "before_promotion":
+        return price, "未确认是优惠前标价，避免重复扣减"
+    return net, ""
 
 
 def snapshot_day(row):
@@ -42,9 +66,12 @@ def snapshot_day(row):
 def describe(case, day, current, previous):
     when = snapshot_day(current)
     price, blocker = quote(current, case.sku)
-    amount = f"展示价 {price:.2f} 元" if price else "价格未取得"
+    amount = f"展示价 {Decimal(str(current.data['price'])):.2f} 元" if price else "价格未取得"
     promo = current.data.get("promotion")
     condition = "促销未知" if not promo else "无活动" if promo == "无活动" else "有促销信息，条件待核"
+    if not blocker and promo != "无活动":
+        label = "达到门槛" if price < Decimal(str(current.data["price"])) else "未达到门槛"
+        condition = f"单件自动满减{label}，按规则估算 {price:.2f} 元"
     origin = "模拟快照" if current.source == "simulation" else "本地关注快照"
     prefix = f"{origin} {when}，{amount}，{condition}。"
     if when != day:
@@ -56,7 +83,7 @@ def describe(case, day, current, previous):
     prior, prior_blocker = quote(previous, case.sku)
     if prior_blocker or current.source != previous.source:
         return prefix + "前一日规格、来源或活动口径不可比。"
-    return (prefix + f"同一商品前一日 {prior:.2f} 元，变化 {price - prior:+.2f} 元。"
+    return (prefix + f"同一商品前一日单件估算 {prior:.2f} 元，变化 {price - prior:+.2f} 元。"
             "仅反映关联商品的价格变化，不能认定为掉单原因。")
 
 

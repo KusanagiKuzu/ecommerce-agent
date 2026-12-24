@@ -12,7 +12,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
+def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, dialogue=None):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -24,6 +24,9 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
     from app.services.order_investigations import open_alerts
     from app.services.simulated_store import advance, CATALOG, metadata, STORE
     from app.services.simulated_prices import read
+    if dialogue:
+        from qa_jd_dialogue import QUESTIONS
+        app = create_app(llm=dialogue)
     sessions = app.state.sessions
     sessions.configure(info={"jd_simulation": True})
     metadata.create_all(sessions.kw["bind"])
@@ -89,7 +92,7 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
             box = page.locator("textarea[aria-label]").first
             box.fill(question)
             page.locator('button[aria-label="发送"]').click()
-            for _ in range(150):
+            for _ in range(950 if dialogue else 150):
                 with sessions() as db:
                     latest = db.scalar(stmt)
                     if latest and latest > before:
@@ -107,16 +110,30 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
             last.filter(has_text=expected).filter(has_text="记录时间（北京时间）").wait_for(timeout=20000)
             print("PASS", question.replace(pid, "[商品]") if market else question, expected, flush=True)
 
-        send("原因不明，继续查", "-176.0")
-        send("分析竞品", "不可比")
+        if dialogue:
+            send("最近三天生意怎么样？", "变化最大的商品")
+            send(QUESTIONS[0], "转化率变化")
+            send(QUESTIONS[1], "不能据此认定竞品导致掉单")
+            if dialogue.transport.calls != 2:
+                raise RuntimeError("多轮模型调用计数异常")
+        else:
+            send("原因不明，继续查", "-176.0")
+            send("分析竞品", "不可比")
         if market:
-            send("查看京东候选", "结果截断")
+            if not dialogue:
+                send("查看京东候选", "结果截断")
             body = page.locator(".markdown-body").last.inner_text()
             if not all(k in body for k in ("报价变更，未启动", "供应商采集失败", "当次未取得价格和促销")):
                 raise RuntimeError("缺少本次京东详情失败回执")
-            send(f"确认关注并关联京东商品 {pid} #1", "未发起采集或调价")
-        send("确认关联模拟竞品 A #1", "已关联模拟竞品")
-        send("提出调价方案", "让利上限")
+            if not dialogue:
+                send(f"确认关注并关联京东商品 {pid} #1", "未发起采集或调价")
+        if dialogue:
+            send("那接下来应该怎么办？", "维持原价")
+            send("用模拟竞品A做对照", "已关联模拟竞品")
+            send("拟一份模拟试价方案", "让利上限")
+        else:
+            send("确认关联模拟竞品 A #1", "已关联模拟竞品")
+            send("提出调价方案", "让利上限")
         if close_day(1) != origin:
             raise RuntimeError("待批准仍推进了日期")
         if campaign:
@@ -126,7 +143,7 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
             center(f"当前 v2 · {campaign} · 待批准")
         elif market:
             send("请把第1版调价方案改成73元", "74 → 73")
-            send("批准模拟调价 #1 v1", "不匹配")
+            send("同意第1版72元的模拟试价" if dialogue else "批准模拟调价 #1 v1", "不匹配")
             if close_day(1) != origin:
                 raise RuntimeError("旧版本错误解除暂停")
             center("当前 v2 · 74 → 73 元 · 待批准")
@@ -145,14 +162,21 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
         close_day(1)
         if conflict:
             with sessions.begin() as db:
-                db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=origin + timedelta(days=1))).orders += 1
+                first = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=origin + timedelta(days=1)))
+                if campaign:
+                    first.ad_spend -= 2
+                else:
+                    first.orders += 1
         close_day(2)
         with serve(restored) as base:
             page = open_report(browser, base, password, 390)
             if conflict:
                 center("冲突")
                 send("核对结算差异", "第1次")
-                send("确认复核 #1 v1 第1次", "未重启试价")
+                if campaign:
+                    send("确认复核 #1 v2 第1次", "未重新发券或调整预算")
+                else:
+                    send("确认复核 #1 v1 第1次", "未重启试价")
                 center("已复核")
             else:
                 center("观察中")
@@ -164,6 +188,34 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
                     body = page.locator(".markdown-body").last.inner_text()
                     if not all(term in body for term in ("已停止发券", "仅评估组合效果", "累计商家券 159 元", "推广费 450 元", "609/720 元")):
                         raise RuntimeError("组合回执缺失")
+                    memory = browser.new_page(storage_state=page.context.storage_state(), viewport=page.viewport_size)
+                    memory.goto(base + "/tasks")
+                    region = memory.get_by_role("region", name="经营经验", exact=True)
+                    region.get_by_role("button", name="纠正经验").click()
+                    region.get_by_label("复盘意见").fill("需核实推广费")
+                    region.get_by_role("button", name="保存意见").click()
+                    region.locator("p").filter(has_text="需核实推广费").wait_for(timeout=6000)
+                    with sessions.begin() as db:
+                        first = db.scalar(select(StoreDaily).filter_by(
+                            sku=CATALOG[3], day=origin + timedelta(days=1)))
+                        first.ad_spend -= 2
+                    close_day(5)
+                    center("冲突")
+                    send("核对结算差异", "实际推广费")
+                    send("确认复核 #1 v2 第1次", "607.00")
+                    with sessions() as db:
+                        if not read(db, 1).get("experience", {}).get("needs_review"):
+                            raise RuntimeError("修订前的复盘未标记为待审核")
+                    send("查看经营经验", "暂无可引用")
+                    memory.reload()
+                    region.get_by_text("旧意见暂停引用", exact=False).wait_for(timeout=6000)
+                    region.get_by_role("button", name="复核意见").click()
+                    region.get_by_label("复盘意见").fill("已按修订后的推广费复核")
+                    region.get_by_role("button", name="保存意见").click()
+                    region.locator("p").filter(has_text="已按修订后的推广费复核").wait_for(timeout=6000)
+                    send("查看经营经验", "607")
+                    memory.close()
+                    print("PASS corrected campaign and revalidated memory", flush=True)
             page.context.close()
         return
     if gap or recover:
@@ -228,6 +280,12 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None):
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
         center("已到期")
+        if dialogue:
+            send("这次试价到底有没有效果？", "自家试价时间不能说明竞品何时调价")
+            send("这款以前试过什么？", "试价 73 元")
+            page.context.close()
+            print("PASS dialogue without typed investigation IDs", flush=True)
+            return
         send("查看调价复盘", f"已核实 {origin + timedelta(days=4)} 恢复 74 元")
         send("查看调价记录", "让利上限")
         history = page.locator(".markdown-body").last.inner_text()
@@ -324,7 +382,17 @@ if __name__ == "__main__":
     scenarios.add_argument("--campaign", choices=("商家券", "广告预算", "券与广告组合"))
     scenarios.add_argument("--conflict", action="store_true", help="验证结算修订后的人工复核")
     scenarios.add_argument("--evidence", choices=("offline", "replay", "live"), help="本机 MCP 离线验证或已授权单次联测")
+    scenarios.add_argument("--dialogue", choices=("offline", "once"))
+    scenarios.add_argument("--campaign-conflict", action="store_true")
     args = parser.parse_args()
+    dialogue = None
+    if args.dialogue:
+        if not args.market:
+            parser.error("自然对话需要 --market 本地候选")
+        from qa_jd_dialogue import client
+        dialogue = client(args.dialogue == "once")
+    if args.campaign_conflict:
+        args.campaign, args.conflict = "券与广告组合", True
     evidence = None
     if args.evidence:
         if not args.market:
@@ -340,6 +408,6 @@ if __name__ == "__main__":
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence)
+            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence, dialogue)
         finally:
             browser.close()

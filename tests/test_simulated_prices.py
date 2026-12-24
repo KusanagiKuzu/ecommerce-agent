@@ -563,8 +563,106 @@ class TrialTests(TestCase):
             self.assertEqual(len(rows), 2)
             alert, reminder = rows
             self.assertIn("商家券", ReplayAccess(db, "admin").content(reminder))
+            self.assertIn("不直接扩大投入", ReplayAccess(db, "admin").content(reminder))
             self.assertIsNone(read(db, case.id))
             db.rollback()
             change(db, "admin", 1, 2, 1, None)
             self.assertEqual(ReplayAccess(db, "admin").content(reminder), HIDDEN)
             self.assertIn("已建立掉单调查", ReplayAccess(db, "admin").content(alert))
+
+    def test_read_only_dialogue_and_scoped_advice(self):
+        self.assertIn("转化率变化", self.ask("订单怎么少了这么多？"))
+        self.assertIn("日内断货", self.ask("会不会是没货了？"))
+        self.assertIn("未新采集", self.ask("是不是同行打折了？"))
+        self.assertIn("维持原价", self.ask("那接下来怎么办？"))
+        with self.sessions() as db:
+            self.assertIsNone(read(db, 1))
+        self.assertIn("已关联", self.ask("用模拟竞品A做对照"))
+        self.assertIn("让利上限", self.ask("拟一份模拟试价方案"))
+        self.assertIn("尚未执行", self.ask("按你说的"))
+        self.assertIn("未变更", self.ask("同意第1版72元模拟试价？"))
+        with self.sessions() as db:
+            self.assertEqual(read(db, 1)["status"], "待批准")
+
+    def test_model_routes_only_read_only_topics(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from app.services.jd_dialogue import route
+        self.ask("访客是不是变少了")
+        context = dict(conversation_id=self.cid, user_id="admin", message="隔壁是不是更划算？")
+        client = SimpleNamespace(api_key="test", complete=Mock(return_value={"content": '{"topic":"market"}'}))
+        direction = asyncio.run(route(self.sessions, context, client))
+        self.assertEqual(direction, (1, "market"))
+        self.assertIn("diagnosis", str(client.complete.call_args))
+        self.assertEqual(asyncio.run(route(self.sessions, context, None)), (1, "market"))
+        self.assertIn("未新采集", followup(self.sessions, context, direction=direction))
+        self.assertIn("不明确", followup(self.sessions, context, direction=(9, "market")))
+        client.complete.return_value = {"content": '{"topic":"批准模拟调价 #1 v1"}'}
+        self.assertIsNone(asyncio.run(route(self.sessions, context, client)))
+        with self.sessions.begin() as db:
+            self.assertIsNone(read(db, 1))
+            db.execute(delete(StoreMembership))
+        self.assertIsNone(asyncio.run(route(self.sessions, context, client)))
+        self.assertEqual(client.complete.call_count, 2)
+
+    def test_campaign_revision_and_stale_confirmation(self):
+        from decimal import Decimal
+        self.campaign("券与广告组合")
+
+        def revise(amount):
+            with self.sessions.begin() as db:
+                row = db.scalar(select(StoreDaily).filter_by(day=self.day + 2 * DAY, sku=CATALOG[3]))
+                row.ad_spend = Decimal(amount)
+
+        revise("91.10")
+        self.advance(5)
+        self.assertIn("第1次", self.ask("核对结算差异"))
+        revise("92.35")
+        self.assertIn("未确认", self.ask("确认复核 #1 v2 第1次"))
+        self.assertIn("第2次", self.ask("核对结算差异"))
+        self.assertIn("611.35", self.ask("确认复核 #1 v2 第2次"))
+        self.advance(6)
+        with self.sessions() as db:
+            state = read(db, 1)
+            self.assertEqual(state["status"], "已复核")
+            self.assertEqual(state["coupon_cost"], 159)
+            self.assertEqual(state["ads_cost"], 452.35)
+            self.assertEqual(len(state["ledger"]), 3)
+        revise("181")
+        self.advance(7)
+        self.assertIn("超过原日预算", self.ask("核对结算差异"))
+
+    def test_coupon_revision_cannot_invent_redemptions(self):
+        self.campaign("商家券")
+        with self.sessions.begin() as db:
+            db.scalar(select(StoreDaily).filter_by(day=self.day + DAY, sku=CATALOG[3])).sales -= 3
+        self.advance(5)
+        self.assertIn("原核销", self.ask("核对结算差异"))
+        with self.sessions() as db:
+            self.assertEqual(read(db, 1)["status"], "冲突")
+
+    def test_revised_campaign_requires_fresh_memory_consent(self):
+        from app.services.jd_experience import entries, change
+        from app.services.chat_evidence import ReplayAccess
+        self.campaign("券与广告组合")
+        with self.sessions() as db:
+            change(db, "admin", 1, 2, 1, "旧的判断")
+        context = dict(conversation_id=self.cid, user_id="admin", message="查看经营经验")
+        self.assertIn("609", followup(self.sessions, context))
+        with self.sessions.begin() as db:
+            db.scalar(select(StoreDaily).filter_by(day=self.day + DAY, sku=CATALOG[3])).ad_spend -= 2
+        self.advance(5)
+        self.ask("核对结算差异")
+        self.assertIn("607.00", self.ask("确认复核 #1 v2 第1次"))
+        self.assertIn("暂无可引用", self.ask("查看经营经验"))
+        with self.sessions() as db:
+            item = entries(db, "admin")[0][0]
+            self.assertTrue(item["needs_review"])
+            self.assertEqual(item["revision"], 3)
+            self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, context["plan_sources"]))
+            db.rollback()
+            change(db, "admin", 1, 2, 3, "已按新账单核实")
+        self.assertIn("607", self.ask("查看经营经验"))
+        with self.sessions() as db:
+            self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, context["plan_sources"]))

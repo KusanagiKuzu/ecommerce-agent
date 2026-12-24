@@ -391,7 +391,7 @@ class McpClient:
         return CheckedSession(session, self.permission_connection, timer) if permission_context.get() else session
 
     @asynccontextmanager
-    async def session(self, timeout: float | None = None):
+    async def session(self, timeout: float | None = None, *, handshake_retries=HANDSHAKE_RETRY_LIMIT):
         default_session_timeout = get_mcp_session_timeout()
         if timeout is None:
             session_timeout = default_session_timeout
@@ -431,7 +431,7 @@ class McpClient:
                 return
 
             async with asyncio.timeout(session_timeout) as timer:
-                for attempt in range(HANDSHAKE_RETRY_LIMIT + 1):
+                for attempt in range(handshake_retries + 1):
                     try:
                         if self.transport == "sse":
                             transport = sse_client(
@@ -476,7 +476,7 @@ class McpClient:
                             raise
                         if (
                             state["yielded"]
-                            or attempt >= HANDSHAKE_RETRY_LIMIT
+                            or attempt >= handshake_retries
                             or not _is_retryable_handshake_error(exc)
                         ):
                             raise

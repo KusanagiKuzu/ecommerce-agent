@@ -9,6 +9,7 @@ export interface WatchItem {
   product_id: string;
   active: boolean;
   last_error: string | null;
+  read_progress?: string | null;
   review_id?: number | null;
 }
 

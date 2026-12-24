@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Mapping
 from datetime import date
 import hashlib
@@ -430,6 +431,8 @@ async def run_detail_with_escalation(
             except Exception as exc:
                 if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout", *_CREDIT_EXHAUSTED_CODES}:
                     raise
+                if single_query:
+                    raise
                 last_exc = exc
                 logger.warning(
                     "单品详情 %s/%s (%s) 连接 id=%s 异常（%s），自动顺延下一连接",
@@ -491,7 +494,45 @@ _MARKET_RUN_CAPABILITY_CACHE: dict[tuple, tuple[float, bool]] = {}
 _MARKET_RUN_CAPABILITY_TTL = 600.0
 
 
+def task_read_attempts():
+    try:
+        return max(1, min(5, int(os.getenv("KLEARDATA_READ_ATTEMPTS", "3"))))
+    except ValueError:
+        return 3
+
+
+def transient_read_error(exc):
+    if exc.error_code in {"mcp_connect_timeout", "mcp_read_timeout", "mcp_http_502",
+                          "mcp_http_503", "mcp_http_504", "mcp_http_500", "mcp_http_408"}:
+        return True
+    detail = exc.diagnostic if isinstance(exc.diagnostic, dict) else {}
+    return exc.error_code == "mcp_connection_error" and bool(
+        {"ReadError", "WriteError", "RemoteProtocolError"} & set(detail.get("exception_types", [])))
+
+
 class KlearData:
+    on_read_retry = None
+    before_task_read = None
+
+    async def _read_task(self, read, value):
+        # 仅重连原任务。禁用内层握手重试，避免两层次数相乘。
+        limit = task_read_attempts()
+        for attempt in range(1, limit + 1):
+            try:
+                async with self.client.session(handshake_retries=0) as session:
+                    return await read(session, value)
+            except McpError as exc:
+                if not transient_read_error(exc):
+                    raise
+                if attempt == limit:
+                    raise McpError(f"KlearData 原任务已尝试读取 {limit} 次，仍无法连接，未重新提交。",
+                                   error_code=exc.error_code, diagnostic=exc.diagnostic, stage=exc.stage) from exc
+                message = f"KlearData 连接暂时中断，正在尝试读取原任务（第 {attempt + 1}/{limit} 次），不会重新提交。"
+                logger.info(message)
+                if self.on_read_retry:
+                    self.on_read_retry(message)
+                await asyncio.sleep(2 ** (attempt - 1))
+
     def __init__(self, connection):
         self.client = McpClient(connection)
         self.client.headers.setdefault("Accept-Language", "zh-CN")
@@ -566,8 +607,10 @@ class KlearData:
             return await _call(session, "run", payload)
 
     async def task_status(self, task_ref):
-        async with self.client.session() as session:
-            return await _call(session, "task", {"task_ref": task_ref, "view": "status", "task_query": TASK_QUERY})
+        return await self._read_task(self._status, task_ref)
+
+    async def _status(self, session, task_ref):
+        return await _call(session, "task", {"task_ref": task_ref, "view": "status", "task_query": TASK_QUERY})
 
     async def find_approval(self, operation, key):
         args = {"view": "status", "task_query": TASK_QUERY}
@@ -591,33 +634,42 @@ class KlearData:
         ref = saved.get("task_ref")
         if not ref:
             return saved
+        if self.before_task_read:
+            self.before_task_read(ref)
+        return await self._read_task(self._refresh, saved)
+
+    async def _refresh(self, session, saved):
+        ref = saved["task_ref"]
         args = {"task_ref": ref, "task_query": TASK_QUERY}
-        async with self.client.session() as session:
-            state = await _call(session, "task", {**args, "view": "status"})
-            if state.get("error"):
-                return {**saved, "read_error": state["error"]}
-            result = {**saved, **state, "task_ref": ref}
-            result.pop("read_error", None)
-            if state.get("state") not in {"finished", "cancelled"}:
-                return result
-            if not (state.get("progress") or {}).get("result_items") and (
-                state.get("completion") or {}
-            ).get("kind") == "failed":
-                return result
-            pages, cursor, seen = [], None, set()
-            for _ in range(200):
-                query = {**args, "view": "results"}
-                if cursor:
-                    query["result_ref"] = cursor
-                page = await _call(session, "task", query)
-                if page.get("error"):
-                    return {**result, "read_error": page["error"], "result_pages": pages}
-                pages.append(page)
-                cursor = page.get("next_result_ref")
-                if not cursor or cursor in seen:
-                    break
-                seen.add(cursor)
-            return {**result, "result_pages": pages, "result_truncated": bool(cursor)}
+        state = await _call(session, "task", {**args, "view": "status"})
+        if state.get("task_ref") not in (None, ref):
+            raise ProviderError("原任务编号不匹配，已停止读取")
+        if state.get("error"):
+            return {**saved, "read_error": state["error"]}
+        result = {**saved, **state, "task_ref": ref}
+        result.pop("read_error", None)
+        if state.get("state") not in {"finished", "cancelled"}:
+            return result
+        if not (state.get("progress") or {}).get("result_items") and (
+            state.get("completion") or {}
+        ).get("kind") == "failed":
+            return result
+        pages, cursor, seen = [], None, set()
+        for _ in range(200):
+            query = {**args, "view": "results"}
+            if cursor:
+                query["result_ref"] = cursor
+            page = await _call(session, "task", query)
+            if page.get("task_ref") not in (None, ref):
+                raise ProviderError("结果页与原任务不匹配，已停止读取")
+            if page.get("error"):
+                return {**result, "read_error": page["error"], "result_pages": pages}
+            pages.append(page)
+            cursor = page.get("next_result_ref")
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return {**result, "result_pages": pages, "result_truncated": bool(cursor)}
 
 
 def _object_at(node, key):

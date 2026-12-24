@@ -78,6 +78,10 @@ class ReviewDecision(BaseModel):
     outcome: Literal["未执行", "已结束并核对账单"]
 
 
+# 单进程站点的短暂连接提示，不能作为持久化的异常或接管依据。
+_read_progress: dict[int, tuple[object, str]] = {}
+
+
 def watch_payload(row, review=None):
     last_error = row.last_error
     if last_error == "服务未提供可保存的竞品字段":
@@ -93,6 +97,7 @@ def watch_payload(row, review=None):
         "product_id": row.product_id,
         "active": row.active,
         "last_error": last_error,
+        "read_progress": _read_progress.get(row.id, (None, None))[1] if not review else None,
         "review_id": review.id if review else None,
     }
 
@@ -467,6 +472,28 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     platform, product_id = row.platform, row.product_id
     db.commit()
 
+    token = object()
+
+    def remember_ref(ref):
+        # 首次提交后先保存任务号。即使读回执时断网或取消，后续也只能查询原任务。
+        nonlocal task_ref
+        if task_ref == ref:
+            return
+        begin_immediate(db)
+        pending = db.scalar(select(ManualCollection).filter_by(watch_id=watch_id, request_key=key)
+                            .execution_options(populate_existing=True).with_for_update())
+        if not pending or pending.blocked or pending.task_ref not in (None, ref):
+            db.rollback()
+            raise ProviderError("原采集状态已变化，已停止读取")
+        pending.task_ref = task_ref = ref
+        db.commit()
+
+    def show_progress(message):
+        _read_progress[watch_id] = (token, message)
+
+    if isinstance(provider, KlearData):
+        provider.before_task_read = remember_ref
+        provider.on_read_retry = show_progress
     try:
         if task_ref:
             payload = await provider.refresh({"task_ref": task_ref})
@@ -480,6 +507,9 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
         _record_watch_error(db, watch_id, err_msg)
         status_code = 503 if isinstance(exc, McpError) else 502
         raise HTTPException(status_code, f"本次商品快照采集失败：{err_msg}") from None
+    finally:
+        if _read_progress.get(watch_id, (None,))[0] is token:
+            _read_progress.pop(watch_id, None)
 
     error = payload.get("error") or payload.get("read_error")
     begin_immediate(db)

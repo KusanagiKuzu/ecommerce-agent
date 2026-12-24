@@ -107,6 +107,7 @@ export function CompetitorsPage() {
   const watchesQuery = useQuery({
     queryKey: ["competitor-watches"],
     queryFn: competitorsApi.listWatches,
+    refetchInterval: ({ state }) => collectingId || state.data?.some(w => w.read_progress) ? 450 : false,
   });
 
   const analysisQuery = useQuery({
@@ -612,7 +613,8 @@ export function CompetitorsPage() {
             </div>
           </header>
 
-          {currentWatch?.last_error && (
+          {currentWatch?.read_progress && <p role="status" className="text-sm text-warning">{currentWatch.read_progress}</p>}
+          {!currentWatch?.read_progress && currentWatch?.last_error && (
             <section className="space-y-2 rounded-xl border border-border-subtle bg-surface p-4 text-sm">
               <h3 className="font-semibold">{currentWatch.review_id ? "人工接管中" : "采集异常"}</h3>
               <p className="break-words">{currentWatch.last_error}</p>
@@ -994,7 +996,7 @@ export function CompetitorsPage() {
                       </span>
                     </td>
                     <td className="py-3 px-4 whitespace-nowrap text-xs">
-                      {w.last_error ? (
+                      {w.read_progress ? <span role="status" className="inline-block max-w-64 whitespace-normal text-warning">{w.read_progress}</span> : w.last_error ? (
                         <span className="inline-flex items-center gap-1 text-warning">
                           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                           <span className="max-w-[240px] truncate" title={w.last_error}>

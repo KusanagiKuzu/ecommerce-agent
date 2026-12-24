@@ -1,5 +1,7 @@
 """仅在一次性本机 PostgreSQL 副本通过 Chrome 演练模拟批准，绝不接管常驻站。"""
 import argparse
+import asyncio
+from threading import Event
 import os
 import secrets
 from datetime import date, timedelta
@@ -50,7 +52,7 @@ def run(url, browser, market):
     with serve(app) as base:
         page = open_report(browser, base, password, 1366)
 
-        def send(question, expected):
+        def send(question, expected, *, wait_history=True):
             with sessions() as db:
                 cid = db.scalars(select(ConversationSession.id).filter_by(title="模拟店经营汇报")).one()
                 stmt = select(func.max(ConversationMessage.id)).filter_by(conversation_id=cid, role="assistant")
@@ -70,7 +72,8 @@ def run(url, browser, market):
             else:
                 raise RuntimeError(f"未保存包含 {expected} 的新回复")
             page.locator('button[aria-label="发送"]').wait_for()
-            # 等历史 API 完成回读，避免在流式占位符还未替换时发出下一问。
+            if not wait_history:
+                return
             last = page.locator(".markdown-body").last
             last.filter(has_text=expected).filter(has_text="记录时间（北京时间）").wait_for(timeout=20000)
             print("PASS", question.replace(pid, "[商品]") if market else question, expected, flush=True)
@@ -100,6 +103,18 @@ def run(url, browser, market):
             if not row or row.sales != row.units * (72 if offset <= 3 else 74):
                 raise RuntimeError("生效或恢复日期错误")
             print(day, read(db, 1)["receipt"], flush=True)
+    hold, delayed, released = Event(), Event(), Event()
+
+    @restored.middleware("http")
+    async def delay_one_history(request, call_next):
+        response = await call_next(request)
+        if hold.is_set() and request.url.path == "/chat/history":
+            hold.clear()
+            delayed.set()
+            await asyncio.sleep(3)
+            released.set()
+        return response
+
     with serve(restored) as base:
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
@@ -109,8 +124,18 @@ def run(url, browser, market):
         if not all(k in history for k in ("继续观察", "已批准", "恢复 74 元")):
             raise RuntimeError("调价恢复后历史回执不完整")
         if market:
-            send("查看已关联竞品", "解除请回复")
-            send("查看竞品复盘", "暂无详情快照")
+            hold.set()
+            send("查看已关联竞品", "解除请回复", wait_history=False)
+            if not delayed.wait(5):
+                raise RuntimeError("未拦截上一轮历史")
+            send("查看竞品复盘", "暂无详情快照", wait_history=False)
+            if released.is_set():
+                raise RuntimeError("未覆盖并发回读窗口")
+            released.wait(5)
+            page.wait_for_timeout(500)
+            page.locator(".markdown-body").last.filter(has_text="暂无详情快照").filter(
+                has_text="记录时间（北京时间）").wait_for(timeout=5000)
+            print("PASS delayed history did not overwrite newer turn")
             page.goto(base + "/competitors")
             with sessions() as db:
                 title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))

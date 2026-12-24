@@ -202,6 +202,10 @@ export function AssistantPage() {
     const skillId = previous ? previous.skill?.id : skills.selected?.id;
 
     const targetConvId = overrideConvId !== undefined ? overrideConvId : activeId;
+    // 上轮的历史响应可能在本轮落库之后才返回，不能让它覆盖新回复。
+    if (targetConvId) {
+      void qc.cancelQueries({ queryKey: ["chat-history", targetConvId], exact: true });
+    }
     setErrorMsg(null);
     setStreaming(true);
     setStreamStatus("正在提交请求…");

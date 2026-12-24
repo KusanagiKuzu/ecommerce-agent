@@ -9,6 +9,7 @@ export interface WatchItem {
   product_id: string;
   active: boolean;
   last_error: string | null;
+  review_id?: number | null;
 }
 
 export interface SearchPlatformOption {
@@ -106,6 +107,12 @@ export const competitorsApi = {
     }),
   getHistory: (watchId: number) =>
     apiFetch<WatchHistoryResponse>(`/api/competitors/${watchId}/history`),
+  takeOver: (id: number) =>
+    apiFetch<WatchItem>(`/api/competitors/${id}/reviews`, { method: "POST" }),
+  closeReview: (id: number, review: number, outcome: string) =>
+    apiFetch<WatchItem>(`/api/competitors/${id}/reviews/${review}/close`, {
+      method: "POST", body: JSON.stringify({ outcome }),
+    }),
   collectWatch: (watchId: number) =>
     apiFetch<{
       ok: boolean;

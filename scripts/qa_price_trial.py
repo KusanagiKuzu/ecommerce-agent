@@ -136,11 +136,30 @@ def run(url, browser, market):
             page.locator(".markdown-body").last.filter(has_text="暂无详情快照").filter(
                 has_text="记录时间（北京时间）").wait_for(timeout=5000)
             print("PASS delayed history did not overwrite newer turn")
+            # 故障注入仅在一次性数据库，不触发供应商或操作常驻关注。
+            from app.db.models import Watch, ManualCollection
+            with sessions.begin() as db:
+                watch = db.scalar(select(Watch).filter_by(product_id=pid))
+                watch.last_error = "模拟采集失败"
+                db.add(ManualCollection(watch_id=watch.id, request_key="qa", blocked=True, connection={}))
             page.goto(base + "/competitors")
             with sessions() as db:
                 title = db.scalar(select(candidates.c.title).filter_by(product_id=pid))
             page.get_by_text(title, exact=True).first.wait_for()
             print("PASS persisted candidate in watch list")
+            page.get_by_role("button", name="详情与报告").first.click()
+            page.get_by_role("button", name="接管并暂停采集").click()
+            archive = page.get_by_role("button", name="确认已结束并核对账单并归档")
+            archive.wait_for()
+            if page.get_by_role("button", name="立即采集").is_enabled():
+                raise RuntimeError("人工接管时仍可采集")
+            page.once("dialog", lambda dialog: dialog.accept())
+            archive.click()
+            page.get_by_text("已归档，仍暂停采集。没有提交新查询。", exact=True).first.wait_for()
+            with sessions() as db:
+                if db.get(Watch, watch.id).active or db.get(ManualCollection, watch.id):
+                    raise RuntimeError("归档状态不符合预期")
+            print("PASS intervention and archive without resubmitting")
         page.context.close()
 
 

@@ -21,6 +21,7 @@ import {
   type SearchProductResult,
   type WatchItem,
 } from "@/api/competitors";
+import { getStoredUser } from "@/api/client";
 import { operationsApi } from "@/api/operations";
 import { StructuredCompetitorReportView } from "@/components/competitors/StructuredCompetitorReportView";
 import { AppShell } from "@/components/layout/AppShell";
@@ -202,6 +203,23 @@ export function CompetitorsPage() {
         type: "err",
         text: err instanceof Error ? err.message : "生成分析报告失败",
       }),
+  });
+
+  const currentWatch = watchesQuery.data?.find(w => w.id === historyWatch?.id) ?? historyWatch;
+  const reviewMutation = useMutation({
+    mutationFn: ({ watch, outcome }: { watch: WatchItem; outcome?: string }) =>
+      outcome && watch.review_id
+        ? competitorsApi.closeReview(watch.id, watch.review_id, outcome)
+        : competitorsApi.takeOver(watch.id),
+    onSuccess: (watch) => {
+      setHistoryWatch(old => old?.id === watch.id ? watch : old);
+      qc.setQueryData<WatchItem[]>(["competitor-watches"], rows =>
+        rows?.map(row => row.id === watch.id ? watch : row));
+      setBannerMsg({ type: "ok", text: watch.review_id
+        ? "已接管，自动采集已暂停。" : "已归档，仍暂停采集。没有提交新查询。" });
+      qc.invalidateQueries({ queryKey: ["competitor-watches"] });
+    },
+    onError: (err) => setBannerMsg({ type: "err", text: err.message }),
   });
 
   const collectWatchMutation = useMutation({
@@ -544,7 +562,7 @@ export function CompetitorsPage() {
               <Button
                 variant="outline"
                 size="sm"
-                disabled={collectingId === historyWatch.id}
+                disabled={!!currentWatch?.review_id || collectingId === historyWatch.id}
                 onClick={() => collectWatchMutation.mutate(historyWatch.id)}
               >
                 <RefreshCw
@@ -594,6 +612,26 @@ export function CompetitorsPage() {
             </div>
           </header>
 
+          {currentWatch?.last_error && (
+            <section className="space-y-2 rounded-xl border border-border-subtle bg-surface p-4 text-sm">
+              <h3 className="font-semibold">{currentWatch.review_id ? "人工接管中" : "采集异常"}</h3>
+              <p className="break-words">{currentWatch.last_error}</p>
+              <p>接管后暂停采集。请在供应商后台核实任务和账单，结果不明时保留接管。归档不会重新查询。</p>
+              {(statusQuery.data?.user ?? getStoredUser())?.role === "admin" && (
+                currentWatch.review_id ? <div className="flex flex-wrap gap-2">
+                  {["未执行", "已结束并核对账单"].map(outcome => (
+                    <Button key={outcome} variant="outline" disabled={reviewMutation.isPending}
+                      onClick={() => {
+                        if (window.confirm(`确认已核实「${currentWatch.name}」原任务${outcome}？归档后仍暂停采集。`))
+                          reviewMutation.mutate({ watch: currentWatch, outcome });
+                      }}>确认{outcome}并归档</Button>
+                  ))}
+                </div> : <Button disabled={reviewMutation.isPending}
+                  onClick={() => reviewMutation.mutate({ watch: currentWatch })}>接管并暂停采集</Button>
+              )}
+            </section>
+          )}
+
           {watchReport && (
             <div className="space-y-2">
               <h3 className="text-base font-semibold text-foreground">
@@ -616,7 +654,7 @@ export function CompetitorsPage() {
                 </div>
               ) : !historyQuery.data?.history?.length ? (
                 <div className="py-12 text-center text-xs text-muted-foreground">
-                  暂无历史快照，可点击右上角「立即采集」获取首条商品快照。
+                  {currentWatch?.last_error ? "暂无可核实快照，请先核对采集异常。" : "暂无历史快照。"}
                 </div>
               ) : (
                 <table className="w-full border-collapse text-sm">
@@ -951,7 +989,7 @@ export function CompetitorsPage() {
                           )}
                         />
                         <span className={w.active ? "text-foreground" : "text-muted-foreground"}>
-                          {w.active ? "监控中" : "已暂停"}
+                          {w.review_id ? "人工接管中" : w.active ? "监控中" : "已暂停"}
                         </span>
                       </span>
                     </td>
@@ -972,7 +1010,7 @@ export function CompetitorsPage() {
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={collectingId === w.id}
+                          disabled={!!w.review_id || collectingId === w.id}
                           onClick={() => collectWatchMutation.mutate(w.id)}
                         >
                           <RefreshCw
@@ -998,6 +1036,7 @@ export function CompetitorsPage() {
                         <Button
                           variant="ghost"
                           size="sm"
+                          disabled={!!w.review_id}
                           onClick={() =>
                             toggleWatchMutation.mutate({
                               id: w.id,

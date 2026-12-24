@@ -8,9 +8,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select
 
-from app.auth.dependencies import get_current_user
+from app.auth.dependencies import get_current_admin, get_current_user
 from app.auth.schemas import UserInfo
-from app.db.models import ManualCollection, McpConnection, Watch, WatchProductSearch, WatchSnapshot
+from app.db.models import CollectionReview, WatchPoll, utc_now, ManualCollection, McpConnection, Watch, WatchProductSearch, WatchSnapshot
 from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
@@ -70,7 +70,15 @@ class AnalysisScope(BaseModel):
     product_type: str = Field(default="", max_length=120)
 
 
-def watch_payload(row):
+def open_review(db, watch_id):
+    return db.scalar(select(CollectionReview).filter_by(watch_id=watch_id, closed_at=None))
+
+
+class ReviewDecision(BaseModel):
+    outcome: Literal["未执行", "已结束并核对账单"]
+
+
+def watch_payload(row, review=None):
     last_error = row.last_error
     if last_error == "服务未提供可保存的竞品字段":
         last_error = "服务未提供可保存的商品字段"
@@ -85,6 +93,7 @@ def watch_payload(row):
         "product_id": row.product_id,
         "active": row.active,
         "last_error": last_error,
+        "review_id": review.id if review else None,
     }
 
 
@@ -298,7 +307,8 @@ async def watch_search_status(search_id: UUID, db=Depends(get_db)):
 @router.get("")
 def list_watches(db=Depends(get_db)):
     rows = db.scalars(select(Watch).order_by(Watch.id))
-    return [watch_payload(row) for row in rows]
+    reviews = {r.watch_id: r for r in db.scalars(select(CollectionReview).filter_by(closed_at=None))}
+    return [watch_payload(row, reviews.get(row.id)) for row in rows]
 
 
 @router.get("/analysis")
@@ -339,7 +349,11 @@ def create_watch(body: WatchCreate, db=Depends(get_db)):
 @router.patch("/{watch_id}")
 def update_watch(watch_id: int, body: WatchUpdate, db=Depends(get_db)):
     begin_immediate(db)
-    row = _get_watch(db, watch_id)
+    row = db.get(Watch, watch_id, with_for_update=True)
+    if not row:
+        raise HTTPException(404, "关注的商品不存在")
+    if body.active and open_review(db, watch_id):
+        raise HTTPException(409, "人工接管中，请先核对原任务。")
     row.active = body.active
     db.commit()
     return watch_payload(row)
@@ -348,7 +362,11 @@ def update_watch(watch_id: int, body: WatchUpdate, db=Depends(get_db)):
 @router.delete("/{watch_id}", status_code=204)
 def delete_watch(watch_id: int, db=Depends(get_db)):
     begin_immediate(db)
-    row = _get_watch(db, watch_id)
+    row = db.get(Watch, watch_id, with_for_update=True)
+    if not row:
+        raise HTTPException(404, "关注的商品不存在")
+    if open_review(db, watch_id) or db.get(ManualCollection, watch_id):
+        raise HTTPException(409, "原采集尚未核实，不能删除原回执。")
     db.execute(delete(WatchSnapshot).where(WatchSnapshot.watch_id == row.id))
     db.delete(row)
     db.commit()
@@ -360,7 +378,54 @@ def watch_history(watch_id: int, db=Depends(get_db)):
     items = history_items(db, row.id)
     for item in items:
         item["captured_at"] = item["captured_at"].replace(tzinfo=UTC)
-    return {"watch": watch_payload(row), "history": items}
+    return {"watch": watch_payload(row, open_review(db, watch_id)), "history": items}
+
+
+@router.post("/{watch_id}/reviews")
+def take_over(watch_id: int, actor: UserInfo = Depends(get_current_admin), db=Depends(get_db)):
+    begin_immediate(db)
+    watch = db.get(Watch, watch_id, with_for_update=True)
+    if not watch:
+        raise HTTPException(404, "关注的商品不存在")
+    existing = open_review(db, watch_id)
+    if existing:
+        return watch_payload(watch, existing)
+    job = db.get(ManualCollection, watch_id, with_for_update=True)
+    if not watch.last_error or (job and not job.blocked and job.task_ref):
+        raise HTTPException(409, "没有可接管的异常，或原任务仍需查回执。")
+    if db.scalar(select(WatchPoll.watch_id).filter_by(watch_id=watch_id, done=False).where(
+            WatchPoll.claimed_at.is_not(None))):
+        raise HTTPException(409, "定时采集尚在处理，请等待回执。")
+    review = CollectionReview(watch_id=watch_id, actor=actor.username,
+                              request_key=job.request_key if job else None, reason=watch.last_error)
+    watch.active = False
+    db.add(review)
+    db.commit()
+    return watch_payload(watch, review)
+
+
+@router.post("/{watch_id}/reviews/{review_id}/close")
+def close_review(watch_id: int, review_id: int, body: ReviewDecision,
+                 actor: UserInfo = Depends(get_current_admin), db=Depends(get_db)):
+    begin_immediate(db)
+    watch = db.get(Watch, watch_id, with_for_update=True)
+    review = db.get(CollectionReview, review_id, with_for_update=True)
+    if not watch or not review or review.watch_id != watch_id:
+        raise HTTPException(404, "接管记录不存在")
+    if review.closed_at:
+        if review.outcome != body.outcome:
+            raise HTTPException(409, "该记录已按其他结果归档。")
+        return watch_payload(watch, open_review(db, watch_id))
+    job = db.get(ManualCollection, watch_id, with_for_update=True)
+    if (job.request_key if job else None) != review.request_key or watch.last_error != review.reason:
+        raise HTTPException(409, "原任务已变化，未解除接管。")
+    if job:
+        db.delete(job)
+    review.closed_at, review.closed_by, review.outcome = utc_now(), actor.username, body.outcome
+    watch.active = False
+    watch.last_error = None
+    db.commit()
+    return watch_payload(watch)
 
 
 def _record_watch_error(db, watch_id: int, message: str) -> None:
@@ -381,6 +446,8 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
     row = db.scalar(select(Watch).filter_by(id=watch_id).with_for_update())
     if row is None:
         raise HTTPException(404, "关注的商品不存在")
+    if open_review(db, watch_id):
+        raise HTTPException(409, "人工接管中，未提交新采集。")
     if row.platform not in DETAIL_OPERATIONS:
         raise HTTPException(422, f"暂不支持手动采集该平台商品：{row.platform}")
     job = db.get(ManualCollection, watch_id)
@@ -393,6 +460,7 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
             raise HTTPException(409, "原采集连接不可用，未切换数据源。") from exc
     else:
         provider = market_providers(db)[0]
+        row.last_error = None
         job = ManualCollection(watch_id=watch_id, request_key=uuid4().hex, connection=provider.reference)
         db.add(job)
     key, task_ref = job.request_key, job.task_ref

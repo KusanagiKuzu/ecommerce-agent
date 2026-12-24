@@ -243,6 +243,39 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
             for wid in ids[:2]:
                 self.assertIn("collection_failed", db.get(Watch, wid).last_error)
 
+    def test_collection_review_requires_admin_and_never_resubmits(self):
+        from app.auth.dependencies import get_current_user
+        from app.auth.schemas import UserInfo
+        from app.db.models import CollectionReview, ManualCollection
+        _, ids = self._seed_watches_and_mcp()
+        wid = ids[1]
+        with self.sessions.begin() as db:
+            db.get(Watch, wid).last_error = "采集失败"
+            db.add(ManualCollection(watch_id=wid, request_key="original", connection={},
+                                    task_ref="local", blocked=True))
+        app = create_app(settings=self.settings, llm=_DummyLLM())
+        user = UserInfo(username="tester", role="user", is_active=True, display_name="tester")
+        app.dependency_overrides[get_current_user] = lambda: user
+        base = f"/api/competitors/{wid}"
+        with TestClient(app) as client, patch.object(KlearData, "run", new=AsyncMock()) as run:
+            self.assertEqual(client.post(base + "/reviews").status_code, 403)
+            user.role = "admin"
+            ticket = client.post(base + "/reviews").json()["review_id"]
+            self.assertEqual(ticket, client.post(base + "/reviews").json()["review_id"])
+            self.assertEqual(client.patch(base, json={"active": True}).status_code, 409)
+            self.assertEqual(client.delete(base).status_code, 409)
+            self.assertEqual(client.post(base + "/collect").status_code, 409)
+            path = f"{base}/reviews/{ticket}/close"
+            self.assertEqual(client.post(path, json={"outcome": "未知"}).status_code, 422)
+            for _ in range(2):
+                response = client.post(path, json={"outcome": "已结束并核对账单"})
+                self.assertFalse(response.json()["active"])
+            self.assertEqual(client.post(path, json={"outcome": "未执行"}).status_code, 409)
+            run.assert_not_awaited()
+        with self.sessions() as db:
+            self.assertIsNone(db.get(ManualCollection, wid))
+            self.assertEqual(db.get(CollectionReview, ticket).closed_by, "tester")
+
     def test_manual_collect_endpoint_pending_error_and_success_contracts(self):
         """手动采集接口：采集中(202)返回 ok=False/status=pending，失败返回 503 且写 last_error，成功返回 ok=True/status=completed。"""
         conn_id, watch_ids = self._seed_watches_and_mcp()

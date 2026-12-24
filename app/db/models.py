@@ -285,6 +285,20 @@ class WatchSnapshot(Base):
     raw: Mapped[dict | None] = mapped_column(JSON)
 
 
+class CollectionReview(Base):
+    """本地采集接管记录。归档不发起采集或恢复监控。"""
+    __tablename__ = "collection_reviews"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    watch_id: Mapped[int] = mapped_column(ForeignKey("competitor_watches.id", ondelete="CASCADE"), index=True)
+    actor: Mapped[str] = mapped_column(String(64))
+    request_key: Mapped[str | None] = mapped_column(String(32))
+    reason: Mapped[str] = mapped_column(String(500))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime)
+    closed_by: Mapped[str | None] = mapped_column(String(64))
+    outcome: Mapped[str | None] = mapped_column(String(32))
+
+
 class ManualCollection(Base):
     """每个关注商品只允许一个未核实的手动采集。"""
     __tablename__ = "manual_collections"

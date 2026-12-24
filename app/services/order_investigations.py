@@ -171,6 +171,9 @@ def create_case(db, key, owner, day, source, source_id, reason, severity, detail
                      actor=actor, status="processing", created_at=now))
     message = (f"{STORE} · {case.sku} · 截至 {day}，{reason}。"
                "已建立掉单调查。原因尚未核实，可继续查访客和转化，或回复“分析竞品”。")
+    from app.services.jd_experience import recall
+    prior = {"plan_sources": list(evidence), "user_id": owner.username}
+    reminder = recall(db, case, prior)
     for kind, title in (("main", "模拟店经营汇报"), ("case", "掉单调查 · " + case.sku)):
         conversation = None
         if kind == "main":
@@ -184,6 +187,10 @@ def create_case(db, key, owner, day, source, source_id, reason, severity, detail
         conversation.updated_at = now
         db.add(ConversationMessage(conversation_id=conversation.id, role="assistant",
                                    content=message, sources=evidence, created_at=now))
+        # 经验与本次告警分开存放，撤回原经验不影响本案证据。
+        if len(prior["plan_sources"]) > len(evidence):
+            db.add(ConversationMessage(conversation_id=conversation.id, role="assistant",
+                                       content=reminder, sources=prior["plan_sources"], created_at=utc_now()))
     db.flush()
     return case
 
@@ -266,7 +273,8 @@ def followup(sessions, context):
             return recent_report(db, context)
     change = jd_market.WRITE.fullmatch(text)
     market = change or jd_market.READ.fullmatch(text)
-    command = market or prices.COMMAND.fullmatch(text)
+    memory = text.rstrip("？?。") in ("查看经营经验", "这个商品以前试过什么", "有什么历史经验")
+    command = memory or market or prices.COMMAND.fullmatch(text)
     if not command and not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
         return None
     cid, username = context["conversation_id"], context["user_id"]
@@ -305,6 +313,9 @@ def followup(sessions, context):
         if not day or day < case.date or not access.check_sources(cid, sources(case, day)):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
+        if memory:
+            from app.services.jd_experience import recall
+            return recall(db, case, context)
         if command:
             if prices.is_decision(text) and (
                     context.get("skill") or username != "admin"):

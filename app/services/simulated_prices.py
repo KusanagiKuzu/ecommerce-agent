@@ -156,6 +156,13 @@ def handle(db, case, text, day):
     if text == "查看调价记录":
         return "\n\n".join(f"{i}. {event['receipt']}" for i, event in
                              enumerate((e for item in options for e in item.get("history", [])), 1)) or summary(state)
+    if text == "查看经营复盘" and not state.get("action") and state.get("restored"):
+        from app.services.jd_experience import render_review, review_facts
+        facts = review_facts(db, case, state)
+        if facts:
+            return render_review(facts)
+        if state["status"] == "已到期":
+            return "该经验已撤回或原始日报无法核对，未引用旧结论。可查看调价记录核对原回执。"
     if text in ("查看调价复盘", "查看经营复盘"):
         return summary(state)
     cursor = db.execute(select(clock)).one()

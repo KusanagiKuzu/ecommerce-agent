@@ -1,3 +1,4 @@
+import { Experience } from "@/components/operations/Experience";
 import { TrialTasks } from "@/components/operations/TrialTasks";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
@@ -129,6 +130,7 @@ export default function TaskCenterPage({ status }: { status: SystemStatus }) {
     <AppShell title="经营任务中心" status={status}>
       <div className="space-y-5">
         <TrialTasks />
+        <Experience />
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl font-semibold tracking-tight">我发起的任务</h1>

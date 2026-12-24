@@ -490,3 +490,75 @@ class TrialTests(TestCase):
             self.assertEqual(state["status"], "已停止")
             self.assertEqual(row, original)
             self.assertFalse(state["ledger"])
+
+    def test_experience_scoped_replay_and_withdrawal(self):
+        from app.services.jd_experience import entries, change
+        from app.services.chat_evidence import ReplayAccess
+        from fastapi import HTTPException
+        self.campaign("券与广告组合")
+        context = dict(conversation_id=self.cid, user_id="admin", message="查看经营经验")
+        self.assertIn("券与广告组合", followup(self.sessions, context))
+        with self.sessions() as db:
+            self.assertTrue(ReplayAccess(db, "admin").check_sources(self.cid, context["plan_sources"]))
+            self.assertEqual(entries(db, "other"), [])
+            self.assertEqual(entries(db, "admin", CATALOG[0]), [])
+            self.assertEqual(entries(db, "admin")[0][0]["spent"], 609)
+            db.rollback()
+            with self.assertRaises(HTTPException):
+                change(db, "other", 1, 2, 1, "不属于本人")
+            db.rollback()
+            change(db, "admin", 1, 2, 1, "下次先排除节假日差异")
+            self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, context["plan_sources"]))
+        with self.sessions() as db:
+            self.assertEqual(entries(db, "admin")[0][0]["note"], "下次先排除节假日差异")
+            db.rollback()
+            with self.assertRaises(HTTPException) as exc:
+                change(db, "admin", 1, 2, 1, None)
+            self.assertEqual(exc.exception.status_code, 409)
+            db.rollback()
+            change(db, "admin", 1, 2, 2, None)
+            self.assertEqual(entries(db, "admin"), [])
+            self.assertNotIn("节假日", str(read(db, 1)))
+            self.assertEqual(read(db, 1)["spent"], 609)
+        self.assertIn("暂无可引用", self.ask("查看经营经验"))
+
+    def test_experience_revocation_and_revised_data(self):
+        from app.services.jd_experience import entries
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        self.advance(3)
+        self.assertIn("暂无可引用", self.ask("查看经营经验"))
+        self.advance(4)
+        self.assertIn("试价 72 元", self.ask("这个商品以前试过什么？"))
+        self.assertIn("自家试价时间不能说明竞品何时调价", self.ask("查看经营复盘"))
+        with self.sessions() as db:
+            db.scalar(select(StoreDaily).filter_by(day=self.day + DAY, sku=CATALOG[3])).orders += 1
+            db.flush()
+            self.assertEqual(entries(db, "admin"), [])
+            db.rollback()
+            db.execute(delete(StoreMembership))
+            self.assertEqual(entries(db, "admin"), [])
+            db.info["jd_simulation"] = False
+            self.assertEqual(entries(db, "admin"), [])
+
+    def test_new_case_reminder_disappears_without_hiding_new_alert(self):
+        from app.services.jd_experience import change
+        from app.services.chat_evidence import ReplayAccess
+        self.campaign("商家券")
+        with self.sessions.begin() as db:
+            db.get(Investigation, 1).status = "closed"
+        self.ask(f"调查 {CATALOG[3]} 掉单")
+        with self.sessions() as db:
+            case = db.scalar(select(Investigation).filter_by(status="processing", sku=CATALOG[3]))
+            session = db.scalar(select(ConversationSession).where(
+                ConversationSession.metadata_json["order_case_id"].as_integer() == case.id))
+            rows = db.scalars(select(ConversationMessage).filter_by(
+                conversation_id=session.id).order_by(ConversationMessage.id)).all()
+            self.assertEqual(len(rows), 2)
+            alert, reminder = rows
+            self.assertIn("商家券", ReplayAccess(db, "admin").content(reminder))
+            self.assertIsNone(read(db, case.id))
+            db.rollback()
+            change(db, "admin", 1, 2, 1, None)
+            self.assertEqual(ReplayAccess(db, "admin").content(reminder), HIDDEN)
+            self.assertIn("已建立掉单调查", ReplayAccess(db, "admin").content(alert))

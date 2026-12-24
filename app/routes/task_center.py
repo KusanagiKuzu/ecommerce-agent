@@ -1,4 +1,5 @@
 """统一经营任务中心。操作仍走带版本校验的调查接口。"""
+from pydantic import BaseModel, Field
 from fastapi import APIRouter, Depends, Path, Query
 
 from app.auth.dependencies import get_current_user
@@ -25,6 +26,32 @@ def pending_count(user=Depends(get_current_user), db=Depends(get_db)):
 def jd_tasks(user=Depends(get_current_user), db=Depends(get_db)):
     from app.services.order_investigations import trial_tasks
     return trial_tasks(db, user.username)
+
+
+class ExperienceEdit(BaseModel):
+    version: int = Field(ge=1)
+    revision: int = Field(ge=1)
+    note: str = Field(min_length=1, max_length=240)
+
+
+@router.get("/api/business-tasks/jd/experience")
+def experience(user=Depends(get_current_user), db=Depends(get_db)):
+    from app.services.jd_experience import entries
+    return [item for item, _ in entries(db, user.username)]
+
+
+@router.put("/api/business-tasks/jd/experience/{case_id}")
+def correct_experience(body: ExperienceEdit, case_id: int = Path(ge=1, le=2147483647),
+                       user=Depends(get_current_user), db=Depends(get_db)):
+    from app.services.jd_experience import change
+    return change(db, user.username, case_id, body.version, body.revision, body.note)
+
+
+@router.delete("/api/business-tasks/jd/experience/{case_id}")
+def withdraw_experience(case_id: int = Path(ge=1, le=2147483647), version: int = Query(ge=1),
+                        revision: int = Query(ge=1), user=Depends(get_current_user), db=Depends(get_db)):
+    from app.services.jd_experience import change
+    return change(db, user.username, case_id, version, revision, None)
 
 
 @router.get("/api/business-tasks")

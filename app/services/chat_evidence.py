@@ -82,6 +82,14 @@ class ReplayAccess:
                         or case.date.isoformat() != scope.get("case_day", scope.get("end"))
                         or any(scope.get(k) != getattr(case, k) for k in ("store", "platform", "sku"))):
                     return False
+                if "experience_ref" in src:
+                    if not self.db.info.get("jd_simulation"):
+                        return False
+                    from app.services.jd_experience import current
+                    from app.services.simulated_prices import read
+                    item = current(self.db, case, read(self.db, case.id), self.username)
+                    if not item or src["experience_ref"] != [case.id, item["version"], item["revision"]]:
+                        return False
                 if "jd_links" in src:
                     from app.services.jd_market import linked, watch_matches
                     from app.db.models import Watch, WatchSnapshot

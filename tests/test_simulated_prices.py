@@ -301,3 +301,53 @@ class TrialTests(TestCase):
             self.assertIn(expected, answer)
             if expected not in ("变化 -15.00", "未达到门槛"):
                 self.assertNotIn("，变化 ", answer)
+
+    def test_revisions_bind_price_and_approval(self):
+        self.propose()
+        self.assertIn("未修改", self.ask("修订模拟调价 #1 v1 为65元"))
+        self.assertIn("74 → 73", self.ask("修订模拟调价 #1 v1 为73元"))
+        self.assertIn("不匹配", self.ask("批准模拟调价 #1 v1"))
+        self.assertEqual(self.advance(1), self.day)
+        self.assertIn("已替代", self.ask("查看调价复盘 #1 v1"))
+        self.assertIn("已批准", self.ask("批准模拟调价 #1 v2"))
+        self.assertIn("未修改", self.ask("修订模拟调价 #1 v2 为72元"))
+        self.advance(4)
+        self.assertIn("v2 · 73 元 · 已到期", self.ask("对比调价版本"))
+        self.assertIn("v1 · 72 元 · 已替代", self.ask("对比调价版本"))
+        self.assertIn("恢复 74 元", self.ask("查看调价复盘 #1 v2"))
+        with self.sessions() as db:
+            row = db.scalar(select(StoreDaily).filter_by(sku=CATALOG[3], day=self.day + DAY))
+            self.assertEqual(row.sales, row.units * 73)
+
+    def backfill(self, price):
+        from unittest.mock import patch
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        with patch("app.services.simulated_store.daily", side_effect=lambda d, origin: (
+                r for r in daily(d, origin) if r["sku"] != CATALOG[3])):
+            self.advance(1)
+        self.assertIn("缺报暂停", self.ask("查看调价复盘"))
+        record = list(daily(self.day + DAY, self.day))[3]
+        record["sales"] = price * record["units"]
+        with self.sessions.begin() as db:
+            db.add(StoreDaily(**record))
+        self.advance(2)
+        self.advance(2)
+        with self.sessions() as db:
+            rows = db.scalars(select(StoreDaily).filter_by(sku=CATALOG[3]).where(
+                StoreDaily.day > self.day).order_by(StoreDaily.day)).all()
+            self.assertEqual(rows[0].sales, price * rows[0].units)
+            return read(db, 1), rows
+
+    def test_recover_gap_exactly_once(self):
+        state, rows = self.backfill(72)
+        self.assertEqual(state["orders"], sum(row.orders for row in rows))
+        self.assertEqual(state["spent"], 2 * sum(row.units for row in rows))
+        self.assertEqual(self.ask("查看调价记录").count("已核实原日补报"), 1)
+        self.advance(4)
+        self.assertIn("恢复 74 元", self.ask("查看调价复盘"))
+
+    def test_gap_price_conflict(self):
+        state, rows = self.backfill(71)
+        self.assertEqual(state["status"], "冲突")
+        self.assertEqual(rows[1].sales, 74 * rows[1].units)

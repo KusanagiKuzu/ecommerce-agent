@@ -90,7 +90,14 @@ def run(url, browser, market):
         send("提出调价方案", "让利上限")
         if close_day(1) != origin:
             raise RuntimeError("待批准仍推进了日期")
-        send("批准模拟调价 #1 v1", "尚未执行")
+        if market:
+            send("修订模拟调价 #1 v1 为73元", "74 → 73")
+            send("批准模拟调价 #1 v1", "不匹配")
+            if close_day(1) != origin:
+                raise RuntimeError("旧版本错误解除暂停")
+            send("批准模拟调价 #1 v2", "尚未执行")
+        else:
+            send("批准模拟调价 #1 v1", "尚未执行")
         page.context.close()
 
     restored = create_app()
@@ -100,7 +107,7 @@ def run(url, browser, market):
         day = close_day(offset)
         with sessions() as db:
             row = db.scalar(select(StoreDaily).filter_by(day=day, sku=CATALOG[3]))
-            if not row or row.sales != row.units * (72 if offset <= 3 else 74):
+            if not row or row.sales != row.units * ((73 if market else 72) if offset <= 3 else 74):
                 raise RuntimeError("生效或恢复日期错误")
             print(day, read(db, 1)["receipt"], flush=True)
     hold, delayed, released = Event(), Event(), Event()
@@ -124,6 +131,8 @@ def run(url, browser, market):
         if not all(k in history for k in ("继续观察", "已批准", "恢复 74 元")):
             raise RuntimeError("调价恢复后历史回执不完整")
         if market:
+            send("对比调价版本", "v2 · 73 元 · 已到期")
+            send("查看调价复盘 #1 v1", "已替代")
             hold.set()
             send("查看已关联竞品", "解除请回复", wait_history=False)
             if not delayed.wait(5):

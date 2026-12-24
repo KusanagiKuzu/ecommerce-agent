@@ -54,3 +54,18 @@ class DomesticMarketTests(IsolatedAsyncioTestCase):
         errors = [{"error": {"code": "NO_CREDIT"}}]
         self.assertEqual(_extract_error_from_items(errors)[0], "NO_CREDIT")
         self.assertIsNone(_extract_error_from_items([*errors, item]))
+
+    async def test_stale_quote_stops_detail_without_confirmation_or_backup(self):
+        from app.integrations.kleardata import approval_digest, stale_quote
+
+        for control in ("approval_required", "approval_stale"):
+            result = {"state": "awaiting_approval",
+                      "control": {"kind": control, "plan_digest": "d", "max_credits": 3}}
+            primary = SimpleNamespace(run=AsyncMock(return_value=result))
+            backup = SimpleNamespace(run=AsyncMock())
+            returned = await run_detail_with_escalation([primary, backup], "tmall", "123", "key")
+            self.assertEqual(returned[1], result)
+            primary.run.assert_awaited_once()
+            backup.run.assert_not_awaited()
+            self.assertEqual(stale_quote(result), control == "approval_stale")
+            self.assertEqual(approval_digest(result), None if stale_quote(result) else "d")

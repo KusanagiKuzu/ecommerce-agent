@@ -29,6 +29,7 @@ from app.integrations.kleardata import (
     KlearData,
     approval_requested,
     credit_exhausted,
+    stale_quote,
     extract_data_through,
     is_closed_calendar_month,
     latest_closed_calendar_month,
@@ -1442,6 +1443,8 @@ async def execute_chat_tool(
             block.text for block in response.content if block.type == "text"
         ]
 
+    if isinstance(data, dict) and stale_quote(data):
+        raise McpError("供应商报价已变更，原审批失效。请核实新报价。", error_code="approval_stale")
     if tool.market_query and product_preview and isinstance(data, dict) and not data.get("error"):
         estimate = (data.get("meta") or {}).get("upper_bound_credits")
         if type(estimate) is not int or estimate < 0:

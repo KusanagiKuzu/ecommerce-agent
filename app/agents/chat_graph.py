@@ -210,7 +210,7 @@ class ChatState(TypedDict, total=False):
     stream_tokens: bool
     cancel_event: asyncio.Event | None
     tool_results: list[dict]
-    credits_exhausted: bool
+    external_stop: str
 
 
 class ChatGraph:
@@ -672,7 +672,7 @@ class ChatGraph:
         observations = dict(state["observations"])
         remaining, directory_calls = state["remaining"], state["directory_calls"]
 
-        credits_exhausted = state.get("credits_exhausted", False)
+        external_stop = state.get("external_stop", "")
         for call in calls:
             _check_cancelled(cancel_event)
             name = call["function"].get("name")
@@ -705,8 +705,8 @@ class ChatGraph:
                     permission_id = await authorize(descriptor(None, tool.name, parsed_args), parsed_args)
                 except (PermissionDenied, McpError, ValueError) as exc:
                     denied = str(exc)
-            if credits_exhausted and tool and tool.connection_id:
-                denied = "外部数据源额度不足，本轮已停止外部查询。"
+            if external_stop and tool and tool.connection_id:
+                denied = external_stop
             if denied:
                 content = denied
             elif result_key in observations and not (permission_context.get() and tool and tool.connection_id):
@@ -738,7 +738,9 @@ class ChatGraph:
                         )
                 except (McpError, PermissionDenied) as exc:
                     if isinstance(exc, McpError) and exc.error_code in {"insufficient_credits", "quota_exceeded"}:
-                        credits_exhausted = True
+                        external_stop = "外部市场数据源额度不足，本轮已停止外部查询。请联系管理员核实额度。"
+                    elif isinstance(exc, McpError) and exc.error_code == "approval_stale":
+                        external_stop = "供应商报价已变更，原审批失效。本轮已停止外部查询，未自动重试，请核实新报价。"
                     content = f"{label}：{exc}"
                 else:
                     trace_meta = _extract_tool_trace_meta(data)
@@ -782,7 +784,7 @@ class ChatGraph:
             "observations": observations,
             "remaining": remaining,
             "directory_calls": directory_calls,
-            "credits_exhausted": credits_exhausted,
+            "external_stop": external_stop,
             "tool_results": tool_results,
         }
 
@@ -795,7 +797,7 @@ class ChatGraph:
 
     @staticmethod
     def after_tools(state: ChatState) -> str:
-        if state.get("credits_exhausted") and not any(
+        if state.get("external_stop") and not any(
             not tool.connection_id for tool in state.get("tool_bindings", {}).values()
             if tool.name in LOCAL_TOOLS
         ):
@@ -824,8 +826,8 @@ class ChatGraph:
                 if stream_tokens:
                     emit({"type": "token", "content": SCOPE_HELP})
                 return {"answer": SCOPE_HELP}
-        if state.get("credits_exhausted") and not fresh:
-            notice = "外部市场数据源额度不足，本轮已停止外部查询。未取得新的市场证据，请联系管理员核实额度。"
+        if state.get("external_stop") and not fresh:
+            notice = state["external_stop"] + "未取得新的市场证据。"
             if stream_tokens:
                 emit({"type": "token", "content": notice})
             return {"answer": notice}

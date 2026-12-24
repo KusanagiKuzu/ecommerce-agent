@@ -285,6 +285,18 @@ class WatchSnapshot(Base):
     raw: Mapped[dict | None] = mapped_column(JSON)
 
 
+class ManualCollection(Base):
+    """每个关注商品只允许一个未核实的手动采集。"""
+    __tablename__ = "manual_collections"
+
+    watch_id: Mapped[int] = mapped_column(
+        ForeignKey("competitor_watches.id", ondelete="CASCADE"), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(32), unique=True)
+    connection: Mapped[dict] = mapped_column(JSON)
+    task_ref: Mapped[str | None] = mapped_column(Text)
+    blocked: Mapped[bool] = mapped_column(default=False)
+
+
 class WatchProductSearch(Base):
     __tablename__ = "competitor_product_searches"
 

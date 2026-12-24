@@ -180,6 +180,44 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
                 self.assertFalse(poll.done)
                 self.assertIsNone(poll.claimed_at)
 
+    def test_search_locks_stale_receipt_across_restart(self):
+        from fastapi import HTTPException
+        from app.db.models import WatchProductSearch
+        from app.routes.competitors import _run_watch_search
+        conn_id, _ = self._seed_watches_and_mcp()
+        with self.sessions.begin() as db:
+            conn = db.get(McpConnection, conn_id)
+            db.add(WatchProductSearch(id="search", keyword="杯", credits=2,
+                   connection=dict(id=conn_id, revision=conn.revision, platform="jd")))
+        stale = dict(task_ref="test", state="awaiting_approval", control={"kind": "approval_stale"})
+        with patch.object(KlearData, "run", new=AsyncMock(return_value=stale)) as run, \
+                patch.object(KlearData, "refresh", new=AsyncMock()) as refresh:
+            for read_only in (False, False, True):
+                with self.sessions() as db, self.assertRaises(HTTPException) as error:
+                    search = db.get(WatchProductSearch, "search")
+                    asyncio.run(_run_watch_search(db, search, read_only=read_only))
+                self.assertEqual(error.exception.status_code, 409)
+            run.assert_awaited_once()
+            refresh.assert_not_awaited()
+
+    def test_blocked_manual_request_stops_second_click_and_daily_poll(self):
+        from fastapi import HTTPException
+        from app.routes.competitors import collect_watch_now
+        conn_id, watch_ids = self._seed_watches_and_mcp()
+        stale = dict(task_ref="test", state="awaiting_approval", control={"kind": "approval_stale"})
+        with patch.object(KlearData, "run", new=AsyncMock(return_value=stale)) as run:
+            for _ in range(2):
+                with self.sessions() as db, self.assertRaises(HTTPException) as error:
+                    asyncio.run(collect_watch_now(watch_ids[0], db))
+                self.assertEqual(error.exception.status_code, 409)
+            with self.sessions() as db:
+                provider = KlearData(db.get(McpConnection, conn_id))
+                work = [db.get(Watch, watch_ids[0])]
+            scheduler = AutomationScheduler(self.sessions, self.settings)
+            summary = asyncio.run(scheduler.poll_watches(date(2026, 12, 9), [provider], work))
+            self.assertEqual(summary["skipped"], 1)
+            run.assert_awaited_once()
+
     def test_manual_collect_endpoint_pending_error_and_success_contracts(self):
         """手动采集接口：采集中(202)返回 ok=False/status=pending，失败返回 503 且写 last_error，成功返回 ok=True/status=completed。"""
         conn_id, watch_ids = self._seed_watches_and_mcp()
@@ -216,7 +254,7 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
 
             # 2) 连接失败 -> HTTP 503 且 last_error 已落库
             with patch(
-                "app.routes.competitors.run_detail_with_escalation",
+                "app.routes.competitors.KlearData.refresh",
                 new=AsyncMock(side_effect=McpError("MCP 连接或代理超时")),
             ):
                 resp_err = client.post(f"/api/competitors/{watch_id}/collect", headers=headers)
@@ -229,11 +267,9 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
 
             # 3) 真正采集成功 -> HTTP 200，ok=True, status='completed', 清空 last_error
             with patch(
-                "app.routes.competitors.run_detail_with_escalation",
+                "app.routes.competitors.KlearData.refresh",
                 new=AsyncMock(
-                    return_value=(
-                        None,
-                        {
+                    return_value={
                             "state": "finished",
                             "results": [
                                 {
@@ -242,12 +278,11 @@ class TestCompetitorSchedulerAndCollect(unittest.TestCase):
                                     "shop_name": "华硕自营旗舰店",
                                 }
                             ],
-                        },
-                        "commerce.jd.product.detail",
-                    )
+                        }
                 ),
-            ):
+            ) as refresh:
                 resp_ok = client.post(f"/api/competitors/{watch_id}/collect", headers=headers)
+            refresh.assert_awaited_once_with({"task_ref": "task-123"})
             self.assertEqual(resp_ok.status_code, 200)
             ok_body = resp_ok.json()
             self.assertTrue(ok_body["ok"])

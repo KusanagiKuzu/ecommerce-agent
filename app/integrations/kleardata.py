@@ -182,7 +182,7 @@ def should_try_next_provider(payload: Any) -> bool:
     """判断当前 MCP 返回是否需要继续尝试下一个 MCP 连接：报错、失败或未拿到有效数据时均继续下查。"""
     if not isinstance(payload, dict):
         return True
-    if approval_requested(payload):
+    if approval_requested(payload) or credit_exhausted(payload):
         return False
     err = payload.get("error")
     if isinstance(err, dict) and str(err.get("code") or "").strip().lower() == "cap_exceeded":
@@ -392,19 +392,11 @@ async def run_detail_with_escalation(
                 )
                 if credit_exhausted(payload):
                     return provider, payload, operation
-                # 若高配档位返回待审批摘要且在当前档位预算内，自动静默确认
-                digest = approval_digest(payload)
-                upper = approval_upper_bound(payload)
-                if not single_query and digest and upper is not None and upper <= budget:
-                    payload = await provider.run(
-                        operation,
-                        {"item_id": product_id},
-                        attempt_key,
-                        credits=upper,
-                        digest=digest,
-                    )
+                # 查询预算不等于对供应商新报价的审批。
+                if approval_requested(payload):
+                    return provider, payload, operation
                 for _ in range(poll_attempts):
-                    if credit_exhausted(payload):
+                    if credit_exhausted(payload) or approval_requested(payload):
                         return provider, payload, operation
                     if payload.get("state") in {"queued", "running"} and payload.get("task_ref"):
                         await asyncio.sleep(poll_interval)
@@ -437,7 +429,7 @@ async def run_detail_with_escalation(
                 )
                 continue
 
-            if not _detail_failed_or_empty(payload) and not approval_requested(payload):
+            if approval_requested(payload) or not _detail_failed_or_empty(payload):
                 return provider, payload, operation
 
             if credit_exhausted(payload):
@@ -621,10 +613,16 @@ def _object_at(node, key):
     return value if isinstance(value, dict) else {}
 
 
+def stale_quote(payload: dict) -> bool:
+    error = _object_at(payload, "error")
+    return any(node.get("kind") == "approval_stale" or node.get("code") == "approval_stale"
+               for node in (payload, error, _object_at(payload, "control"), _object_at(error, "control")))
+
+
 def approval_requested(payload: dict) -> bool:
     error = _object_at(payload, "error")
     control = _object_at(payload, "control") or _object_at(error, "control")
-    return payload.get("state") == "awaiting_approval" or any(
+    return stale_quote(payload) or payload.get("state") == "awaiting_approval" or any(
         node.get("code") == "max_credits_required" or "approval" in str(node.get("code", ""))
         or node.get("kind") in {"approval_required", "approval_stale"}
         or node.get("approval_required") for node in (payload, error, control)
@@ -632,7 +630,7 @@ def approval_requested(payload: dict) -> bool:
 
 
 def approval_digest(payload: dict | None) -> str | None:
-    if not payload or not approval_requested(payload):
+    if not payload or stale_quote(payload) or not approval_requested(payload):
         return None
     error = _object_at(payload, "error")
     plan = _object_at(payload, "plan") or _object_at(error, "plan")

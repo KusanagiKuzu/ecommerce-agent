@@ -13,6 +13,7 @@ from sqlalchemy import func, select, update
 from app.agents.llm import ModelError
 from app.db.models import (
     DailyReport,
+    ManualCollection,
     McpConnection,
     StoreDaily,
     Watch,
@@ -395,8 +396,8 @@ class AutomationScheduler:
                     return summary
                 primary = live_providers[0]
                 poll = db.get(WatchPoll, (day, watch.id))
-                current = db.get(Watch, watch.id)
-                if not current or not current.active:
+                current = db.get(Watch, watch.id, with_for_update=True)
+                if not current or not current.active or db.get(ManualCollection, watch.id):
                     summary["skipped"] += 1
                     continue
                 if poll is None:
@@ -418,12 +419,10 @@ class AutomationScheduler:
                         result={},
                     )
                     db.add(task)
-                elif is_failover_error(task.result) or task.connection not in [
-                    p.reference for p in live_providers
-                ]:
-                    # 若上次失败或原连接已停用/变更，允许重置并顺延当前可用连接重试
-                    task.connection = primary.reference
-                    task.result = {}
+                elif task.connection not in [p.reference for p in live_providers]:
+                    current.last_error = "原采集连接已停用或发生变更，请核对原任务。"
+                    summary["skipped"] += 1
+                    continue
                 payload = task.result
                 bound_ref = task.connection
                 poll.claimed_at = claim
@@ -442,47 +441,19 @@ class AutomationScheduler:
                         watch.platform,
                         watch.product_id,
                         key,
+                        single_query=True,
                         poll_attempts=2,
                         poll_interval=2.0,
                     )
                 elif payload.get("task_ref"):
-                    try:
-                        payload = await active_provider.refresh(payload)
-                        if (
-                            not credit_exhausted(payload) and payload.get("state") == "finished"
-                            and "result_pages" not in payload
-                            and "results" not in payload
-                        ):
-                            payload = await active_provider.refresh(payload)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        code = getattr(exc, "error_code", None) or "mcp_error"
-                        payload = {"error": {"code": code, "message": str(exc) or type(exc).__name__}}
-                    # 若原异步任务失败或完成但无有效商品字段，自动顺延其余连接重试
-                    refreshed_pending = payload.get("state") in {"queued", "running", "cancel_requested"}
-                    refreshed_fields = (
-                        detail_snapshot(payload)
-                        if not refreshed_pending and not is_failover_error(payload) and not approval_requested(payload)
-                        else {}
-                    )
-                    if not refreshed_pending and not refreshed_fields and not credit_exhausted(payload):
-                        backups = [p for p in live_providers if p.reference != active_provider.reference]
-                        if backups:
-                            active_provider, payload, _used_op = await run_detail_with_escalation(
-                                backups,
-                                watch.platform,
-                                watch.product_id,
-                                sha256(f"{key}:failover".encode()).hexdigest(),
-                                poll_attempts=2,
-                                poll_interval=2.0,
-                            )
+                    # 仅续读原任务。读取异常时保留引用，不能因缺少字段而再次付费。
+                    payload = await active_provider.refresh(payload)
                 error = payload.get("error") or payload.get("read_error")
                 pending = payload.get("state") in {"queued", "running", "cancel_requested"}
                 approval_required = approval_requested(payload)
                 fields = (
                     detail_snapshot(payload)
-                    if not pending and not approval_required
+                    if not pending and not approval_required and not error
                     else {}
                 )
                 if fields:
@@ -501,7 +472,7 @@ class AutomationScheduler:
                 else:
                     problem = None
                 failed_result = bool(error) or is_failover_error(payload)
-                done = bool(fields) or credit_exhausted(payload) or approval_required or (
+                done = bool(fields) or credit_exhausted(payload) or approval_required or bool(error and not payload.get("task_ref")) or (
                     not pending and not failed_result and not payload.get("read_error")
                 )
             except asyncio.CancelledError:

@@ -10,7 +10,7 @@ from sqlalchemy import delete, select
 
 from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
-from app.db.models import McpConnection, Watch, WatchProductSearch, WatchSnapshot
+from app.db.models import ManualCollection, McpConnection, Watch, WatchProductSearch, WatchSnapshot
 from app.db.session import begin_immediate, dialect_insert
 from app.deps import get_db
 from app.integrations.kleardata import (
@@ -25,8 +25,8 @@ from app.integrations.kleardata import (
     market_provider,
     market_providers,
     run_detail_with_escalation,
-    run_with_failover,
-    should_try_next_provider,
+    stale_quote,
+    credit_exhausted,
 )
 from app.integrations.market_platforms import load_market_platforms
 from app.integrations.mcp_client import McpError, market_connections
@@ -74,7 +74,7 @@ def watch_payload(row):
     if last_error == "服务未提供可保存的竞品字段":
         last_error = "服务未提供可保存的商品字段"
     elif last_error == "insufficient_credits":
-        last_error = "外部数据源可用额度不足（已支持自动切换备用连接，请点击立即采集）"
+        last_error = "外部数据源可用额度不足，已停止采集，请先核实额度"
     return {
         "id": row.id,
         "name": row.name,
@@ -135,8 +135,10 @@ async def _create_watch_search(db, body, search_id):
                 f"watch-search-{search_id}" if is_task else f"watch-preview-{search_id}",
                 credits=0 if is_task else None,
             )
-        except (McpError, ProviderError, Exception):
-            continue
+        except Exception as exc:
+            raise HTTPException(502, "未能确认报价，已停止搜索。") from exc
+        if credit_exhausted(quote) or (isinstance(quote, dict) and stale_quote(quote)):
+            raise HTTPException(409, "额度不足或报价失效，已停止搜索。")
         if not isinstance(quote, dict) or is_failover_error(quote):
             continue
         meta = quote.get("meta") or {}
@@ -178,22 +180,28 @@ async def _create_watch_search(db, body, search_id):
 
 
 async def _run_watch_search(db, search, *, read_only=False):
+    # 抢占发送权并在联网前落库。并发点击以及超时后同一请求均只允许续读。
+    db.commit()
+    begin_immediate(db)
+    search = db.scalar(select(WatchProductSearch).filter_by(id=search.id)
+                       .execution_options(populate_existing=True).with_for_update())
+    if search is None:
+        raise HTTPException(404, "商品搜索不存在。")
     if search.items is not None:
         return {"items": search.items}
     reference = search.connection
     platform = reference.get("platform", "jd")
     task_ref = reference.get("task_ref")
+    if reference.get("blocked"):
+        raise HTTPException(409, "原搜索需要重新核实报价或额度，未重复提交。")
+    if not task_ref and reference.get("submitted"):
+        raise HTTPException(409, "已发送查询，结果未确认。请核对原任务，未重复提交。")
     if not task_ref and read_only:
         raise HTTPException(409, "商品搜索尚未启动。")
-    all_available = market_providers(db)
     try:
         provider = market_provider(db, search.connection)
-    except ProviderError:
-        provider = all_available[0]
-        task_ref = None
-    backup_providers = [
-        p for p in all_available if p.reference != provider.reference
-    ]
+    except ProviderError as exc:
+        raise HTTPException(409, "原数据源不可用，未改用其他连接。") from exc
     key = (
         f"watch-search-{search.id}"
         if "platform" in reference
@@ -203,87 +211,41 @@ async def _run_watch_search(db, search, *, read_only=False):
     credits = search.credits
     if credits > MCP_QUERY_CREDIT_LIMIT:
         raise HTTPException(409, "本次搜索数据范围过大，请缩小搜索关键词后重试。")
+    if not task_ref:
+        quote = reference.get("quote")
+        if quote and (stale_quote(quote) or not approval_digest(quote)):
+            raise HTTPException(409, "原报价已失效，未提交查询。")
+        reference = {**reference, "submitted": True}
+        search.connection = reference
     db.commit()
 
-    async def _try_backups(candidates: list[KlearData]):
-        nonlocal provider, key, reference
-        failover_key = uuid4().hex
-        fb_provider, fb_result = await run_with_failover(
-            candidates,
-            operation,
-            inputs,
-            failover_key,
-            credits=credits,
-        )
-        if approval_requested(fb_result):
-            fb_upper = approval_upper_bound(fb_result)
-            fb_digest = approval_digest(fb_result)
-            if fb_upper is not None and 0 < fb_upper <= MCP_QUERY_CREDIT_LIMIT and fb_digest:
-                try:
-                    fb_result = await fb_provider.run(
-                        operation, inputs, failover_key, credits=fb_upper, digest=fb_digest
-                    )
-                except (McpError, ProviderError) as exc:
-                    fb_result = {"error": {"code": "mcp_error", "message": str(exc)}}
-        if fb_result.get("task_ref") and fb_result.get("state") == "finished" and "result_pages" not in fb_result:
-            try:
-                fb_result = await fb_provider.refresh(fb_result)
-            except (McpError, ProviderError) as exc:
-                fb_result = {"error": {"code": "mcp_error", "message": str(exc)}}
-        provider = fb_provider
-        key = failover_key
-        reference = {**reference, **provider.reference}
-        reference.pop("task_ref", None)
-        begin_immediate(db)
-        row_search = db.get(WatchProductSearch, search.id)
-        if row_search is not None:
-            row_search.connection = reference
-        db.commit()
-        return fb_result
-
-    if task_ref:
-        try:
+    # 状态读取永远不能创建新任务。报价变更也不能沿用原选择自动确认。
+    try:
+        if task_ref:
             result = await provider.refresh({"task_ref": task_ref})
-        except (McpError, ProviderError) as exc:
-            result = {"error": {"code": "mcp_error", "message": str(exc)}}
-        if should_try_next_provider(result) and backup_providers:
-            result = await _try_backups(backup_providers)
-    else:
-        quote = reference.get("quote")
-        try:
-            result = await provider.run(
-                operation, inputs, key, credits=credits, digest=approval_digest(quote)
-            )
-            if quote and approval_requested(result):
-                ref = result.get("task_ref") or quote.get("task_ref")
-                renewed = await (
-                    provider.task_status(ref)
-                    if ref
-                    else provider.find_approval(operation, key)
-                )
-                updated, digest = approval_upper_bound(renewed), approval_digest(renewed)
-                if renewed.get("state") in {"queued", "running", "finished"}:
-                    result = renewed
-                elif updated is not None and 0 < updated <= MCP_QUERY_CREDIT_LIMIT and digest:
-                    result = await provider.run(
-                        operation, inputs, key, credits=updated, digest=digest
-                    )
-            if result.get("task_ref") and result.get("state") == "finished" and "result_pages" not in result:
+        else:
+            result = await provider.run(operation, inputs, key, credits=credits, digest=approval_digest(quote))
+            if result.get("task_ref"):
+                reference = {**reference, "task_ref": result["task_ref"]}
+                search.connection = reference
+                db.commit()
+            if (result.get("task_ref") and result.get("state") == "finished"
+                    and "result_pages" not in result and not approval_requested(result)
+                    and not credit_exhausted(result)):
                 result = await provider.refresh(result)
-        except (McpError, ProviderError) as exc:
-            result = {"error": {"code": "mcp_error", "message": str(exc)}}
-        pending_now = result.get("state") in {"queued", "running", "cancel_requested"} and bool(
-            result.get("task_ref")
-        )
-        parsed_empty = (not pending_now) and not watch_search_items(platform, result)
-        if (should_try_next_provider(result) or parsed_empty) and backup_providers:
-            result = await _try_backups(backup_providers)
+    except (McpError, ProviderError, TimeoutError) as exc:
+        raise HTTPException(502, "商品查询结果未确认，请核对原任务。") from exc
+    if approval_requested(result) or credit_exhausted(result):
+        search.connection = {**reference, "blocked": True}
+        db.commit()
+    if stale_quote(result):
+        raise HTTPException(409, "商品搜索报价已变更，原审批失效，未自动重试。")
     meta = result.get("meta")
     meta = meta if isinstance(meta, dict) else {}
     if approval_requested(result) or meta.get("approval_required"):
         raise HTTPException(409, "本次搜索数据范围过大或需要额外授权，请缩小搜索关键词后重试。")
     err = result.get("error")
-    if isinstance(err, dict) and (err.get("code") == "insufficient_credits" or err.get("status") == 402):
+    if credit_exhausted(result):
         raise HTTPException(502, "外部数据源当前可用额度不足，请联系管理员检查数据源账户状态。")
     if err or result.get("read_error") or meta.get("status") == "preview":
         raise HTTPException(502, "外部数据源暂未返回可读取的商品搜索结果。")
@@ -414,23 +376,34 @@ def _record_watch_error(db, watch_id: int, message: str) -> None:
 
 @router.post("/{watch_id}/collect")
 async def collect_watch_now(watch_id: int, db=Depends(get_db)):
-    row = _get_watch(db, watch_id)
-    operation = DETAIL_OPERATIONS.get(row.platform)
-    if not operation:
+    begin_immediate(db)
+    row = db.scalar(select(Watch).filter_by(id=watch_id).with_for_update())
+    if row is None:
+        raise HTTPException(404, "关注的商品不存在")
+    if row.platform not in DETAIL_OPERATIONS:
         raise HTTPException(422, f"暂不支持手动采集该平台商品：{row.platform}")
-    providers = market_providers(db)
-    product_id = row.product_id
-    platform = row.platform
+    job = db.get(ManualCollection, watch_id)
+    if job:
+        if job.blocked or not job.task_ref:
+            raise HTTPException(409, "原采集需要人工核实，未重复提交。")
+        try:
+            provider = market_provider(db, job.connection)
+        except ProviderError as exc:
+            raise HTTPException(409, "原采集连接不可用，未切换数据源。") from exc
+    else:
+        provider = market_providers(db)[0]
+        job = ManualCollection(watch_id=watch_id, request_key=uuid4().hex, connection=provider.reference)
+        db.add(job)
+    key, task_ref = job.request_key, job.task_ref
+    platform, product_id = row.platform, row.product_id
     db.commit()
 
-    key = uuid4().hex
     try:
-        provider, payload, _used_op = await run_detail_with_escalation(
-            providers,
-            platform,
-            product_id,
-            key,
-        )
+        if task_ref:
+            payload = await provider.refresh({"task_ref": task_ref})
+        else:
+            _, payload, _ = await run_detail_with_escalation(
+                [provider], platform, product_id, key, single_query=True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -440,11 +413,27 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
         raise HTTPException(status_code, f"本次商品快照采集失败：{err_msg}") from None
 
     error = payload.get("error") or payload.get("read_error")
+    begin_immediate(db)
+    current = db.scalar(select(ManualCollection).filter_by(watch_id=watch_id, request_key=key)
+                        .execution_options(populate_existing=True).with_for_update())
+    if not current or current.blocked:
+        raise HTTPException(409, "采集状态已更新，请刷新查看。")
+    ref = payload.get("task_ref")
+    if ref and task_ref and ref != task_ref:
+        raise HTTPException(409, "回执与原任务不符，未保存快照。")
+    if ref:
+        current.task_ref = ref
+    current.blocked = approval_requested(payload) or credit_exhausted(payload)
+    db.commit()
     if approval_requested(payload):
-        msg = "本次采集数据范围过大或需要额外确认。"
+        msg = "采集报价已变更，原审批失效，未自动重试。" if stale_quote(payload) else "本次采集需要额外确认。"
         _record_watch_error(db, watch_id, msg)
         raise HTTPException(409, msg)
-    if payload.get("state") in {"queued", "running", "cancel_requested"}:
+    if credit_exhausted(payload):
+        msg = "外部数据源可用额度不足，已停止采集。"
+        _record_watch_error(db, watch_id, msg)
+        raise HTTPException(409, msg)
+    if not error and payload.get("state") in {"queued", "running", "cancel_requested"}:
         pending_msg = "数据源仍在采集中，暂未生成新快照，请稍等几秒后再次点击「立即采集」。"
         _record_watch_error(db, watch_id, pending_msg)
         return JSONResponse(
@@ -457,7 +446,7 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
             },
         )
 
-    fields = detail_snapshot(payload)
+    fields = {} if error else detail_snapshot(payload)
     if not fields:
         if isinstance(error, dict):
             code = str(error.get("code") or "").lower()
@@ -474,6 +463,9 @@ async def collect_watch_now(watch_id: int, db=Depends(get_db)):
         raise HTTPException(502, msg)
 
     begin_immediate(db)
+    completed = db.execute(delete(ManualCollection).filter_by(watch_id=watch_id, request_key=key, blocked=False))
+    if completed.rowcount != 1:
+        raise HTTPException(409, "采集状态已更新，请刷新查看。")
     target = _get_watch(db, watch_id)
     target.last_error = None
     snap = WatchSnapshot(

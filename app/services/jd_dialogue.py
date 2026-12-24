@@ -1,0 +1,114 @@
+"""模拟店多轮调查。模型可选只读方向，不能生成业务指令或改变调查对象。"""
+import asyncio
+import json
+import re
+from datetime import timedelta
+
+from sqlalchemy import select
+
+from app.db.models import ConversationSession, Investigation, StoreDaily
+from app.services.chat_evidence import ReplayAccess
+from app.services.simulated_store import CATALOG, STORE, clock, comparison
+
+TOPICS = {"diagnosis", "inventory", "market", "experience", "options", "review", "progress"}
+PROMPT = """本会话正在调查模拟店订单下降。根据上轮方向和用户这句话选择一个只读方向。
+只返回 JSON 对象，唯一字段 topic。diagnosis 表示流量、转化或订单原因，inventory 表示库存、缺货，
+market 表示同行、竞品、价格与促销，experience 表示历史经验，options 表示下一步建议，
+review 表示实验效果复盘，progress 表示最新进展。无关、歧义或要求修改时用 unknown。"""
+
+
+def local_topic(text):
+    if re.fullmatch(r"(?:好的?|同意|可以|批准|就按这个|按你说的|照办|执行吧)[。！!]?", text):
+        return "clarify"
+    if re.search(r"批准|同意|执行|确认|停止|撤回|拒绝|提交|修改|关联|改成|改为|调到|降到", text):
+        return None
+    for topic, pattern in (
+        ("experience", r"以前.*(?:试|做|经验|效果)|历史经验|上次.*(?:教训|经验|试过)"),
+        ("review", r"(试价|这次|实验|方案|调整).*(效果|复盘|管用|有用|值得|赚了|有效)"),
+        ("market", r"竞品|同行|对手|别人家|同款.*(?:价|券)"),
+        ("inventory", r"库存|缺货|断货|没货"),
+        ("options", r"接下来.*(?:做|办)|怎么办|什么建议|什么方案|怎么应对|怎么改善"),
+        ("progress", r"好转|恢复了|新进展|进展如何"),
+        ("diagnosis", r"流量|访客|转化|下单率|掉单|订单.*(?:少|降|跌|掉)|继续查|接着查|查一下原因|原因不明"),
+    ):
+        if re.search(pattern, text):
+            return topic
+    return None
+
+
+async def route(sessions, context, llm):
+    if (not getattr(sessions, "kw", {}).get("info", {}).get("jd_simulation")
+            or context.get("skill")):
+        return None
+    text = context["message"].strip()
+    if not text or len(text) > 240 or re.search(r"批准|同意|确认|执行|提交|撤回|停止|拒绝", text):
+        return None
+    from app.services.order_investigations import sources
+    with sessions() as db:
+        session = db.get(ConversationSession, context["conversation_id"])
+        if not session or session.user_id != context["user_id"]:
+            return None
+        meta = session.metadata_json or {}
+        if not (meta.get("jd_main") or meta.get("order_case_id")):
+            return None
+        query = select(Investigation).filter_by(owner=session.user_id, store=STORE, platform="jd",
+            alert_type="orders_drop").where(Investigation.status.in_(("processing", "needs_data")))
+        if meta.get("order_case_id"):
+            query = query.where(Investigation.id == meta["order_case_id"])
+        cases = db.scalars(query.limit(2)).all()
+        day = db.scalar(select(clock.c.through))
+        if len(cases) != 1 or not day or not ReplayAccess(db, session.user_id).check_sources(
+                session.id, sources(cases[0], day)):
+            return None
+        case_id = cases[0].id
+        last = meta.get("jd_dialogue", {})
+        prior = last.get("topic") if last.get("case") == case_id else None
+    if not getattr(llm, "api_key", ""):
+        if re.search(r"隔壁|别家|对家|友商|其他店铺", text):
+            return case_id, "market"
+        if re.search(r"来逛|掏钱|进店|成交率|没人买|下单的人", text):
+            return case_id, "diagnosis"
+        return None
+    messages = [{"role": "system", "content": PROMPT},
+                {"role": "user", "content": json.dumps({"prior": prior, "question": text}, ensure_ascii=False)}]
+    try:
+        result = await asyncio.to_thread(llm.complete, messages, structured=True, concise=True)
+        parsed = json.loads(result["content"])
+        if (isinstance(parsed, dict) and set(parsed) == {"topic"} and parsed["topic"] in TOPICS
+                and not result.get("tool_calls")):
+            return case_id, parsed["topic"]
+    except Exception:
+        return case_id, "unknown"
+    return None
+
+
+def options(db, case, day):
+    label = f"{STORE} · {case.sku}。"
+    periods = comparison(db, day, 3, case.sku, columns=("orders", "visitors", "units", "sales"))
+    old, new = periods["previous"], periods["current"]
+    if not new.get("visitors") or not old.get("visitors") or not new.get("units"):
+        return label + "最近两期数据不足，建议维持原价，先补齐订单、访客和成交额。"
+    if new["orders"] >= old["orders"]:
+        return label + "最近三日订单未继续下降，先观察，不建议扩大投入。"
+    expected = new["visitors"] * old["orders"] / old["visitors"]
+    focus = ("先检查流量来源与推广变化" if old["orders"] - expected > expected - new["orders"]
+             else "先核查详情页、配送和优惠条件对下单转化的影响")
+    note = label + focus + "。缺少可比报价时建议维持原价。"
+    if case.sku != CATALOG[3] or day > case.date + timedelta(days=2) or new["sales"] != new["units"] * 74:
+        return note + "当前款式、价格或报价时效不满足模拟实验条件。"
+    return note + "可用模拟竞品 A 做对照，再拟定试价、商家券或广告方案。未改价或花费。"
+
+
+def inventory(db, case, context):
+    source = dict(context["plan_sources"][0], evidence_tool="query_inventory", ref="query_inventory",
+                  title="模拟店库存日报")
+    if not ReplayAccess(db, context["user_id"]).check_sources(context["conversation_id"], [source]):
+        return "库存读取未获授权，无法判断是否缺货。"
+    context["plan_sources"].append(source)
+    rows = db.scalars(select(StoreDaily).filter_by(store=STORE, platform="jd", sku=case.sku).where(
+        StoreDaily.day.between(case.date - timedelta(days=2), case.date)).order_by(StoreDaily.day)).all()
+    if len(rows) != 3 or any(row.stock is None or row.stock < 0 for row in rows):
+        return "掉单期库存日报不完整，暂不能排除缺货。"
+    lowest = min(rows, key=lambda r: r.stock)
+    conclusion = "存在日末售罄记录，需核查缺货时段。" if not lowest.stock else "日末未见售罄，仍需分时记录排除日内断货。"
+    return f"{case.sku} 掉单期三日日末库存最低 {lowest.stock} 件（{lowest.day}）。{conclusion}"

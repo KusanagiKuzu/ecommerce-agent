@@ -11,7 +11,7 @@ from app.db.models import (
 )
 from app.db.session import begin_immediate, dialect_insert
 from app.services.chat_evidence import HIDDEN, ReplayAccess
-from app.services import jd_market, jd_monitor, simulated_prices as prices
+from app.services import jd_dialogue, jd_market, jd_monitor, simulated_prices as prices
 from app.services.simulated_store import CATALOG, STORE, clock, comparison
 
 
@@ -261,7 +261,7 @@ def recent_report(db, context):
     return "\n\n".join(lines)
 
 
-def followup(sessions, context):
+def followup(sessions, context, *, direction=None):
     if not getattr(sessions, "kw", {}).get("info", {}).get("jd_simulation"):
         return None
     text = context["message"].strip()
@@ -274,15 +274,20 @@ def followup(sessions, context):
     change = jd_market.WRITE.fullmatch(text)
     market = change or jd_market.READ.fullmatch(text)
     memory = text.rstrip("？?。") in ("查看经营经验", "这个商品以前试过什么", "有什么历史经验")
-    command = memory or market or prices.COMMAND.fullmatch(text)
-    if not command and not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
+    alias = {
+        "确认关联模拟竞品A": "确认关联模拟竞品 A", "确认关联模拟竞品 A": "确认关联模拟竞品 A",
+        "用模拟竞品A做对照": "确认关联模拟竞品 A", "拟一份模拟试价方案": "提出调价方案",
+        "给我一份模拟调价方案": "提出调价方案",
+    }.get(text.rstrip("。"))
+    command = alias or memory or market or prices.COMMAND.fullmatch(text)
+    topic = None if command else (direction[1] if direction else jd_dialogue.local_topic(text))
+    if not command and not topic:
         return None
     cid, username = context["conversation_id"], context["user_id"]
     with sessions.begin() as db:
-        if command:
-            begin_immediate(db)
-            db.execute(select(clock).with_for_update()).one()
-        session = db.get(ConversationSession, cid)
+        begin_immediate(db)
+        db.execute(select(clock).with_for_update()).one()
+        session = db.get(ConversationSession, cid, with_for_update=True)
         if not session or session.user_id != username:
             return HIDDEN if command else None
         meta = session.metadata_json or {}
@@ -309,13 +314,40 @@ def followup(sessions, context):
         if len(matched or cases) != 1:
             return "有多个掉单调查，请在追问中指定商品。" + "、".join(c.sku for c in cases)
         case = (matched or cases)[0]
+        if direction and (case.id != direction[0] or topic not in jd_dialogue.TOPICS):
+            return "调查对象或问题方向不明确，请说明要核对的商品和指标。未执行操作。"
         day = db.scalar(select(clock.c.through))
         if not day or day < case.date or not access.check_sources(cid, sources(case, day)):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
-        if memory:
+        if alias:
+            text = alias + (f" #{case.id}" if alias.startswith("确认关联") else "")
+        if topic == "clarify":
+            return "尚未执行。请在经营任务中心核对具体方案与版本，再明确批准。"
+        if topic:
+            session.metadata_json = {**meta, "jd_dialogue": {"case": case.id, "topic": topic}}
+        if memory or topic == "experience":
             from app.services.jd_experience import recall
             return recall(db, case, context)
+        if topic == "inventory":
+            return f"{STORE} · " + jd_dialogue.inventory(db, case, context)
+        if topic == "review":
+            return prices.handle(db, case, "查看经营复盘", day)
+        if topic == "options":
+            from app.services.jd_experience import recall
+            prior = recall(db, case, context)
+            trial = prices.read(db, case.id)
+            if trial and trial.get("version"):
+                return prices.summary(trial) + "\n\n" + prior
+            return jd_dialogue.options(db, case, day) + "\n\n" + prior
+        if topic == "market":
+            source = market_source(context["plan_sources"])
+            if not access.check_sources(cid, [source]):
+                return "当前没有关注商品读取权限，未发起外部请求。"
+            context["plan_sources"].append(source)
+            report = jd_market.report(db, case, source)
+            tracked, _ = jd_monitor.monitor(db, case, day, source)
+            return f"{report}\n\n{tracked}\n\n只核对已有记录，未新采集。不能据此认定竞品导致掉单。"
         if command:
             if prices.is_decision(text) and (
                     context.get("skill") or username != "admin"):
@@ -337,7 +369,7 @@ def followup(sessions, context):
                 return report + "\n\n" + prices.handle(db, case, text, day)
             return prices.handle(db, case, text, day)
         update = progress(db, case, day)
-        if re.search(r"有新进展吗|掉单有好转吗|恢复了吗", text):
+        if topic == "progress":
             return update or "本案尚无新的完整经营日，暂时无法判断是否恢复。"
 
         result = comparison(db, case.date, 3, case.sku)
@@ -350,9 +382,14 @@ def followup(sessions, context):
         if current >= prior:
             return prefix + f"订单从 {prior} 单变为 {current} 单，这两期未见掉单。"
         expected = new["visitors"] * prior / old["visitors"]
+        difference = abs(current - expected) - abs(expected - prior)
+        driver = ("两项变化对应的差额相同" if abs(difference) < .01 else
+                  ("转化率" if difference > 0 else "访客量") + "变化对应的订单差额更大")
+        stock = jd_dialogue.inventory(db, case, context)
         return (prefix + f"访客从 {old['visitors']} 变为 {new['visitors']}，订单从 {prior} 变为 {current}，"
                 f"转化率从 {prior / old['visitors']:.2%} 变为 {current / new['visitors']:.2%}。"
                 f"按原转化率估算，新访客量对应 {expected:.1f} 单。"
                 f"订单变化中，访客量对应 {expected - prior:+.1f} 单，转化率对应 {current - expected:+.1f} 单。"
-                "这是算术拆分。仍缺同期、同规格的竞品到手价，无法认定竞品降价导致掉单。"
+                f"这是算术拆分，{driver}。{stock}"
+                "仍缺同期、同规格的竞品到手价，无法认定竞品降价导致掉单。"
                 + ("\n\n" + update if update else ""))

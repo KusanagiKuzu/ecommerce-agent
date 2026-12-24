@@ -613,6 +613,12 @@ class OrchestratorGraph:
         from app.services.order_investigations import followup
         answer = followup(self.sessions, context)
         if answer is None:
+            from app.services.jd_dialogue import route
+            direction = await route(self.sessions, context, self.llm)
+            _check_cancelled(effective_cancel)
+            if direction:
+                answer = followup(self.sessions, context, direction=direction)
+        if answer is None:
             answer = await plan_answer(self.chat_graph, context, effective_cancel)
         if answer is not None:
             _check_cancelled(effective_cancel)

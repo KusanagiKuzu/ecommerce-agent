@@ -79,7 +79,7 @@ class ReplayAccess:
             if "order_case_id" in src:
                 case = self.db.get(Investigation, src["order_case_id"])
                 if (not case or case.owner != self.username or case.alert_type != "orders_drop"
-                        or case.date.isoformat() != scope.get("end")
+                        or case.date.isoformat() != scope.get("case_day", scope.get("end"))
                         or any(scope.get(k) != getattr(case, k) for k in ("store", "platform", "sku"))):
                     return False
             case_id = src.get("case_id")

@@ -86,6 +86,22 @@ class ShopTests(TestCase):
         answer = followup(self.sessions, ctx)
         for value in ("500", "314", "-10.0", "-176.0", "无法认定"):
             self.assertIn(value, answer)
+        tomorrow = self.day + timedelta(days=1)
+        open_alerts(self.sessions, tomorrow)
+        self.assertNotIn("跟进（模拟）", followup(self.sessions, ctx))
+        advance(self.sessions, tomorrow)
+        for _ in range(2):
+            open_alerts(self.sessions, tomorrow)
+        with self.sessions() as db:
+            self.assertEqual(db.query(ConversationMessage).count(), 4)
+            self.assertEqual(db.query(Investigation).count(), 1)
+            last = db.scalar(select(ConversationMessage).order_by(ConversationMessage.id.desc()))
+            self.assertIn(str(tomorrow), ReplayAccess(db, "admin").content(last))
+        self.assertIn("跟进（模拟）", followup(self.sessions, ctx))
+        self.assertIn("-176.0", followup(self.sessions, ctx))
+        with self.sessions.begin() as db:
+            db.execute(delete(StoreDaily).where(StoreDaily.day == tomorrow))
+        self.assertIn("缺失", followup(self.sessions, dict(ctx, message="有新进展吗")))
         with self.sessions.begin() as db:
             db.execute(delete(StoreMembership))
             self.assertEqual(ReplayAccess(db, "admin").content(db.scalar(select(ConversationMessage))), HIDDEN)

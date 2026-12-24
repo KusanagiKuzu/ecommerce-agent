@@ -14,22 +14,67 @@ from app.services.chat_evidence import HIDDEN, ReplayAccess
 from app.services.simulated_store import STORE, clock, comparison
 
 
-def sources(case):
+def sources(case, through=None):
     scope = dict(store=case.store, platform=case.platform, sku=case.sku,
-                 start=(case.date - timedelta(days=5)).isoformat(), end=case.date.isoformat())
+                 start=(case.date - timedelta(days=5)).isoformat(), end=(through or case.date).isoformat(),
+                 case_day=case.date.isoformat())
     return [dict(ref=tool, title="模拟店经营日报", history_scope=scope, evidence_tool=tool,
                  order_case_id=case.id) for tool in ("query_sales", "query_traffic", "query_alerts")]
+
+
+def progress(db, case, day):
+    """保留首案日期。新增完整经营日只与前一日比较，缺报不移期。"""
+    if day <= case.date:
+        return ""
+    result = comparison(db, day, 1, case.sku)
+    prior, current = result["previous"], result["current"]
+    prefix = f"{day} 跟进（模拟） · {case.sku}，"
+    gaps = [str(p["end"]) for p in (prior, current) if p["missing_or_incomplete_by_date"]]
+    if gaps:
+        return prefix + "、".join(gaps) + " 日报缺失或不完整，暂不判断恢复情况。"
+    rate = f"{current['orders'] / current['visitors']:.2%}" if current["visitors"] else "无法计算"
+    return (prefix + f"订单从 {prior['end']} 的 {prior['orders']} 单变为 {current['orders']} 单，"
+            f"当日访客 {current['visitors']}，转化率 {rate}。单日变化不足以判断是否恢复。")
+
+
+def report_progress(db, owner, day):
+    cases = db.scalars(select(Investigation).filter_by(
+        store=STORE, platform="jd", owner=owner.username, alert_type="orders_drop").where(
+        Investigation.status.in_(["processing", "needs_data"]), Investigation.date < day
+    ).with_for_update()).all()
+    for case in cases:
+        evidence = sources(case, day)
+        access = ReplayAccess(db, owner.username)
+        sessions = db.scalars(select(ConversationSession).filter_by(user_id=owner.username).where(
+            ConversationSession.metadata_json["jd_main"].as_boolean().is_(True)
+            | (ConversationSession.metadata_json["order_case_id"].as_integer() == case.id)
+        ).with_for_update()).all()
+        for session in sessions:
+            meta = session.metadata_json or {}
+            seen = meta.get("order_progress", {})
+            if seen.get(str(case.id), "") >= day.isoformat():
+                continue
+            if not access.check_sources(session.id, evidence):
+                continue
+            session.metadata_json = {**meta, "order_progress": {**seen, str(case.id): day.isoformat()}}
+            session.updated_at = utc_now()
+            db.add(ConversationMessage(conversation_id=session.id, role="assistant",
+                                       content=progress(db, case, day), sources=evidence))
+        db.flush()
 
 
 def open_alerts(sessions, day):
     with sessions.begin() as db:
         begin_immediate(db)
-        db.execute(select(clock).with_for_update()).one()
+        through = db.scalar(select(clock.c.through).with_for_update())
+        if not through or day > through:
+            return
         owner = db.scalar(select(User).join(StoreMembership).filter(
             StoreMembership.store == STORE, StoreMembership.platform == "jd",
             User.username == "admin", User.is_active.is_(True)))
         if not owner:
             return
+        report_progress(db, owner, day)
         alerts = db.scalars(select(AlertTask).filter_by(
             store=STORE, date=day, alert_type="orders_drop", status="pending").order_by(AlertTask.id))
         for alert in alerts:
@@ -114,7 +159,7 @@ def followup(sessions, context):
                     r"(?:生意|经营|营业)(?:情况|状态|表现)?(?:怎么样|如何|怎样)?[？。?！!]*", text):
         with sessions() as db:
             return recent_report(db, context)
-    if not re.search(r"继续查|接着查|原因不明|为什么掉单|订单为什么|掉单原因|查一下原因", text):
+    if not re.search(r"继续查|接着查|原因不明|有新进展吗|掉单有好转吗|恢复了吗|为什么掉单|订单为什么|掉单原因|查一下原因", text):
         return None
     cid, username = context["conversation_id"], context["user_id"]
     with sessions() as db:
@@ -139,7 +184,14 @@ def followup(sessions, context):
         if len(matched or cases) != 1:
             return "有多个掉单调查，请在追问中指定商品。" + "、".join(c.sku for c in cases)
         case = (matched or cases)[0]
-        context["plan_sources"] = sources(case)
+        day = db.scalar(select(clock.c.through))
+        if not day or day < case.date or not access.check_sources(cid, sources(case, day)):
+            return HIDDEN
+        context["plan_sources"] = sources(case, day)
+        update = progress(db, case, day)
+        if re.search(r"有新进展吗|掉单有好转吗|恢复了吗", text):
+            return update or "本案尚无新的完整经营日，暂时无法判断是否恢复。"
+
         result = comparison(db, case.date, 3, case.sku)
         old, new = result["previous"], result["current"]
         prefix = (f"{STORE} · {case.sku}，{old['start']} 至 {old['end']} 对比 "
@@ -152,4 +204,5 @@ def followup(sessions, context):
                 f"转化率从 {prior / old['visitors']:.2%} 变为 {current / new['visitors']:.2%}。"
                 f"按原转化率估算，新访客量对应 {expected:.1f} 单。"
                 f"订单变化中，访客量对应 {expected - prior:+.1f} 单，转化率对应 {current - expected:+.1f} 单。"
-                "这是算术拆分。仍缺同期、同规格的竞品到手价，无法认定竞品降价导致掉单。")
+                "这是算术拆分。仍缺同期、同规格的竞品到手价，无法认定竞品降价导致掉单。"
+                + ("\n\n" + update if update else ""))

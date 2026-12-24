@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-23 · 京东模拟店持久化与掉单追问](handoff/2026-12-23/02-jd-site.md)
+**当前交接**　[2026-12-24 · 模拟店恢复、报价失效与跨日跟进](handoff/2026-12-24/01-jd-recovery.md)
+
+[同站回执与跨日验证](verification/2026-12-24/jd-recovery.md)
 
 [已批准产品规划](design/2026-12-23/aura-plan.md) · [阶段 0–7 开发与验收](design/2026-12-23/stage-roadmap.md) · [阶段 0 实测](verification/2026-12-23/stage0.md) · [模拟店与同站复测](verification/2026-12-23/jd-site.md)
 

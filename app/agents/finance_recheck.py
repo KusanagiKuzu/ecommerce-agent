@@ -107,6 +107,66 @@ def _render(report, scope):
             "sources": [{"ref": "本地1", "title": title, "finance_scope": scope}]}
 
 
+async def jd_profit(context, request, cancel):
+    """仅对本轮服务端已确定的模拟店两期范围申请一次财务读取。"""
+    from app.db.models import ConversationSession, StoreDaily
+    from app.metrics.calculator import calculate_finance_metrics
+    from app.services.simulated_store import CATALOG, STORE, clock
+
+    turn = current.get()
+    denied = "未获财务读取授权，不能核算净利润和净利率。销售额还没有扣除成本和费用。"
+    if (not turn or turn.owner != context["user_id"] or turn.conversation != context["conversation_id"]
+            or not turn.sessions.kw.get("info", {}).get("jd_simulation") or context.get("skill")):
+        return denied
+    sku = request.get("sku", "")
+    first, last = date.fromisoformat(request["start"]), date.fromisoformat(request["end"])
+    if (request["store"] != STORE or request["platform"] != "jd" or (sku and sku not in CATALOG)
+            or last - first != timedelta(days=5)):
+        return UNVERIFIED
+    args = dict(store=STORE, platform="jd", sku=sku, start_date=str(first), end_date=str(last))
+    scope = dict(store=STORE, platform="jd", sku=sku, start=str(first), end=str(last))
+    source = dict(ref="query_finance", title="模拟店利润核算", finance_scope=scope,
+                  evidence_tool="query_finance", evidence_args=args)
+    try:
+        permission = await _permission(turn, "query_finance", args)
+        _cancel(cancel)
+        with execution(permission), turn.sessions() as db:
+            session = db.get(ConversationSession, turn.conversation)
+            if (not session or session.user_id != turn.owner
+                    or not ReplayAccess(db, turn.owner).check_sources(
+                        turn.conversation, [*context["plan_sources"], source])):
+                return denied
+            if (str(db.scalar(select(clock.c.through))) != request.get("through", request["end"])
+                    or sku and (session.metadata_json or {}).get("jd_dialogue") != request["focus"]):
+                return "等待期间调查或经营日已变化，请重新指定范围。"
+            items = (sku,) if sku else CATALOG
+            rows = db.scalars(select(StoreDaily).filter_by(store=STORE, platform="jd").where(
+                StoreDaily.sku.in_(items), StoreDaily.day.between(first, last))).all()
+            context["plan_sources"].append(source)
+            result = []
+            for index, label in enumerate(("前期", "近期")):
+                days = {first + timedelta(days=3 * index + i) for i in range(3)}
+                part = [row for row in rows if row.day in days]
+                if len(part) != len(items) * 3 or len({(r.day, r.sku) for r in part}) != len(part):
+                    result.append(label + "日报不全，无法核算")
+                    continue
+                metrics = calculate_finance_metrics(part)
+                profit, margin = metrics["net_profit"], metrics["net_margin"]
+                if profit is None:
+                    result.append(label + "销售、退款、成本或费用缺数，无法核算")
+                    continue
+                rate = f"{margin:.2%}" if margin is not None else "销售额为零，无法计算"
+                gross = metrics["gross_profit"]
+                gross_rate = metrics["gross_margin"]
+                gross_percent = f"{gross_rate:.2%}" if gross_rate is not None else "无法计算"
+                result.append(f"{label}净利润 {profit:.2f} 元，净利率 {rate}，"
+                              f"毛利 {gross:.2f} 元，毛利率 {gross_percent}")
+            return (f"{sku or '全店'}（模拟），" + "。".join(result)
+                    + "。净利润已扣退款、货品成本、推广、平台和物流费用，净利率按净利润除以销售额计算。")
+    except (PermissionDenied, HTTPException):
+        return denied
+
+
 async def recheck_finance(graph, context, cancel):
     message = context["message"].strip().rstrip("。！？!?")
     replay = message in {"回看上次经营数据", "查看上次经营数据", "回放上次经营数据"}

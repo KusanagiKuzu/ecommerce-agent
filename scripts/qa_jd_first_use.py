@@ -28,13 +28,15 @@ def fit(page):
         raise RuntimeError("页面横向溢出")
 
 
-def send(page, expected, message=None):
+def send(page, expected, message=None, *, permission=None):
     box = page.locator("textarea[aria-label]").first
     if message:
         box.fill(message)
     elif not box.input_value():
         raise RuntimeError("未带入审批草稿")
     page.locator('button[aria-label="发送"]').click()
+    if permission:
+        page.get_by_role("button", name=permission, exact=True).click()
     answer = page.locator(".markdown-body").last.filter(has_text=expected)
     if expected != "未自动重试":
         answer = answer.filter(has_text="记录时间（北京时间）")
@@ -65,12 +67,18 @@ def run(browser, password, home):
             send(page, "-176.0", "顾客到了店里却没买是怎么回事？")
             send(page, "未自动重试", "附近商家在做什么？")
             assert [call.args[0] for call in transport.call_args_list] == ["GET", "POST"]
+        send(page, "全店订单变化", "最近店里生意怎么样了？")
+        send(page, "74.00 → 74.00", "这款售价有变动吗？")
+        send(page, "未获财务读取授权", "能看这款的净利润吗？", permission="仅拒绝这一次")
+        send(page, "近期净利润", "算一下这款的收益和净利率", permission="仅允许这一次")
+        send(page, "自家商品，还是京东候选", "三款销量和单价怎么比？")
+        send(page, "店里卖的杯子", "没看懂")
         send(page, "-176.0", "怎么少了这么多单？")
         send(page, "模拟对照", "同行那边呢？")
         body = page.locator(".markdown-body").last.inner_text()
         assert "供应商采集失败" in body and "不可比" in body
         send(page, "维持原价", "那接下来怎么办？")
-        send(page, "已关联模拟竞品", "用模拟竞品A做对照")
+        send(page, "已关联模拟竞品", "我确认关联模拟竞品 A。")
         send(page, "让利上限", "给我一份模拟调价方案")
         send(page, "尚未执行", "好")
         page.get_by_role("link", name="查看方案、审批与复盘").click()

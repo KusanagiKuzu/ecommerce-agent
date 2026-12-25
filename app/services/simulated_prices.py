@@ -132,7 +132,7 @@ def handle(db, case, text, day):
                 f"候选 A 同款 500ml 黑，{case.date - DAY * 3} 为 76 元，{case.date} 为 71 元。"
                 "候选 B 为 350ml，满两件优惠，不可比。同期变化不能证明因果。"
                 + ("已关联 A。" + summary(state) if state else
-                   f"仅作线索。如已核对，请回复“确认关联模拟竞品 A {key}”。"))
+                   "仅作线索。如已核对，可确认关联模拟竞品 A。"))
     if text == f"确认关联模拟竞品 A {key}":
         if not state:
             state = dict(status="已关联", owner=case.owner, sku=case.sku, candidate="A",

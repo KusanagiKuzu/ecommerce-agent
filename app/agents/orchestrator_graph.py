@@ -611,7 +611,11 @@ class OrchestratorGraph:
             return recheck
 
         from app.services.order_investigations import followup
+        context.pop("jd_profit_request", None)
         answer = followup(self.sessions, context)
+        if request := context.pop("jd_profit_request", None):
+            from app.agents.finance_recheck import jd_profit
+            answer += "\n\n" + await jd_profit(context, request, effective_cancel)
         if answer is None:
             from app.services.jd_dialogue import route
             direction = await route(self.sessions, context, getattr(self, "jd_router", self.llm))

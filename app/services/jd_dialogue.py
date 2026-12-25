@@ -13,7 +13,7 @@ from app.services.simulated_store import CATALOG, STORE, clock, comparison
 TOPICS = {"diagnosis", "inventory", "market", "experience", "options", "review", "progress"}
 PROMPT = """本会话正在调查模拟店订单下降。根据上轮方向和用户这句话选择一个只读方向。
 只返回 JSON 对象，唯一字段 topic。diagnosis 表示流量、转化或订单原因，inventory 表示库存、缺货，
-market 表示同行、竞品、价格与促销，experience 表示历史经验，options 表示下一步建议，
+market 仅表示同行或竞品的价格与促销，experience 表示历史经验，options 表示下一步建议，
 review 表示实验效果复盘，progress 表示最新进展。无关、歧义或要求修改时用 unknown。"""
 
 
@@ -44,6 +44,23 @@ def focus(meta, cases, day):
     return next((case for case in cases if case.id == last.get("case") and case.sku == last.get("sku")), None)
 
 
+OTHER = r"竞品|同行|对手|别人家|同款.*(?:价|券)|隔壁|别家|对家|友商|其他店铺|京东候选"
+PERIOD = r"\d{4}[-年]|\d+月|[昨今前]天|上周|本周|上月|本月|[一二三四五六七八九十两\d]+(?:天|日|周|个月)"
+
+
+def other_period(text):
+    return re.search(PERIOD, re.sub(r"(?:最近|过去|近)[三3]天", "", text))
+
+
+def store_overview(text):
+    return (re.search("最近|近期|这几天|近[三3]天", text)
+            and re.search("店铺|全店|店里|小店", text)
+            and re.search("生意|经营|营业|整体表现", text)
+            and not other_period(text)
+            and not re.search(OTHER + "|利润|收益|价格|批准|确认|执行|修改", text)
+            and product_filter(text) is None)
+
+
 def local_topic(text):
     if re.fullmatch(r"(?:好的?|同意|可以|批准|就按这个|按你说的|照办|执行吧)[。！!]?", text):
         return "clarify"
@@ -52,15 +69,21 @@ def local_topic(text):
     if re.search(r"批准|同意|执行|确认|停止|撤回|拒绝|提交|修改|关联|改成|改为|调到|降到", text):
         return None
     for topic, pattern in (
+        ("explain", r"不明白|不理解|没[听看]懂|看不懂|说人话|说简单|重复.*(?:说|答|对话|之前|内容)|又是一样"),
+        ("compare", r"[两二三四五几多2345](?:种|个|款).*商品|[两二三四五几多2345]款|各款|京东候选|^(?:自家|店里的)[。？?]?$"),
         ("experience", r"以前.*(?:试|做|经验|效果)|历史经验|上次.*(?:教训|经验|试过)"),
         ("review", r"(试价|这次|实验|方案|调整).*(效果|复盘|管用|有用|值得|赚了|有效)"),
         ("market", r"竞品|同行|对手|别人家|同款.*(?:价|券)"),
+        ("profit", r"利润|收益|赚了多少|赚多少钱|毛利|净利"),
+        ("basket", r"每单件数|每单.*几件|件单价|成交均价|订单.*件数|件数.*订单|每件.*多少钱|价格|售价|单价|销量|销售额|卖了多少"),
         ("inventory", r"库存|缺货|断货|没货"),
         ("options", r"接下来.*(?:做|办)|怎么办|什么建议|什么方案|怎么应对|怎么改善"),
         ("progress", r"好转|恢复了|新进展|进展如何"),
         ("diagnosis", r"流量|访客|转化|下单率|掉单|订单.*(?:少|降|跌|掉)|继续查|接着查|查一下原因|原因不明|为什么.*(?:少|下降|下滑)|怎么.*(?:少了|下滑)|什么原因|再查查|接着分析"),
     ):
         if re.search(pattern, text):
+            if topic in ("basket", "profit") and re.search(OTHER, text):
+                return "market"
             return topic
     return None
 
@@ -100,6 +123,8 @@ async def route(sessions, context, llm):
         context["jd_route_scope"] = scope(meta, cases, day)
         case_id = target.id
         prior = last.get("topic") if last.get("day") == str(day) and last.get("case") == case_id else None
+        if prior not in TOPICS:
+            prior = None
     if not getattr(llm, "api_key", ""):
         if re.search(r"隔壁|别家|对家|友商|其他店铺", text):
             return case_id, "market"
@@ -121,6 +146,25 @@ async def route(sessions, context, llm):
     if getattr(llm, "limited_routing", False):
         return case_id, "unknown"
     return None
+
+
+def basket(db, case):
+    """用调查原两期复核店内成交结构，不将销售额除以订单数当成单件价。"""
+    periods = comparison(db, case.date, 3, case.sku, columns=("orders", "units", "sales"))
+    old, new = periods["previous"], periods["current"]
+    prefix = (f"{STORE} · {case.sku}，{old['start']} 至 {old['end']} 对比 "
+              f"{new['start']} 至 {new['end']}。")
+    if any(not p.get("orders") or not p.get("units") or p.get("sales") is None for p in (old, new)):
+        return prefix + "日报缺失或分母为零，暂不能核对每单件数与成交均价。"
+    orders = new["orders"] - old["orders"]
+    units = new["units"] - old["units"]
+    return (prefix + f"订单 {old['orders']} → {new['orders']}（{orders:+d} 单），"
+            f"售出 {old['units']} → {new['units']}（{units:+d} 件）。"
+            f"销售额 {old['sales']:.2f} → {new['sales']:.2f} 元，每单件数 {old['units'] / old['orders']:.2f} → {new['units'] / new['orders']:.2f}，"
+            f"成交均价（销售额 ÷ 售出件数）{old['sales'] / old['units']:.2f} → "
+            f"{new['sales'] / new['units']:.2f} 元。均价不能证明挂牌价或每笔成交价是否变动。"
+            + ("订单减少但售出件数增加，建议先按单件和多件订单分组核对，避免把掉单当成销量同步下降。"
+               if orders < 0 < units else "这些汇总数据不能确定单件订单和多件订单各占多少。"))
 
 
 def options(db, case, day):

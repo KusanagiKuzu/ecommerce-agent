@@ -82,7 +82,7 @@ def available(db):
     return select(candidates).where(candidates.c.collected <= cutoff_day(db))
 
 
-def report(db, case, source, *, only_linked=False):
+def report(db, case, source, *, only_linked=False, brief=False):
     attached = {item.product_id: item for item in linked(db, case)}
     lines = []
     for item in db.execute(available(db).order_by(candidates.c.product_id)):
@@ -97,6 +97,8 @@ def report(db, case, source, *, only_linked=False):
             status = f"关注已失效，清理请回复“解除关联京东商品 {pid} #{case.id}”"
         else:
             status = f"未关联，可回复“确认关注并关联京东商品 {pid} #{case.id}”"
+        if brief:
+            status = status.split("，")[0]
         attempt = db.execute(select(attempts).filter_by(product_id=pid).where(
             attempts.c.checked <= cutoff_day(db))).first()
         if attempt:

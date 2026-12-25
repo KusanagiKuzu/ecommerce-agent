@@ -602,6 +602,41 @@ class TrialTests(TestCase):
         with self.sessions() as db:
             self.assertEqual(read(db, 1)["status"], "待批准")
 
+    def test_merchant_questions_do_not_need_market_classification(self):
+        self.assertIn("全店订单变化", self.ask("近期店铺经营如何？"))
+        self.assertIn("74.00 → 74.00", self.ask("这款的价格变过吗"))
+        self.assertIn("515 → 540", self.ask("每单件数和销量呢"))
+        self.assertIn("均价", self.ask("怎么又重复回答"))
+        self.assertIn("自家商品，还是京东候选", self.ask("对比三款商品的销量与利润"))
+        self.assertIn("店里卖的杯子", self.ask("没听懂"))
+        self.assertIn("无法计算", self.ask("京东候选"))
+        self.assertIn("未变更", self.ask("我确认关联模拟竞品A？"))
+        with self.sessions() as db:
+            self.assertIsNone(read(db, 1))
+        self.assertIn("已关联", self.ask("我确认关联模拟竞品 a！"))
+        self.assertIn("模拟对照", self.ask("同行有变化吗"))
+        self.assertIn("证据没有更新", self.ask("同行促销呢"))
+
+    def test_profit_request_needs_permission_and_complete_dates(self):
+        import asyncio
+        from unittest.mock import patch, AsyncMock
+        from app.agents.finance_recheck import jd_profit
+        from app.services.tool_policy import permission_turn
+        context = dict(conversation_id=self.cid, user_id="admin", message="这款净利率如何")
+        self.assertNotIn("净利润", followup(self.sessions, context))
+        request = context.pop("jd_profit_request")
+        with permission_turn(self.sessions, "admin", self.cid):
+            self.assertIn("未获", asyncio.run(jd_profit(context, request, None)))
+            self.assertFalse(any("finance_scope" in s for s in context["plan_sources"]))
+            with patch("app.agents.finance_recheck._permission", AsyncMock(return_value=None)):
+                self.assertIn("近期净利润", asyncio.run(jd_profit(context, request, None)))
+                self.assertEqual(context["plan_sources"][-1]["finance_scope"]["sku"], CATALOG[3])
+                with self.sessions.begin() as db:
+                    db.scalar(select(StoreDaily).filter_by(day=self.day, sku=CATALOG[3])).product_cost = None
+                self.assertIn("缺数", asyncio.run(jd_profit(context, request, None)))
+                self.ask("看库存")
+                self.assertIn("已变化", asyncio.run(jd_profit(context, request, None)))
+
     def test_model_routes_only_read_only_topics(self):
         import asyncio
         from types import SimpleNamespace

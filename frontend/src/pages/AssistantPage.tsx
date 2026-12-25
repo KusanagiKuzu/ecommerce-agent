@@ -1,4 +1,5 @@
-import { useLocation, useNavigate } from "react-router-dom";
+import { useTrialTasks } from "@/components/operations/TrialTasks";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import * as React from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -172,6 +173,19 @@ export function AssistantPage() {
         ? aiWorkspaceApi.searchSessions(sessionSearch.trim())
         : aiWorkspaceApi.listSessions(),
   });
+
+  const trials = useTrialTasks();
+  const investigations = trials.isError ? [] : trials.data ?? [];
+  const report = investigations[0]?.report;
+  const initialVisit = React.useRef(!activeId);
+  React.useEffect(() => {
+    if (!initialVisit.current) return;
+    if (activeId || input || streaming || sessionSearch) initialVisit.current = false;
+    else if (report && trials.isFetchedAfterMount) {
+      initialVisit.current = false;
+      setActiveId(report);
+    }
+  }, [activeId, input, streaming, sessionSearch, report, trials.isFetchedAfterMount]);
 
   const datesQuery = useQuery({
     queryKey: ["report-dates"],
@@ -677,6 +691,12 @@ export function AssistantPage() {
 
         {/* Main Centered Conversation Canvas (Claude full-bleed style) */}
         <section className={cn("flex min-w-0 flex-1 flex-col bg-canvas", railOpen && "max-lg:hidden")}>
+          {activeId && investigations.some(t => t.report === activeId || t.conversation === activeId) && (
+            <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-subtle px-4 py-2 text-xs">
+              <span>京东模拟店 · 真实报价未核实</span>
+              <Link className="shrink-0 font-medium underline underline-offset-4" to="/tasks">查看方案、审批与复盘</Link>
+            </div>
+          )}
           {statusQuery.data?.live_demo && (
             <div className="border-b border-border-subtle bg-surface-subtle px-4 py-2 text-center text-xs text-foreground-secondary">
               <strong className="font-medium text-foreground">人工测试 · 模拟经营数据</strong>
@@ -685,7 +705,7 @@ export function AssistantPage() {
           )}
           <div className="flex-1 overflow-y-auto px-6 py-4">
             {messages.length === 0 ? (
-              <div className="mx-auto flex h-full max-w-[820px] flex-col justify-center py-8">
+              <div className="mx-auto flex min-h-full max-w-[820px] flex-col justify-center py-8">
                 <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-xl bg-surface-subtle text-foreground">
                   <Sparkles className="h-4 w-4" />
                 </div>
@@ -693,6 +713,9 @@ export function AssistantPage() {
                   需要我协助分析哪项经营数据？
                 </h2>
 
+                {report && !activeId && (
+                  <Button className="mt-4 self-start" onClick={() => setActiveId(report)}>查看京东模拟店经营汇报</Button>
+                )}
                 <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
                   {(statusQuery.data?.live_demo ? DEMO_PROMPTS : STARTER_PROMPTS).map((prompt) => (
                     <button

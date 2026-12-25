@@ -13,6 +13,7 @@ type Version = {
 };
 type Trial = {
   case_id: number; sku: string; day: string; through: string;
+  report?: string | null; budget_status?: string;
   conversation: string | null; can_trial: boolean; linked: boolean; versions: Version[];
 };
 
@@ -60,12 +61,13 @@ function TrialCard({ task }: { task: Trial }) {
   return (
     <article className="space-y-3 rounded-xl border border-border-subtle bg-surface p-4 text-sm md:p-5">
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-semibold">#{task.case_id} · {task.sku} · {task.day} 掉单调查</h3>
+        <h3 className="font-semibold">{task.sku} · {task.day} 掉单调查</h3>
         {task.conversation && <Button asChild variant="outline" size="sm">
           <Link to="/assistant" state={{ investigation: task.conversation }}>继续调查</Link>
         </Button>}
       </header>
       <p className="text-xs text-muted-foreground">截至 {task.through} · 京东真实价格与促销未核实，竞品报价、调价、商家券、广告预算和经营结果均为模拟。</p>
+      {task.budget_status && <p className="font-medium">{task.budget_status}</p>}
       {!current && <p>{!task.can_trial ? "仅调查订单、访客和库存。暂无本款可核实的竞品与试价方案。" : task.linked ? "已关联模拟竞品 A，可拟定单项方案。" : "待核实掉单原因，可在调查中发送“分析竞品”。"}</p>}
       {current && <>
         <div role="status" className={attention ? "text-warning" : "text-foreground-secondary"}>
@@ -101,13 +103,17 @@ function TrialCard({ task }: { task: Trial }) {
   );
 }
 
-export function TrialTasks() {
-  const query = useQuery({
+export function useTrialTasks(poll = false) {
+  return useQuery({
     queryKey: ["task-center", getStoredUser()?.username, "jd"],
     queryFn: ({ signal }) => apiFetch<Trial[]>("/api/business-tasks/jd", { signal }),
     gcTime: 0, retry: false,
-    refetchInterval: ({ state }) => state.error || !state.data?.length ? false : 15000,
+    refetchInterval: ({ state }) => !poll || state.error || !state.data?.length ? false : 15000,
   });
+}
+
+export function TrialTasks() {
+  const query = useTrialTasks(true);
   if (query.isError) return <Button variant="outline" onClick={() => void query.refetch()}>经营调查加载失败，重新读取</Button>;
   if (!query.data?.length) return null;
   return (

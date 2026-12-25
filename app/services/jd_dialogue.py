@@ -47,6 +47,8 @@ def focus(meta, cases, day):
 def local_topic(text):
     if re.fullmatch(r"(?:好的?|同意|可以|批准|就按这个|按你说的|照办|执行吧)[。！!]?", text):
         return "clarify"
+    if re.search(r"预算", text) and re.search(r"动过|改过|调过|调整过|改了|动了|调了|变了|改动|有没有变|是否调整|恢复了吗|变动", text):
+        return "budget"
     if re.search(r"批准|同意|执行|确认|停止|撤回|拒绝|提交|修改|关联|改成|改为|调到|降到", text):
         return None
     for topic, pattern in (
@@ -56,7 +58,7 @@ def local_topic(text):
         ("inventory", r"库存|缺货|断货|没货"),
         ("options", r"接下来.*(?:做|办)|怎么办|什么建议|什么方案|怎么应对|怎么改善"),
         ("progress", r"好转|恢复了|新进展|进展如何"),
-        ("diagnosis", r"流量|访客|转化|下单率|掉单|订单.*(?:少|降|跌|掉)|继续查|接着查|查一下原因|原因不明"),
+        ("diagnosis", r"流量|访客|转化|下单率|掉单|订单.*(?:少|降|跌|掉)|继续查|接着查|查一下原因|原因不明|为什么.*(?:少|下降|下滑)|怎么.*(?:少了|下滑)|什么原因|再查查|接着分析"),
     ):
         if re.search(pattern, text):
             return topic

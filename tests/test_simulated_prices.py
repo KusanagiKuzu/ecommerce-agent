@@ -47,6 +47,24 @@ class TrialTests(TestCase):
         self.assertIn("74 → 72", self.ask("提出调价方案"))
         self.assertEqual(self.advance(2), self.day)
 
+    def test_budget_receipts_from_report_and_center(self):
+        self.assertIn("-176.0", self.ask("怎么少了这么多单？"))
+        self.propose()
+        self.assertIn("未调整模拟广告预算", self.ask("广告预算改了吗？"))
+        self.ask("拒绝第1版72元的模拟调价")
+        self.ask("提出模拟广告预算方案")
+        self.assertIn("待批准", self.ask("预算是否调整？"))
+        self.ask("批准模拟广告预算 #1 v2")
+        self.assertIn("尚无模拟广告预算调整回执", self.ask("预算动过吗"))
+        self.advance(1)
+        self.assertIn("尚无恢复回执", self.ask("预算调了吗"))
+        self.advance(4)
+        with self.sessions() as db:
+            task, = trial_tasks(db, "admin")
+            self.assertEqual(self.cid, task["report"])
+            self.assertIn("已恢复至 300 元", task["budget_status"])
+            self.assertIn(task["budget_status"], self.ask("预算恢复了吗？"))
+
     def test_request_without_alert(self):
         with self.sessions.begin() as db:
             self.cid = "manual"

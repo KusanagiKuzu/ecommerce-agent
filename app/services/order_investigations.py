@@ -23,6 +23,18 @@ def sources(case, through=None):
                  order_case_id=case.id) for tool in ("query_sales", "query_traffic", "query_alerts")]
 
 
+def budget_status(state):
+    if not state or state.get("action") not in ("广告预算", "券与广告组合"):
+        return "本次调查未调整模拟广告预算。"
+    if state.get("disputed") or state["status"] == "冲突":
+        return "模拟广告预算回执有争议，需人工核实。"
+    if not state.get("ledger"):
+        return f"方案{state['status']}，尚无模拟广告预算调整回执。"
+    note = (f"{state['restored']} 已恢复至 300 元。" if state.get("restored")
+            else "尚无恢复回执。")
+    return f"模拟广告日预算曾从 300 元降至 180 元，{note}实际推广费另计。"
+
+
 def trial_tasks(db, username):
     if not db.info.get("jd_simulation"):
         return []
@@ -30,6 +42,8 @@ def trial_tasks(db, username):
     if not through:
         return []
     access = ReplayAccess(db, username)
+    main = db.scalar(select(ConversationSession.id).filter_by(user_id=username).where(
+        ConversationSession.metadata_json["jd_main"].as_boolean().is_(True)))
     tasks = []
     cases = select(Investigation).filter_by(owner=username, store=STORE, platform="jd",
         alert_type="orders_drop").where(Investigation.sku.in_(CATALOG),
@@ -51,7 +65,8 @@ def trial_tasks(db, username):
                 view["history"] = [event["receipt"] for event in item.get("history", [])]
                 versions.append(view)
         tasks.append(dict(case_id=case.id, sku=case.sku, day=case.date, through=through,
-                          conversation=cid, linked=bool(state), can_trial=case.sku == CATALOG[3], versions=versions))
+                          conversation=cid, report=main, budget_status=budget_status(state),
+                          linked=bool(state), can_trial=case.sku == CATALOG[3], versions=versions))
     return tasks
 
 
@@ -342,7 +357,7 @@ def followup(sessions, context, *, direction=None):
         if len(matched) != 1:
             # 澄清仅保留只读方向，绝不暂存待执行的审批。
             session.metadata_json = {**meta, "jd_dialogue": {}, "jd_pending": {
-                "topic": topic if topic in jd_dialogue.TOPICS else None,
+                "topic": topic if topic in jd_dialogue.TOPICS or topic == "budget" else None,
                 "day": str(day), "cases": [c.id for c in matched]}}
             context["plan_sources"] = [src for c in cases for src in sources(c)]
             if not matched:
@@ -366,6 +381,8 @@ def followup(sessions, context, *, direction=None):
         if memory or topic == "experience":
             from app.services.jd_experience import recall
             return recall(db, case, context)
+        if topic == "budget":
+            return f"{STORE} · {case.sku} · 截至 {day}，" + budget_status(prices.read(db, case.id))
         if topic == "inventory":
             return f"{STORE} · " + jd_dialogue.inventory(db, case, context)
         if topic == "review":

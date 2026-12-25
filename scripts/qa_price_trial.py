@@ -3,6 +3,7 @@ import argparse
 import asyncio
 from threading import Event
 import os
+import re
 import secrets
 from datetime import date, timedelta
 
@@ -12,7 +13,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, dialogue=None, multi=False):
+def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, dialogue=None, multi=False, field=False, expired=False):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -25,7 +26,7 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
     from app.services.simulated_store import advance, CATALOG, metadata, STORE
     from app.services.simulated_prices import read
     if dialogue:
-        from qa_jd_dialogue import QUESTIONS
+        questions = dialogue.transport.questions
         app = create_app(llm=dialogue)
     sessions = app.state.sessions
     sessions.configure(info={"jd_simulation": True})
@@ -97,7 +98,7 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
                     latest = db.scalar(stmt)
                     if latest and latest > before:
                         answer = db.get(ConversationMessage, latest).content
-                        if multi and question.startswith("帮我调查") and "已建立掉单调查" in answer:
+                        if question.startswith("帮我调查") and "已建立掉单调查" in answer:
                             page.wait_for_timeout(100)
                             continue
                         if expected not in answer:
@@ -138,9 +139,11 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
             return
 
         if dialogue:
-            send("最近三天生意怎么样？", "变化最大的商品")
-            send(QUESTIONS[0], "转化率变化")
-            send(QUESTIONS[1], "不能据此认定竞品导致掉单")
+            send("帮我看看过去3天的经营表现如何？" if field else "最近三天生意怎么样？", "变化最大的商品")
+            if field and CATALOG[3] not in page.locator(".markdown-body").last.inner_text():
+                raise RuntimeError("未发现目标商品")
+            send(questions[0], "转化率变化")
+            send(questions[1], "不能据此认定竞品导致掉单")
             if dialogue.transport.calls != 2:
                 raise RuntimeError("多轮模型调用计数异常")
         else:
@@ -155,21 +158,46 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
             if not dialogue:
                 send(f"确认关注并关联京东商品 {pid} #1", "未发起采集或调价")
         if dialogue:
-            send("那接下来应该怎么办？", "维持原价")
+            if field and not all(k in body for k in ("模拟对照", "单件无券", "不可比")):
+                raise RuntimeError("真实缺数和模拟样本没有分开呈现")
+            send("我现在该怎么应对？" if field else "那接下来应该怎么办？", "维持原价")
             send("用模拟竞品A做对照", "已关联模拟竞品")
-            send("拟一份模拟试价方案", "让利上限")
+            send("给我一份模拟调价方案" if field else "拟一份模拟试价方案", "让利上限")
         else:
             send("确认关联模拟竞品 A #1", "已关联模拟竞品")
             send("提出调价方案", "让利上限")
         if close_day(1) != origin:
             raise RuntimeError("待批准仍推进了日期")
+        if expired:
+            send("拒绝第1版72元的模拟试价", "已拒绝")
+            send("我同意第1版72元的模拟试价", "已拒绝")
+            for offset in range(1, 4):
+                close_day(offset)
+            page.context.close()
+            page = open_report(browser, base, password, 390)
+            send("请把第1版试价方案改为73元", "维持原价")
+            with sessions() as db:
+                state = read(db, 1)
+                if state["status"] != "已拒绝" or state["version"] != 1 or "effective" in state:
+                    raise RuntimeError("已拒绝的方案被过期报价重新激活")
+            page.context.close()
+            print("PASS rejection and expired quote", flush=True)
+            return
         if campaign:
             send("拒绝第1版72元的模拟试价", "已拒绝")
             send(f"提出模拟{campaign}方案", "不叠加")
             send("批准模拟调价 #1 v2", "不匹配")
             center(f"当前 v2 · {campaign} · 待批准")
         elif market:
-            send("请把第1版调价方案改成73元", "74 → 73")
+            if field:
+                offer = page.locator(".markdown-body").last.inner_text()
+                version = re.search(r"v(\d+)", offer)[1]
+                before, price = map(int, re.search(r"模拟试价 (\d+) → (\d+)", offer).groups())
+                if "真实竞品价未知" not in offer or before - price < 2:
+                    raise RuntimeError("模拟边界或试价区间错误")
+                send(f"将第{version}版试价方案调整为{before - 1}元", f"{before} → {before - 1}")
+            else:
+                send("请把第1版调价方案改成73元", "74 → 73")
             send("同意第1版72元的模拟试价" if dialogue else "批准模拟调价 #1 v1", "不匹配")
             if close_day(1) != origin:
                 raise RuntimeError("旧版本错误解除暂停")
@@ -180,6 +208,12 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
                     raise RuntimeError("重复批准产生了额外的执行记录")
         else:
             send("批准模拟调价 #1 v1", "尚未执行")
+        if field:
+            send("帮我调查一下通勤350毫升白色款的掉单", "已关联掉单调查")
+            send("这款以前试过什么？", "暂无可引用")
+            page.context.set_offline(True)
+            if page.evaluate("navigator.onLine"):
+                raise RuntimeError("未进入离线状态")
         page.context.close()
 
     restored = create_app(llm=evidence) if evidence else create_app()
@@ -307,6 +341,36 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
         page = open_report(browser, base, password, 390)
         page.locator(".markdown-body").filter(has_text="观察到期").last.wait_for()
         center("已到期")
+        if field:
+            send("上次试过什么？", "有多个")
+            send("白色", "暂无可引用")
+            send("那接下来怎么办？", "暂无可引用")
+            if "73 元" in page.locator(".markdown-body").last.inner_text():
+                raise RuntimeError("白款引用了其他款方案")
+            send("黑色款这次调整有效吗？", "已恢复 74 元")
+            send("这款以前试过什么？", "试价 73 元")
+            evidence.verify(page, sessions)
+            with sessions.begin() as db:
+                db.scalar(select(StoreMembership).filter_by(store=STORE)).store = "另一家模拟店"
+            page.goto(base + "/tasks")
+            for suffix in ("", "/experience"):
+                empty = page.evaluate("""async suffix => {
+                    const response = await fetch('/api/business-tasks/jd' + suffix, {
+                        headers: {Authorization: 'Bearer ' + localStorage.getItem('access_token')}
+                    })
+                    const data = await response.json()
+                    return response.ok && Array.isArray(data) && !data.length
+                }""", suffix)
+                if not empty:
+                    raise RuntimeError("跨店仍可查看调查或经验")
+            page.context.close()
+            page = open_report(browser, base, password, 390)
+            page.locator(".markdown-body").filter(has_text="证据的范围或权限").first.wait_for(timeout=10000)
+            if page.locator(".markdown-body").filter(has_text=re.compile("试价 73 元|三期订单|让利 324 元")).count():
+                raise RuntimeError("跨店仍可回放旧经验")
+            page.context.close()
+            print("PASS cross-day reentry, scoped experience and revoked history", flush=True)
+            return
         if dialogue:
             send("这次试价到底有没有效果？", "自家试价时间不能说明竞品何时调价")
             send("这款以前试过什么？", "试价 73 元")
@@ -404,6 +468,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--market", action="store_true", help="使用本机已保存的京东搜索回执")
     scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--field", choices=("offline", "limited"), help="跨日跨款，limited 限两次新模型请求")
+    scenarios.add_argument("--expired", action="store_true", help="拒绝后过期报价不能重新提案")
     scenarios.add_argument("--multi", action="store_true", help="验证多款追问与操作隔离")
     scenarios.add_argument("--recover", action="store_true", help="验证模拟正向补报与恢复")
     scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
@@ -414,14 +480,16 @@ if __name__ == "__main__":
     scenarios.add_argument("--campaign-conflict", action="store_true")
     args = parser.parse_args()
     dialogue = None
-    if args.dialogue:
+    if args.dialogue or args.field:
         if not args.market:
             parser.error("自然对话需要 --market 本地候选")
         from qa_jd_dialogue import client
-        dialogue = client(args.dialogue == "once")
+        dialogue = client(args.dialogue == "once" or args.field == "limited", field=bool(args.field))
     if args.campaign_conflict:
         args.campaign, args.conflict = "券与广告组合", True
     evidence = None
+    if args.field:
+        args.evidence = "offline"
     if args.evidence:
         if not args.market:
             parser.error("联测需 --market 历史回执")
@@ -436,6 +504,6 @@ if __name__ == "__main__":
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence, dialogue, args.multi)
+            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence, dialogue, args.multi, args.field, args.expired)
         finally:
             browser.close()

@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-25 · 阶段 7 首位真人样本待确认](handoff/2026-12-25/06-first01.md)
+**当前交接**　[2026-12-25 · 阶段 7 首场已开放](handoff/2026-12-25/07-first01-live.md)
+
+[主持人匿名状态监控](verification/2026-12-25/jd-monitoring.md)
 
 [参与者卡片](verification/2026-12-25/jd-participant.html) · [首场主持记录](verification/2026-12-25/jd-first-session.md)
 

@@ -21,9 +21,15 @@ def docker(*args, **kwargs):
 
 
 def configure(live=False):
-    HOME.mkdir(parents=True, exist_ok=True)
-    secret = HOME / "keys.json"
-    found = docker("ps", "-aq", "--filter", f"name=^/{NAME}$")
+    return configure_site(HOME, NAME, "jd-sim-v1", live=live)
+
+
+def configure_site(home, name, label, *, live=False, resume=False):
+    home.mkdir(parents=True, exist_ok=True)
+    secret = home / "keys.json"
+    found = docker("ps", "-aq", "--filter", f"name=^/{name}$")
+    if resume and not found:
+        raise RuntimeError("原容器缺失，不重建样本")
     if not secret.exists():
         if found:
             raise RuntimeError("本机密钥缺失，不接管已有容器")
@@ -31,16 +37,16 @@ def configure(live=False):
             json.dump([secrets.token_hex(32) for _ in range(3)], file)
     password, admin, jwt = json.loads(secret.read_text())
     if not found:
-        docker("run", "--pull=never", "--name", NAME, "--label", "aura.site=jd-sim-v1",
+        docker("run", "--pull=never", "--name", name, "--label", f"aura.site={label}",
                "-d", "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD",
                "-e", "POSTGRES_DB=jd_sim", "postgres:16-alpine",
                env=dict(os.environ, POSTGRES_PASSWORD=password))
-    info = json.loads(docker("inspect", NAME))[0]
-    if info["Config"]["Labels"].get("aura.site") != "jd-sim-v1":
+    info = json.loads(docker("inspect", name))[0]
+    if info["Config"]["Labels"].get("aura.site") != label:
         raise RuntimeError("非模拟站容器")
     if not info["State"]["Running"]:
-        docker("start", NAME)
-    host, port = docker("port", NAME, "5432/tcp").split(":")
+        docker("start", name)
+    host, port = docker("port", name, "5432/tcp").split(":")
     if host != "127.0.0.1" or int(port) == 5432:
         raise RuntimeError("模拟库端口不安全")
     for _ in range(60):

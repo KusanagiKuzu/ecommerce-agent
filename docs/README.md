@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-25 · 阶段 7 首次使用准备](handoff/2026-12-25/03-stage7.md)
+**当前交接**　[2026-12-25 · 阶段 7 费用核对与受限 AI 准备](handoff/2026-12-25/04-stage7-ai.md)
+
+[超时时段对账与限次说明](verification/2026-12-25/jd-ai.md)
 
 [首次使用主持手册与内部彩排](verification/2026-12-25/jd-p2.md) · [参与者目标卡](verification/2026-12-25/jd-goal.md)
 

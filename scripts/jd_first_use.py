@@ -76,6 +76,7 @@ def close_days(sessions, offset, *, fresh=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sample")
+    parser.add_argument("--monitor", action="store_true", help="每三秒核对本机匿名计数，仅追加变化")
     parser.add_argument("--check", action="store_true", help="核对样本后退出，不启动网页")
     parser.add_argument("mode", choices=["new", "resume"])
     parser.add_argument("--through", type=int, choices=range(5), default=0)
@@ -123,8 +124,14 @@ def main():
                 if not tasks or not all(t["report"] and t["conversation"] for t in tasks):
                     raise RuntimeError("无法找回经营汇报与调查")
                 print("调查数", len(tasks), "方案数", sum(len(t["versions"]) for t in tasks))
+            if args.monitor:
+                from jd_observer import snapshot
+                print(snapshot(sessions, home))
             return
-        uvicorn.run(app, host="127.0.0.1", port=0, access_log=False)
+        from contextlib import nullcontext
+        from jd_observer import observe
+        with observe(sessions, home) if args.monitor else nullcontext():
+            uvicorn.run(app, host="127.0.0.1", port=0, access_log=False)
 
 
 if __name__ == "__main__":

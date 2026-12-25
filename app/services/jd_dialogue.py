@@ -31,6 +31,12 @@ def product_filter(text):
             if (not styles or style in styles) and (not sizes or size in sizes) and (not colors or color in colors)}
 
 
+def scope(meta, cases, day):
+    """模型响应只适用于发起该次追问时的调查集合与上下文。"""
+    return (day, sorted((c.id, c.sku, c.date, c.status) for c in cases),
+            meta.get("order_case_id"), meta.get("jd_dialogue"), meta.get("jd_pending"))
+
+
 def focus(meta, cases, day):
     last = meta.get("jd_dialogue", {})
     if last.get("day") != str(day):
@@ -89,8 +95,9 @@ async def route(sessions, context, llm):
         if not target or not ReplayAccess(db, session.user_id).check_sources(
                 session.id, sources(target, day)):
             return None
+        context["jd_route_scope"] = scope(meta, cases, day)
         case_id = target.id
-        prior = last.get("topic") if focus(meta, cases, day) else None
+        prior = last.get("topic") if last.get("day") == str(day) and last.get("case") == case_id else None
     if not getattr(llm, "api_key", ""):
         if re.search(r"隔壁|别家|对家|友商|其他店铺", text):
             return case_id, "market"

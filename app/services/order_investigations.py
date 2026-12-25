@@ -317,6 +317,8 @@ def followup(sessions, context, *, direction=None):
         if not all(access.check_sources(cid, sources(c)) for c in cases):
             return HIDDEN
         day = db.scalar(select(clock.c.through))
+        if direction and context.get("jd_route_scope") != jd_dialogue.scope(meta, cases, day):
+            return "等待回答期间调查范围或经营日已变化，当前对象不明确。请重新指定商品和指标。未执行操作。"
         pending = meta.get("jd_pending", {})
         write = command and (change or prices.is_decision(alias or text))
         matched = cases
@@ -382,7 +384,9 @@ def followup(sessions, context, *, direction=None):
             context["plan_sources"].append(source)
             report = jd_market.report(db, case, source)
             tracked, _ = jd_monitor.monitor(db, case, day, source)
-            return f"{report}\n\n{tracked}\n\n只核对已有记录，未新采集。不能据此认定竞品导致掉单。"
+            sample = prices.handle(db, case, "分析竞品", day)
+            return (f"{report}\n\n{tracked}\n\n只核对已有记录，未新采集。不能据此认定竞品导致掉单。"
+                    f"\n\n模拟对照（不代表真实市场）\n\n{sample}")
         if command:
             if prices.is_decision(text) and (
                     context.get("skill") or username != "admin"):

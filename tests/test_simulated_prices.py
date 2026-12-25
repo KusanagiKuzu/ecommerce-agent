@@ -733,3 +733,45 @@ class TrialTests(TestCase):
                 self.assertIn("-176.0", result)
                 self.assertEqual("query_inventory" in {s["evidence_tool"] for s in ctx["plan_sources"]}, stock != 17)
                 self.assertNotIn("缺货导致", result)
+
+    def test_pending_model_cannot_retarget_or_override_new_focus(self):
+        import asyncio
+        from app.services.jd_dialogue import route
+        ctx = dict(user_id="admin", conversation_id=self.cid, message="隔壁是不是便宜了")
+        direction = asyncio.run(route(self.sessions, ctx, None))
+        self.advance(1)
+        self.assertIn("经营日已变化", followup(self.sessions, ctx, direction=direction))
+        direction = asyncio.run(route(self.sessions, ctx, None))
+        self.ask("调查通勤350毫升白色掉单")
+        self.assertIn("范围", followup(self.sessions, ctx, direction=direction))
+        self.assertIn(CATALOG[1], self.ask("库存如何"))
+        direction = asyncio.run(route(self.sessions, ctx, None))
+        self.ask("黑色款库存如何")
+        self.assertIn("范围", followup(self.sessions, ctx, direction=direction))
+        self.assertIn(CATALOG[3], self.ask("库存如何"))
+        direction = asyncio.run(route(self.sessions, ctx, None))
+        with self.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        self.assertEqual(HIDDEN, followup(self.sessions, ctx, direction=direction))
+
+    def test_mcp_comparison_proof_is_scoped_and_revocable(self):
+        from app.services.chat_evidence import ReplayAccess
+        from app.services.jd_experience import change, comparison_proof
+        self.propose()
+        self.ask("批准模拟调价 #1 v1")
+        self.advance(4)
+        with self.sessions() as db:
+            proof = comparison_proof(db, "admin", self.cid)
+            self.assertTrue(ReplayAccess(db, "admin").check_sources(self.cid, proof))
+            self.assertFalse(comparison_proof(db, "other", self.cid))
+        self.ask("调查通勤350毫升白色掉单")
+        with self.sessions() as db:
+            self.assertFalse(comparison_proof(db, "admin", self.cid))
+        self.ask("黑色款以前试过什么")
+        with self.sessions() as db:
+            self.assertEqual(proof, comparison_proof(db, "admin", self.cid))
+        with self.sessions.begin() as db:
+            change(db, "admin", 1, 1, 1, None)
+        with self.sessions() as db:
+            self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, proof))
+            self.assertFalse(comparison_proof(db, "admin", self.cid))

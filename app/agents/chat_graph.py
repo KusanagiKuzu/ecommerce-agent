@@ -705,6 +705,14 @@ class ChatGraph:
                     permission_id = await authorize(descriptor(None, tool.name, parsed_args), parsed_args)
                 except (PermissionDenied, McpError, ValueError) as exc:
                     denied = str(exc)
+            proof = []
+            if (tool and tool.connection_id and tool.name == "read_comparison"
+                    and getattr(self.sessions, "kw", {}).get("info", {}).get("jd_simulation")):
+                from app.services.jd_experience import comparison_proof
+                with self.sessions() as db:
+                    proof = comparison_proof(db, state.get("user_id"), state.get("conversation_id"))
+                if not proof:
+                    denied = "没有可核验的当前调查复盘，未调用工具。"
             if external_stop and tool and tool.connection_id:
                 denied = external_stop
             if denied:
@@ -743,6 +751,11 @@ class ChatGraph:
                         external_stop = "供应商报价已变更，原审批失效。本轮已停止外部查询，未自动重试，请核实新报价。"
                     content = f"{label}：{exc}"
                 else:
+                    if proof:
+                        with self.sessions() as db:
+                            current = comparison_proof(db, state["user_id"], state["conversation_id"])
+                        if current != proof:
+                            data, is_evidence = "调查或权限已变化，未采用原复盘。", False
                     trace_meta = _extract_tool_trace_meta(data)
                     if is_evidence:
                         prefix = "MCP" if tool.connection_id else "本地"
@@ -759,7 +772,9 @@ class ChatGraph:
                                 } if report.get("exact_sku") else None
                         if tool.connection_id:
                             source["raw"] = data
-                            if state.get("conversation_id"):
+                            if proof:
+                                sources.extend(proof)
+                            elif state.get("conversation_id"):
                                 self._set_cached_raw(state["conversation_id"], data)
                         sources.append(source)
                         content = f"证据编号 {ref}\n{data}"

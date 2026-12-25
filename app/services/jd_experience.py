@@ -83,6 +83,34 @@ def entries(db, username, sku=None):
     return result
 
 
+def comparison_proof(db, username, cid):
+    """无参模拟对照工具只能读取唯一、仍有效且属于当前调查的试价复盘。"""
+    from app.db.models import ConversationSession
+    session = db.get(ConversationSession, cid)
+    if not session or session.user_id != username:
+        return []
+    meta = session.metadata_json or {}
+    if not (meta.get("jd_main") or meta.get("order_case_id")) or meta.get("jd_pending"):
+        return []
+    rows = entries(db, username)
+    if len(rows) != 1:
+        return []
+    item, evidence = rows[0]
+    if item["needs_review"] or not item["action"].startswith("试价 "):
+        return []
+    from app.services.jd_dialogue import focus
+    cases = db.scalars(select(Investigation).filter_by(owner=username, platform="jd", store=STORE,
+        alert_type="orders_drop").where(Investigation.status.in_(("processing", "needs_data")))).all()
+    selected = meta.get("order_case_id")
+    if not selected:
+        target = focus(meta, cases, db.scalar(select(clock.c.through)))
+        selected = target.id if target else cases[0].id if len(cases) == 1 else None
+    if selected != item["case_id"] or not any(c.id == selected for c in cases):
+        return []
+    ref = [item["case_id"], item["version"], item["revision"]]
+    return [dict(src, experience_ref=ref) for src in evidence]
+
+
 def change(db, username, case_id, version, revision, note):
     if not db.info.get("jd_simulation"):
         raise HTTPException(404, "未找到经营经验")

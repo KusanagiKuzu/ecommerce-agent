@@ -666,3 +666,70 @@ class TrialTests(TestCase):
         self.assertIn("607", self.ask("查看经营经验"))
         with self.sessions() as db:
             self.assertFalse(ReplayAccess(db, "admin").check_sources(self.cid, context["plan_sources"]))
+
+    def test_multi_product_clarification_never_authorizes(self):
+        self.assertIn("已关联掉单调查", self.ask(f"请调查 {CATALOG[1]} 掉单"))
+        self.assertIn(CATALOG[1], self.ask("那库存呢"))
+        self.assertIn("有多个", self.ask("通勤款库存怎么样"))
+        answer = self.ask("白色")
+        self.assertIn(CATALOG[1], answer)
+        self.assertIn("日末库存", answer)
+        self.assertIn("暂无该款", self.ask("那竞品呢"))
+        self.assertIn("不匹配", self.ask("白色500毫升库存怎么样"))
+        self.assertIn(CATALOG[3], self.ask("看看黑色款库存"))
+        self.assertIn("有多个", self.ask("用模拟竞品A做对照"))
+        self.ask("黑色")
+        with self.sessions() as db:
+            self.assertIsNone(read(db, 1))
+            self.assertEqual({t["sku"]: t["can_trial"] for t in trial_tasks(db, "admin")},
+                             {CATALOG[1]: False, CATALOG[3]: True})
+        self.assertIn("已关联", self.ask("确认关联模拟竞品 A #1"))
+
+    def test_narrow_candidates_without_switching_product(self):
+        self.ask("帮我调查一下通勤350毫升白色款的掉单")
+        self.ask("调查运动350ml白色掉单")
+        self.assertIn("有多个", self.ask("通勤款库存如何"))
+        result = self.ask("白色")
+        self.assertIn(CATALOG[1], result)
+        self.assertIn("日末库存", result)
+        self.assertIn("指定模拟店", self.ask("调查白色款掉单"))
+        self.assertIn("不匹配", self.ask("通勤-500ml-白库存怎么样"))
+        self.assertIsNone(self.ask("明白"))
+
+    def test_multi_product_expiry_and_access(self):
+        self.ask(f"请调查 {CATALOG[1]} 掉单")
+        self.advance(1)
+        self.assertIn("有多个", self.ask("那库存呢"))
+        self.ask("白色")
+        with self.sessions.begin() as db:
+            db.get(Investigation, 2).status = "closed"
+        self.assertIn("重新指定", self.ask("用模拟竞品A做对照"))
+        self.assertIn("重新指定", self.ask("库存怎么样"))
+        with self.sessions.begin() as db:
+            db.execute(delete(StoreMembership))
+        self.assertEqual(HIDDEN, self.ask("黑色款库存怎么样"))
+        with self.sessions() as db:
+            self.assertEqual(trial_tasks(db, "admin"), [])
+
+    def test_inventory_evidence_comparison(self):
+        from unittest.mock import patch
+        from app.services.tool_policy import descriptor, save_rule
+
+        for stock, expected in [(12, "仍需分时记录"), (0, "存在日末售罄"), (None, "库存日报不完整"),
+                                (17, "库存读取未获授权")]:
+            with self.subTest(stock=stock):
+                with self.sessions.begin() as db:
+                    row = db.scalar(select(StoreDaily).filter_by(day=self.day, sku=CATALOG[3]))
+                    row.stock = stock
+                    if stock == 17:
+                        save_rule(db, "admin", "*", descriptor(None, "query_inventory", {}), "deny")
+                with patch("app.services.jd_dialogue.inventory", return_value=""):
+                    baseline = self.ask("为什么掉单")
+                ctx = dict(user_id="admin", conversation_id=self.cid, message="为什么掉单")
+                result = followup(self.sessions, ctx)
+                self.assertIn("-176.0", baseline)
+                self.assertNotIn(expected, baseline)
+                self.assertIn(expected, result)
+                self.assertIn("-176.0", result)
+                self.assertEqual("query_inventory" in {s["evidence_tool"] for s in ctx["plan_sources"]}, stock != 17)
+                self.assertNotIn("缺货导致", result)

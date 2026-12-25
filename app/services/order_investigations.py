@@ -32,7 +32,7 @@ def trial_tasks(db, username):
     access = ReplayAccess(db, username)
     tasks = []
     cases = select(Investigation).filter_by(owner=username, store=STORE, platform="jd",
-        alert_type="orders_drop", sku=CATALOG[3]).where(
+        alert_type="orders_drop").where(Investigation.sku.in_(CATALOG),
             Investigation.status.in_(("processing", "needs_data"))).order_by(Investigation.id.desc())
     for case in db.scalars(cases):
         if not access.check_sources("", sources(case, through)):
@@ -51,7 +51,7 @@ def trial_tasks(db, username):
                 view["history"] = [event["receipt"] for event in item.get("history", [])]
                 versions.append(view)
         tasks.append(dict(case_id=case.id, sku=case.sku, day=case.date, through=through,
-                          conversation=cid, linked=bool(state), versions=versions))
+                          conversation=cid, linked=bool(state), can_trial=case.sku == CATALOG[3], versions=versions))
     return tasks
 
 
@@ -170,7 +170,8 @@ def create_case(db, key, owner, day, source, source_id, reason, severity, detail
     db.add(CaseEvent(store=STORE, investigation_id=case.id, version=1,
                      actor=actor, status="processing", created_at=now))
     message = (f"{STORE} · {case.sku} · 截至 {day}，{reason}。"
-               "已建立掉单调查。原因尚未核实，可继续查访客和转化，或回复“分析竞品”。")
+               "已建立掉单调查。可继续查访客、转化和库存。"
+               + ("也可回复“分析竞品”。" if case.sku == CATALOG[3] else ""))
     from app.services.jd_experience import recall
     prior = {"plan_sources": list(evidence), "user_id": owner.username}
     reminder = recall(db, case, prior)
@@ -197,7 +198,11 @@ def create_case(db, key, owner, day, source, source_id, reason, severity, detail
 
 def requested_case(sessions, context, sku):
     if sku not in CATALOG:
-        return "请指定模拟店的完整商品款式，例如“调查 通勤-500ml-黑 掉单”。"
+        choices = jd_dialogue.product_filter(sku)
+        if not choices or len(choices) != 1 or not re.fullmatch(
+                r"(?:通勤|运动|轻量|真空|[黑白蓝]色?|保温杯|款|的|[0-9]+\s*(?:ml|毫升)|[ -])+", sku, re.I):
+            return "请指定模拟店的完整商品款式，例如“调查 通勤-500ml-黑 掉单”。"
+        sku = next(iter(choices))
     username, cid = context["user_id"], context["conversation_id"]
     with sessions.begin() as db:
         begin_immediate(db)
@@ -225,8 +230,10 @@ def requested_case(sessions, context, sku):
             return "当日调查已结束，未重复建案。"
         if not (session.metadata_json or {}).get("jd_main") and not pinned:
             session.metadata_json = {**(session.metadata_json or {}), "order_case_id": case.id, "request_thread": True}
+        session.metadata_json = {**session.metadata_json, "jd_pending": {}, "jd_dialogue": {
+            "case": case.id, "sku": sku, "topic": "diagnosis", "day": str(day)}}
         context["plan_sources"] = sources(case, day)
-        return f"{STORE} · {sku} 已关联掉单调查 #{case.id}。可追问“继续查”或“分析竞品”。"
+        return f"{STORE} · {sku} 已关联掉单调查 #{case.id}。可追问“继续查”或“库存如何”。"
 
 
 def recent_report(db, context):
@@ -265,7 +272,7 @@ def followup(sessions, context, *, direction=None):
     if not getattr(sessions, "kw", {}).get("info", {}).get("jd_simulation"):
         return None
     text = context["message"].strip()
-    if match := re.fullmatch(r"(?:请|帮我)?调查\s*(.+?)\s*(?:订单下降|掉单)[。！!]?", text):
+    if match := re.fullmatch(r"(?:请|帮我)?调查(?:一下)?\s*(.+?)\s*(?:订单下降|掉单)[。！!]?", text):
         return requested_case(sessions, context, match[1].strip())
     if re.fullmatch(r"(?:请|帮我|分析一下|看看|说说)*(?:最近|近|过去)[三3]天(?:的)?"
                     r"(?:生意|经营|营业)(?:情况|状态|表现)?(?:怎么样|如何|怎样)?[？。?！!]*", text):
@@ -281,7 +288,8 @@ def followup(sessions, context, *, direction=None):
     }.get(text.rstrip("。"))
     command = alias or memory or market or prices.COMMAND.fullmatch(text)
     topic = None if command else (direction[1] if direction else jd_dialogue.local_topic(text))
-    if not command and not topic:
+    selected = jd_dialogue.product_filter(text) if not command else None
+    if not command and not topic and selected is None:
         return None
     cid, username = context["conversation_id"], context["user_id"]
     with sessions.begin() as db:
@@ -308,15 +316,39 @@ def followup(sessions, context, *, direction=None):
             return "当前会话没有进行中的掉单调查。"
         if not all(access.check_sources(cid, sources(c)) for c in cases):
             return HIDDEN
-        matched = [c for c in cases if c.sku in text]
-        if not matched and any(sku in text for sku in CATALOG):
-            return "指定商品与当前调查不匹配，请核对商品后再查。"
-        if len(matched or cases) != 1:
-            return "有多个掉单调查，请在追问中指定商品。" + "、".join(c.sku for c in cases)
-        case = (matched or cases)[0]
+        day = db.scalar(select(clock.c.through))
+        pending = meta.get("jd_pending", {})
+        write = command and (change or prices.is_decision(alias or text))
+        matched = cases
+        implicit = not re.search(r"#\d+", text) and not meta.get("order_case_id")
+        if implicit and selected is None and len(cases) == 1 and (
+                pending or meta.get("jd_dialogue", {}).get("case") not in (None, cases[0].id)):
+            return "调查范围已变化，请重新指定商品。未执行操作。"
+        if selected is not None:
+            matched = [c for c in cases if c.sku in selected]
+            if not topic:
+                if not re.fullmatch(r"(?:看|先看|换成|查|就|选|说的是)?[通勤运动轻量真空黑白蓝红绿粉灰紫色款的杯毫升0-9mMlL\s-]+[？?。]?", text):
+                    return "请明确要查的款式和指标，未执行任何操作。"
+                if pending.get("day") == str(day) and pending.get("cases"):
+                    matched = [c for c in matched if c.id in pending["cases"]]
+                    topic = pending.get("topic")
+                topic = topic or "diagnosis"
+        elif not write and not pending and not re.search(r"#\d+", text):
+            target = jd_dialogue.focus(meta, cases, day)
+            if target:
+                matched = [target]
+        if len(matched) != 1:
+            # 澄清仅保留只读方向，绝不暂存待执行的审批。
+            session.metadata_json = {**meta, "jd_dialogue": {}, "jd_pending": {
+                "topic": topic if topic in jd_dialogue.TOPICS else None,
+                "day": str(day), "cases": [c.id for c in matched]}}
+            context["plan_sources"] = [src for c in cases for src in sources(c)]
+            if not matched:
+                return "指定商品与当前调查不匹配，请核对商品后再查。"
+            return "有多个掉单调查，请指定商品。未执行操作。" + "、".join(c.sku for c in matched)
+        case = matched[0]
         if direction and (case.id != direction[0] or topic not in jd_dialogue.TOPICS):
             return "调查对象或问题方向不明确，请说明要核对的商品和指标。未执行操作。"
-        day = db.scalar(select(clock.c.through))
         if not day or day < case.date or not access.check_sources(cid, sources(case, day)):
             return HIDDEN
         context["plan_sources"] = sources(case, day)
@@ -325,7 +357,10 @@ def followup(sessions, context, *, direction=None):
         if topic == "clarify":
             return "尚未执行。请在经营任务中心核对具体方案与版本，再明确批准。"
         if topic:
-            session.metadata_json = {**meta, "jd_dialogue": {"case": case.id, "topic": topic}}
+            session.metadata_json = {**meta, "jd_pending": {}, "jd_dialogue": {
+                "case": case.id, "sku": case.sku, "topic": topic, "day": str(day)}}
+        if case.sku != CATALOG[3] and (market or topic == "market" or text.rstrip("。？?") in ("分析竞品", "查看竞品")):
+            return f"{STORE} · {case.sku} 暂无该款可核验的同规格候选，未关联、采集或调价。"
         if memory or topic == "experience":
             from app.services.jd_experience import recall
             return recall(db, case, context)

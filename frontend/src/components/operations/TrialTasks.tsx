@@ -13,7 +13,7 @@ type Version = {
 };
 type Trial = {
   case_id: number; sku: string; day: string; through: string;
-  conversation: string | null; linked: boolean; versions: Version[];
+  conversation: string | null; can_trial: boolean; linked: boolean; versions: Version[];
 };
 
 function TrialActions({ task }: { task: Trial }) {
@@ -66,7 +66,7 @@ function TrialCard({ task }: { task: Trial }) {
         </Button>}
       </header>
       <p className="text-xs text-muted-foreground">截至 {task.through} · 京东真实价格与促销未核实，竞品报价、调价、商家券、广告预算和经营结果均为模拟。</p>
-      {!current && <p>{task.linked ? "已关联模拟竞品 A，可拟定单项方案。" : "待核实掉单原因，可在调查中发送“分析竞品”。"}</p>}
+      {!current && <p>{!task.can_trial ? "仅调查订单、访客和库存。暂无本款可核实的竞品与试价方案。" : task.linked ? "已关联模拟竞品 A，可拟定单项方案。" : "待核实掉单原因，可在调查中发送“分析竞品”。"}</p>}
       {current && <>
         <div role="status" className={attention ? "text-warning" : "text-foreground-secondary"}>
           {paused && <strong>缺报暂停 · 请在下次日结前补齐 {current.gap} 日报，将按批准价核对，超时停止。 </strong>}
@@ -96,7 +96,7 @@ function TrialCard({ task }: { task: Trial }) {
         ))}
         <p className="text-xs text-muted-foreground">历史指令仅供查阅。审批请回到调查并核对当前版本。未执行的方案不能用于效果对照。</p>
       </>}
-      <TrialActions task={task} />
+      {task.can_trial && <TrialActions task={task} />}
     </article>
   );
 }

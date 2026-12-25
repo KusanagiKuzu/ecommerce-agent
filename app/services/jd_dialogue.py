@@ -17,6 +17,27 @@ market 表示同行、竞品、价格与促销，experience 表示历史经验�
 review 表示实验效果复盘，progress 表示最新进展。无关、歧义或要求修改时用 unknown。"""
 
 
+def product_filter(text):
+    """None 表示没有指定商品。多属性取交集，冲突时不猜测。"""
+    styles = {sku.split("-")[0] for sku in CATALOG if sku.split("-")[0] in text}
+    sizes = {n + "ml" for n in re.findall(r"(?<![0-9])([0-9]{2,5})\s*(?:ml|毫升)", text, re.I)}
+    colors = set(re.findall(r"(?<!明)([黑白蓝红绿粉灰紫黄橙棕银金])(?=色|款|杯|的|[，。？? ]|$)", text))
+    colors.update(sku[-1] for sku in CATALOG if sku.lower() in text.lower())
+    if not (styles or sizes or colors):
+        return None
+    if any(len(group) > 1 for group in (styles, sizes, colors)):
+        return set()
+    return {sku for sku in CATALOG for style, size, color in [sku.split("-")]
+            if (not styles or style in styles) and (not sizes or size in sizes) and (not colors or color in colors)}
+
+
+def focus(meta, cases, day):
+    last = meta.get("jd_dialogue", {})
+    if last.get("day") != str(day):
+        return None
+    return next((case for case in cases if case.id == last.get("case") and case.sku == last.get("sku")), None)
+
+
 def local_topic(text):
     if re.fullmatch(r"(?:好的?|同意|可以|批准|就按这个|按你说的|照办|执行吧)[。！!]?", text):
         return "clarify"
@@ -55,14 +76,21 @@ async def route(sessions, context, llm):
             alert_type="orders_drop").where(Investigation.status.in_(("processing", "needs_data")))
         if meta.get("order_case_id"):
             query = query.where(Investigation.id == meta["order_case_id"])
-        cases = db.scalars(query.limit(2)).all()
+        cases = db.scalars(query).all()
         day = db.scalar(select(clock.c.through))
-        if len(cases) != 1 or not day or not ReplayAccess(db, session.user_id).check_sources(
-                session.id, sources(cases[0], day)):
+        if not day or not cases:
             return None
-        case_id = cases[0].id
+        if meta.get("jd_pending"):
+            return None
+        target = focus(meta, cases, day)
         last = meta.get("jd_dialogue", {})
-        prior = last.get("topic") if last.get("case") == case_id else None
+        if target is None and len(cases) == 1 and last.get("case") in (None, cases[0].id):
+            target = cases[0]
+        if not target or not ReplayAccess(db, session.user_id).check_sources(
+                session.id, sources(target, day)):
+            return None
+        case_id = target.id
+        prior = last.get("topic") if focus(meta, cases, day) else None
     if not getattr(llm, "api_key", ""):
         if re.search(r"隔壁|别家|对家|友商|其他店铺", text):
             return case_id, "market"

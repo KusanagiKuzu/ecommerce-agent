@@ -12,7 +12,7 @@ from qa_stage0 import database, serve, sync_playwright
 from qa_jd_orders import open_report
 
 
-def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, dialogue=None):
+def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, dialogue=None, multi=False):
     password = secrets.token_hex(16)
     os.environ.update(DATABASE_URL=url, ADMIN_USERNAME="admin", ADMIN_DEFAULT_PASSWORD=password,
                       JWT_SECRET=secrets.token_hex(32), SCHEDULER_ENABLED="0", REDIS_URL=" ",
@@ -97,6 +97,9 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
                     latest = db.scalar(stmt)
                     if latest and latest > before:
                         answer = db.get(ConversationMessage, latest).content
+                        if multi and question.startswith("帮我调查") and "已建立掉单调查" in answer:
+                            page.wait_for_timeout(100)
+                            continue
                         if expected not in answer:
                             raise RuntimeError(f"新回答未含 {expected}")
                         break
@@ -109,6 +112,30 @@ def run(url, browser, market, gap, recover, campaign, conflict, evidence=None, d
             last = page.locator(".markdown-body").last
             last.filter(has_text=expected).filter(has_text="记录时间（北京时间）").wait_for(timeout=20000)
             print("PASS", question.replace(pid, "[商品]") if market else question, expected, flush=True)
+
+        if multi:
+            send("帮我调查一下通勤350毫升白色款的掉单", "已关联掉单调查")
+            send("通勤款库存还够吗", "有多个")
+            send("白色", "日末库存")
+            page.context.close()
+            page = open_report(browser, base, password, 390)
+            send("那竞品呢", "暂无该款")
+            send("看看黑色款访客", "-176.0")
+            send("用模拟竞品A做对照", "有多个")
+            with sessions() as db:
+                if read(db, 1) or read(db, 2):
+                    raise RuntimeError("多案澄清误执行")
+            page.goto(base + "/tasks")
+            panel = page.get_by_role("region", name="京东模拟店经营调查")
+            card = panel.locator("article").filter(has_text=CATALOG[1])
+            card.get_by_text("仅调查订单", exact=False).wait_for(timeout=10000)
+            if card.get_by_role("link").count() != 1 or page.evaluate("document.documentElement.scrollWidth > innerWidth"):
+                raise RuntimeError("其他款出现操作入口或页面溢出")
+            card.get_by_role("link", name="继续调查").click()
+            page.locator(".markdown-body").filter(has_text=CATALOG[1]).first.wait_for(timeout=10000)
+            page.context.close()
+            print("PASS multi", flush=True)
+            return
 
         if dialogue:
             send("最近三天生意怎么样？", "变化最大的商品")
@@ -377,6 +404,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--market", action="store_true", help="使用本机已保存的京东搜索回执")
     scenarios = parser.add_mutually_exclusive_group()
+    scenarios.add_argument("--multi", action="store_true", help="验证多款追问与操作隔离")
     scenarios.add_argument("--recover", action="store_true", help="验证模拟正向补报与恢复")
     scenarios.add_argument("--gap", action="store_true", help="验证缺报宽限超时")
     scenarios.add_argument("--campaign", choices=("商家券", "广告预算", "券与广告组合"))
@@ -408,6 +436,6 @@ if __name__ == "__main__":
     with database() as url, sync_playwright() as pw:
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence, dialogue)
+            run(url, browser, args.market, args.gap, args.recover, args.campaign, args.conflict, evidence, dialogue, args.multi)
         finally:
             browser.close()

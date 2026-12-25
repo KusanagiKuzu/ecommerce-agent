@@ -3,6 +3,10 @@ import os
 import secrets
 import sys
 
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from unittest.mock import patch
+
 from qa_stage0 import database, serve, sync_playwright
 from jd_first_use import ORIGIN, application, close_days, local_only
 
@@ -31,20 +35,36 @@ def send(page, expected, message=None):
     elif not box.input_value():
         raise RuntimeError("未带入审批草稿")
     page.locator('button[aria-label="发送"]').click()
-    page.locator(".markdown-body").last.filter(has_text=expected).filter(
-        has_text="记录时间（北京时间）").wait_for(timeout=25000)
+    answer = page.locator(".markdown-body").last.filter(has_text=expected)
+    if expected != "未自动重试":
+        answer = answer.filter(has_text="记录时间（北京时间）")
+    answer.wait_for(timeout=25000)
+    page.locator('button[aria-label="发送"]').wait_for()
     fit(page)
 
 
-def run(browser, password):
+def run(browser, password, home):
     from sqlalchemy import select, func
     app = application()
     from app.db.models import ConversationMessage, Investigation, StoreDaily
     from app.services.order_investigations import trial_tasks
     sessions = app.state.sessions
+    from jd_limited_ai import LimitedRouter
+    app.state.chat.jd_router = LimitedRouter(home, 1, "offline")
+    app.state.jd_limited_ai = True
     close_days(sessions, 0, fresh=True)
     with serve(app) as base:
         page = enter(browser, base, password, 390)
+        page.get_by_role("note").filter(has_text="按用量计费").wait_for()
+        with patch("jd_limited_ai.request", side_effect=[
+            {"is_available": True, "balance_infos": [{"currency": "CNY", "total_balance": "2"}]},
+            {"id": "offline", "usage": {"prompt_tokens": 120, "completion_tokens": 8,
+             "prompt_cache_hit_tokens": 0, "total_tokens": 128},
+             "choices": [{"message": {"content": '{"topic":"diagnosis"}'}}]},
+        ]) as transport:
+            send(page, "-176.0", "顾客到了店里却没买是怎么回事？")
+            send(page, "未自动重试", "附近商家在做什么？")
+            assert [call.args[0] for call in transport.call_args_list] == ["GET", "POST"]
         send(page, "-176.0", "怎么少了这么多单？")
         send(page, "模拟对照", "同行那边呢？")
         body = page.locator(".markdown-body").last.inner_text()
@@ -96,6 +116,7 @@ if __name__ == "__main__":
         sys.addaudithook(local_only)
         browser = pw.chromium.launch(channel="chrome", headless=True)
         try:
-            run(browser, password)
+            with TemporaryDirectory() as root:
+                run(browser, password, Path(root) / "sample")
         finally:
             browser.close()

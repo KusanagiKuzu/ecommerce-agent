@@ -614,7 +614,7 @@ class OrchestratorGraph:
         answer = followup(self.sessions, context)
         if answer is None:
             from app.services.jd_dialogue import route
-            direction = await route(self.sessions, context, self.llm)
+            direction = await route(self.sessions, context, getattr(self, "jd_router", self.llm))
             _check_cancelled(effective_cancel)
             if direction:
                 answer = followup(self.sessions, context, direction=direction)

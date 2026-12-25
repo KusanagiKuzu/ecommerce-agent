@@ -1,6 +1,7 @@
 import { apiFetch, downloadWithAuth } from "./client";
 
 export interface SystemStatus {
+  jd_limited_ai?: boolean;
   live_demo?: boolean;
   ad_reports_enabled?: boolean;
   investigations_enabled?: boolean;

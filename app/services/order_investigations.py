@@ -364,6 +364,8 @@ def followup(sessions, context, *, direction=None):
                 return "指定商品与当前调查不匹配，请核对商品后再查。"
             return "有多个掉单调查，请指定商品。未执行操作。" + "、".join(c.sku for c in matched)
         case = matched[0]
+        if direction and case.id == direction[0] and topic == "unavailable":
+            return "本轮未取得可用的模型判断，未自动重试或执行经营操作。可继续核对已有日报或任务回执。"
         if direction and (case.id != direction[0] or topic not in jd_dialogue.TOPICS):
             return "调查对象或问题方向不明确，请说明要核对的商品和指标。未执行操作。"
         if not day or day < case.date or not access.check_sources(cid, sources(case, day)):

@@ -1,4 +1,4 @@
-"""阶段 7 本机离线彩排。每个样本独立容器，仅按指定日期日结。"""
+"""阶段 7 本机测试，默认离线。每个样本独立容器，仅按指定日期日结。"""
 import argparse
 import os
 import re
@@ -16,6 +16,9 @@ STATIC = ROOT / "local-evaluations" / "p2-static"
 def local_only(event, args):
     if event == "socket.connect":
         address = args[1]
+        from jd_limited_ai import NETWORK
+        if NETWORK.get() and isinstance(address, tuple) and address[1] == 443:
+            return
         if not isinstance(address, tuple) or address[0] not in ("127.0.0.1", "::1"):
             raise PermissionError("离线样本禁止外部连接")
 
@@ -76,7 +79,19 @@ def main():
     parser.add_argument("--check", action="store_true", help="核对样本后退出，不启动网页")
     parser.add_argument("mode", choices=["new", "resume"])
     parser.add_argument("--through", type=int, choices=range(5), default=0)
+    parser.add_argument("--ai-calls", type=int, choices=range(1, 11), help="已批准的本场分类调用上限")
+    parser.add_argument("--consent", action="store_true", help="参与者同意发送短句且费用已核对")
     args = parser.parse_args()
+    key = None
+    if args.ai_calls:
+        if args.mode != "resume" or args.check or not args.consent:
+            parser.error("仅在已有独立样本、费用确认和参与者知情后启用")
+        from app.env import Settings
+        settings = Settings.from_env()
+        if settings.deepseek_url.rstrip("/") != "https://api.deepseek.com" or not settings.deepseek_key:
+            parser.error("需配置官方 DeepSeek")
+        key = settings.deepseek_key
+        del settings
     if not re.fullmatch(r"[a-z][a-z0-9]{1,15}", args.sample) or (args.mode == "new" and args.through):
         parser.error("样本用 2–16 位小写字母数字，首位字母，新样本从第 0 日开始")
     label = "jd-p2-" + args.sample
@@ -86,6 +101,7 @@ def main():
     elif not (home / "keys.json").is_file():
         parser.error("缺少原样本，禁止替换")
     configure_site(home, "aura-" + label, label, resume=args.mode == "resume")
+    from jd_limited_ai import LimitedRouter
     sys.addaudithook(local_only)
     import uvicorn
     from sqlalchemy import text
@@ -95,7 +111,11 @@ def main():
         if not lock.scalar(text("SELECT pg_try_advisory_lock(71224)")):
             raise RuntimeError("此样本已有服务，请先结束该样本的进程")
         day = close_days(sessions, args.through, fresh=args.mode == "new")
-        print(f"{label} 离线模拟截至 {day}，入口 /assistant", flush=True)
+        if key:
+            app.state.chat.jd_router = LimitedRouter(home, args.ai_calls, key)
+            app.state.jd_limited_ai = True
+        mode = "DeepSeek 限次分类" if key else "离线"
+        print(f"{label} {mode}模拟截至 {day}，入口 /assistant", flush=True)
         if args.check:
             from app.services.order_investigations import trial_tasks
             with sessions() as db:

@@ -497,7 +497,7 @@ export function AssistantPage() {
                 statusQuery.data?.model ? "bg-success" : "bg-warning",
               )}
             />
-            {statusQuery.data?.model ? "模型已就绪" : "未配置模型 Key"}
+            {statusQuery.data?.jd_limited_ai ? "限次调查分类" : statusQuery.data?.model ? "模型已就绪" : "未配置模型 Key"}
           </span>
           <Button
             variant="ghost"
@@ -695,6 +695,11 @@ export function AssistantPage() {
             <div className="flex items-center justify-between gap-2 border-b border-border-subtle bg-surface-subtle px-4 py-2 text-xs">
               <span>京东模拟店 · 真实报价未核实</span>
               <Link className="shrink-0 font-medium underline underline-offset-4" to="/tasks">查看方案、审批与复盘</Link>
+            </div>
+          )}
+          {statusQuery.data?.jd_limited_ai && (
+            <div role="note" className="border-b border-border-subtle px-4 py-2 text-xs">
+              部分追问会发送至 DeepSeek 判断调查方向，按用量计费。请勿输入个人信息或真实店铺资料。
             </div>
           )}
           {statusQuery.data?.live_demo && (

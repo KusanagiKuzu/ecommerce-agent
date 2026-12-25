@@ -115,6 +115,10 @@ async def route(sessions, context, llm):
                 and not result.get("tool_calls")):
             return case_id, parsed["topic"]
     except Exception:
+        if getattr(llm, "limited_routing", False):
+            return case_id, "unavailable"
+        return case_id, "unknown"
+    if getattr(llm, "limited_routing", False):
         return case_id, "unknown"
     return None
 

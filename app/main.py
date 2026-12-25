@@ -266,6 +266,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         stores = investigations.allowed_stores(db, user) if settings.investigations_enabled else {}
         return {
             "investigations_enabled": bool(stores),
+            "jd_limited_ai": getattr(application.state, "jd_limited_ai", False),
             "live_demo": getattr(application.state, "live_demo", False),
             "ad_reports_enabled": bool(stores) and settings.ad_reports_enabled,
             "investigation_stores": sorted(stores),

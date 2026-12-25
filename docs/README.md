@@ -1,6 +1,8 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-25 · 阶段 7 内部真实分类与对账](handoff/2026-12-25/05-stage7-web.md)
+**当前交接**　[2026-12-25 · 阶段 7 首位真人样本待确认](handoff/2026-12-25/06-first01.md)
+
+[参与者卡片](verification/2026-12-25/jd-participant.html) · [首场主持记录](verification/2026-12-25/jd-first-session.md)
 
 [真实分类网页实测与账单复核](verification/2026-12-25/jd-ai-web.md)
 

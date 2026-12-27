@@ -1,0 +1,335 @@
+"""AURA v2 单一模块化 AI 工作台 API 路由（Round 3：支持自定义模块与可行性预检）。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any
+
+from fastapi.responses import FileResponse, StreamingResponse
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from app.auth.dependencies import get_current_user
+from app.auth.schemas import UserInfo
+from app.deps import get_db
+from app.integrations import browser_capture
+from app.services import workbench as svc
+
+router = APIRouter(
+    prefix="/api/workbench",
+    tags=["AI 模块化工作台"],
+    dependencies=[Depends(get_current_user)],
+)
+
+
+class BrowserOpenRequest(BaseModel):
+    url: str = Field(default="https://www.taobao.com", max_length=4096)
+
+
+@router.get("/browser/status")
+def browser_status():
+    return {**browser_capture.capture_browser_status(), "platform_logins": browser_capture.platform_login_status()}
+
+
+@router.post("/browser/open")
+def open_browser(payload: BrowserOpenRequest = BrowserOpenRequest()):
+    result = browser_capture.open_login_browser(payload.url)
+    return {**result, **browser_status()}
+
+
+@router.get("/captures/{filename}")
+def get_capture(filename: str):
+    path = browser_capture.read_capture_file(filename)
+    if path is None:
+        raise HTTPException(404, "截图不存在")
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+
+class ComposeRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+    playbook: dict[str, Any]
+
+
+class RunOptions(BaseModel):
+    allow_live_mcp: bool = False
+    allow_concept_draft: bool = False
+    allow_browser_detail: bool = True
+    allow_vision: bool = True
+    allow_browser_reviews: bool = True
+
+
+class WorkbenchRunRequest(RunOptions):
+    playbook: dict[str, Any]
+    block_ids: list[str] | None = None
+
+
+class RunBlockRequest(RunOptions):
+    block: dict[str, Any]
+    target: dict[str, Any] = Field(default_factory=dict)
+    context_outputs: dict[str, Any] = Field(default_factory=dict)
+
+
+class SavePlaybookRequest(BaseModel):
+    playbook: dict[str, Any]
+
+
+class CustomModuleCheckRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=300)
+    params_schema: list[dict[str, Any]] = Field(default_factory=list)
+    prompt_template: str = Field(default="", max_length=2000)
+    allow_network: bool = False
+
+
+class CustomModuleSaveRequest(CustomModuleCheckRequest):
+    id: str | None = None
+    feasibility: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/stores")
+def list_stores(db: Session = Depends(get_db)):
+    return svc.list_stores(db)
+
+
+@router.delete("/stores/{store_name:path}")
+def delete_store(store_name: str, db: Session = Depends(get_db)):
+    # Starlette already decoded the path, including literal percent escapes in names.
+    if not store_name.strip():
+        raise HTTPException(400, "店铺名不能为空")
+    return svc.delete_store(db, store_name)
+
+
+@router.get("/bootstrap")
+def get_bootstrap(
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return svc.bootstrap_data(db, user.username)
+
+
+@router.post("/compose")
+def post_compose(
+    payload: ComposeRequest,
+    request: Request,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    stores = [row["store"] for row in svc.list_stores(db)]
+    llm = getattr(request.app.state, "llm", None)
+    return svc.compose_playbook(
+        llm,
+        payload.message,
+        payload.playbook,
+        stores,
+        custom_modules=svc.list_custom_modules(db, user.username),
+        db=db,
+    )
+
+
+@router.post("/clarify")
+def post_clarify(payload: SavePlaybookRequest, request: Request):
+    return svc.clarify(request.app.state.llm, payload.playbook)
+
+
+class VisionRequest(BaseModel):
+    name: str = Field(default="", max_length=1000)
+    image_url: str | None = Field(default=None, max_length=4096)
+    platform: str = ""
+    price: float | None = None
+
+
+@router.post("/vision-analyze")
+async def post_vision(payload: VisionRequest, request: Request):
+    return await svc.vision_analyze(
+        request.app.state.settings, payload.name, payload.image_url, payload.platform, payload.price
+    )
+
+
+class ItemDetailRequest(BaseModel):
+    pending_task: str | None = Field(default=None, max_length=64)
+    platform: str
+    product_id: str | int | None = None
+    url: str | None = Field(default=None, max_length=4096)
+    name: str = Field(default="", max_length=1000)
+
+
+@router.post("/item-detail", summary="优先通过本机浏览器查询单品详情，登录或验证由你完成")
+async def post_item_detail(payload: ItemDetailRequest, request: Request,
+                           user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    state = request.app.state
+    if not hasattr(state, "workbench_tasks"):
+        state.workbench_tasks = {}
+    try:
+        return await svc.item_detail(
+            db, payload.platform, str(payload.product_id or ""), payload.url, payload.name,
+            pending_task=payload.pending_task, tasks=state.workbench_tasks, owner=user.username,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/run-block")
+async def post_run_block(
+    payload: RunBlockRequest,
+    request: Request,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    state = request.app.state
+    if not hasattr(state, "workbench_tasks"):
+        state.workbench_tasks = {}
+    llm = getattr(state, "llm", None)
+    return await svc.execute_block(
+        db,
+        llm,
+        payload.block,
+        payload.target,
+        settings=state.settings, tasks=state.workbench_tasks, owner=user.username,
+        allow_live_mcp=payload.allow_live_mcp,
+        allow_concept_draft=payload.allow_concept_draft,
+        context_outputs=payload.context_outputs,
+        allow_browser_detail=payload.allow_browser_detail,
+        allow_browser_reviews=payload.allow_browser_reviews,
+        allow_vision=payload.allow_vision,
+        independent_permissions="allow_browser_detail" in payload.model_fields_set,
+    )
+
+
+def _runner(payload, request, user, db):
+    plan = payload.playbook
+    blocks = plan.get("blocks")
+    if not isinstance(plan.get("id"), str) or not plan["id"] or not isinstance(blocks, list):
+        raise HTTPException(422, "请提供方案编号与模块列表")
+    ids = set()
+    for block in blocks:
+        if (not isinstance(block, dict) or not isinstance(block.get("id"), str)
+                or not block["id"] or not block.get("type") or block["id"] in ids):
+            raise HTTPException(422, "模块类型或编号无效")
+        ids.add(block["id"])
+    if set(payload.block_ids or []) - ids:
+        raise HTTPException(422, "找不到要运行的模块")
+    state = request.app.state
+    if not hasattr(state, "workbench_tasks"):
+        state.workbench_tasks = {}
+    options = payload.model_dump(exclude={"playbook"})
+    explicit = payload.model_fields_set & {"allow_browser_detail", "allow_browser_reviews", "allow_vision"}
+
+    async def run(emit=None):
+        outputs = await svc.run_playbook(
+            db, getattr(state, "llm", None), plan, owner=user.username, settings=state.settings,
+            tasks=state.workbench_tasks, emit=emit, independent_permissions=bool(explicit), **options,
+        )
+        svc.save_playbook(db, user.username, plan["id"], {**plan, "last_outputs": outputs})
+        return {"outputs": outputs, "playbook_id": plan["id"]}
+
+    return run
+
+
+@router.post("/run")
+async def post_run(payload: WorkbenchRunRequest, request: Request,
+                   user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    return await _runner(payload, request, user, db)()
+
+
+@router.post("/run-stream")
+async def post_run_stream(payload: WorkbenchRunRequest, request: Request,
+                          user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    run = _runner(payload, request, user, db)
+    queue = asyncio.Queue()
+
+    async def emit(event):
+        await queue.put(event)
+        await asyncio.sleep(0)
+
+    async def produce():
+        try:
+            result = await run(emit)
+            await queue.put({"type": "done", **result})
+        except Exception:
+            db.rollback()
+            logging.getLogger(__name__).exception("方案执行或保存失败")
+            await queue.put({"type": "error", "text": "方案执行或保存失败"})
+        finally:
+            await queue.put(None)
+
+    async def stream():
+        task = asyncio.create_task(produce())
+        try:
+            while (event := await queue.get()) is not None:
+                yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@router.put("/playbooks/{playbook_id}")
+def put_playbook(
+    playbook_id: str,
+    payload: SavePlaybookRequest,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return svc.save_playbook(db, user.username, playbook_id, payload.playbook)
+
+
+@router.delete("/playbooks/{playbook_id}")
+def remove_playbook(
+    playbook_id: str,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not svc.delete_playbook(db, user.username, playbook_id):
+        raise HTTPException(404, "方案不存在")
+    return {"ok": True}
+
+
+@router.post("/custom-modules/check")
+def post_check_custom_module(
+    payload: CustomModuleCheckRequest,
+    request: Request,
+):
+    llm = getattr(request.app.state, "llm", None)
+    return svc.check_custom_module_feasibility(
+        llm,
+        payload.name,
+        payload.description,
+        payload.params_schema,
+        payload.prompt_template,
+        payload.allow_network,
+    )
+
+
+@router.post("/custom-modules")
+def post_save_custom_module(
+    payload: CustomModuleSaveRequest,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return svc.save_custom_module(
+        db,
+        user.username,
+        module_id=payload.id,
+        name=payload.name,
+        description=payload.description,
+        params_schema=payload.params_schema,
+        prompt_template=payload.prompt_template,
+        allow_network=payload.allow_network,
+        feasibility=payload.feasibility,
+    )
+
+
+@router.delete("/custom-modules/{module_id}")
+def remove_custom_module(
+    module_id: str,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not svc.delete_custom_module(db, user.username, module_id):
+        raise HTTPException(404, "自定义模块不存在")
+    return {"ok": True}

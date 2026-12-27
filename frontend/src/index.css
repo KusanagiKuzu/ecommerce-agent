@@ -3,38 +3,38 @@
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 :root {
-  --canvas: #ffffff;
-  --sidebar: #fafafa;
+  --canvas: #f8f7f4;
+  --sidebar: #f8f7f4;
   --surface: #ffffff;
-  --surface-subtle: #f4f4f5;
-  --surface-hover: #f4f4f5;
-  --foreground: #09090b;
-  --foreground-secondary: #3f3f46;
-  --muted-foreground: #71717a;
-  --border: #e4e4e7;
-  --border-subtle: #f1f1f4;
-  --border-strong: #d4d4d8;
+  --surface-subtle: #f2f0eb;
+  --surface-hover: #f2f0eb;
+  --foreground: #161614;
+  --foreground-secondary: #5c5b56;
+  --muted-foreground: #8a8882;
+  --border: #e6e4dd;
+  --border-subtle: #eceae4;
+  --border-strong: #d5d2c9;
 
-  /* Architectural monochrome primary (Mercury / Linear / Vercel craft) */
-  --primary: #18181b;
-  --primary-hover: #27272a;
-  --primary-soft: #f4f4f5;
-  --primary-border: #e4e4e7;
+  /* Swiss Editorial monochrome primary (DESIGN.md) */
+  --primary: #161614;
+  --primary-hover: #2c2c28;
+  --primary-soft: #f2f0eb;
+  --primary-border: #e6e4dd;
   --primary-foreground: #ffffff;
 
-  /* Semantic data signals only */
-  --accent: #4f46e5;
-  --success: #059669;
-  --success-soft: #ecfdf5;
-  --success-border: #a7f3d0;
+  /* Restrained semantic signals */
+  --accent: #0f5c43;
+  --success: #0f5c43;
+  --success-soft: #ebf4f0;
+  --success-border: #b8dacb;
 
-  --warning: #b45309;
-  --warning-soft: #fffbeb;
-  --warning-border: #fde68a;
+  --warning: #a16207;
+  --warning-soft: #fef9c3;
+  --warning-border: #fde047;
 
-  --danger: #e11d48;
-  --danger-soft: #fff1f2;
-  --danger-border: #fecdd3;
+  --danger: #b83b2a;
+  --danger-soft: #fbece9;
+  --danger-border: #f2c4bc;
 }
 
 .dark,

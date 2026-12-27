@@ -15,6 +15,7 @@ import { RagPage } from "@/pages/RagPage";
 import { ResearchWorkbenchPage } from "@/pages/ResearchWorkbenchPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { UsersPage } from "@/pages/UsersPage";
+import { WorkbenchPage } from "@/pages/WorkbenchPage";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -71,6 +72,22 @@ export function App() {
           <Route path="/tasks" element={<RequireAuth><TaskCenterRoute /></RequireAuth>} />
           <Route
             path="/"
+            element={
+              <RequireAuth>
+                <WorkbenchPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/workbench"
+            element={
+              <RequireAuth>
+                <WorkbenchPage />
+              </RequireAuth>
+            }
+          />
+          <Route
+            path="/overview"
             element={
               <RequireAuth>
                 <OverviewPage />

@@ -42,7 +42,17 @@ def allowed_stores(db: Session, user: UserInfo) -> dict[str, str]:
         .join(User).where(User.username == user.username, User.is_active.is_(True))
     ).all())
     if not memberships:
-        return {}
+        if user.role != "admin":
+            return {}
+        # 个人/管理员模式默认可见所有平台唯一的店铺，无需手工写库绑定。
+        all_sources: dict[str, set[str]] = {}
+        for store, platform in db.execute(select(StoreDaily.store, StoreDaily.platform).distinct()):
+            all_sources.setdefault(store, set()).add((platform or "").strip().lower())
+        return {
+            store: next(iter(plats))
+            for store, plats in all_sources.items()
+            if store and store == store.strip() and len(plats) == 1 and next(iter(plats)) in VALID_PLATFORMS
+        }
     sources: dict[str, set[str]] = {}
     for store, platform in db.execute(
         select(StoreDaily.store, StoreDaily.platform)

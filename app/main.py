@@ -51,7 +51,9 @@ from app.routes import (
     selection,
     settings as mcp_settings,
     skills,
+    workbench,
 )
+from app.services.workbench import ensure_workbench_tables
 from app.services.chat_tasks import ChatTaskManager
 from app.services.business_plans import serve as serve_plans
 
@@ -69,6 +71,7 @@ def _init_database_and_admin(sessions, settings: Settings) -> None:
                 connection.exec_driver_sql("BEGIN IMMEDIATE")
             Base.metadata.create_all(connection)
             ensure_database_schema(connection)
+            ensure_workbench_tables(connection)
     except OperationalError as exc:
         raise RuntimeError("数据库初始化失败，请检查数据库连接配置及权限") from exc
 
@@ -200,6 +203,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         mcp_settings.router,
         skills.router,
         automation.router,
+        workbench.router,
     ):
         application.include_router(router)
     if settings.investigations_enabled:
@@ -236,6 +240,8 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         return FileResponse(dist_index, headers={"Cache-Control": "no-cache"})
 
     @application.get("/", include_in_schema=False)
+    @application.get("/workbench", include_in_schema=False)
+    @application.get("/overview", include_in_schema=False)
     @application.get("/login", include_in_schema=False)
     @application.get("/competitors", include_in_schema=False)
     @application.get("/tasks", include_in_schema=False)

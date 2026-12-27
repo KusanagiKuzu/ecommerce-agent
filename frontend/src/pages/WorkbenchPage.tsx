@@ -1,0 +1,2584 @@
+import * as React from "react";
+import { useNavigate } from "react-router-dom";
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  BarChart2,
+  Compass,
+  GripVertical,
+  Layers,
+  LayoutGrid,
+  LogOut,
+  MessageSquare,
+  Package,
+  Play,
+  Plus,
+  RotateCw,
+  Send,
+  Settings,
+  SlidersHorizontal,
+  TrendingUp,
+  Wrench,
+  X,
+} from "lucide-react";
+import { clearAuth, getStoredUser } from "@/api/client";
+import {
+  type ImportedStore,
+  type RunPermissions,
+  type RunStep,
+  type Vision,
+  type WorkbenchItem,
+  type BlockOutput,
+  type BootstrapResponse,
+  type CustomModuleDef,
+  type CustomParamDef,
+  type FeasibilityResult,
+  type ModuleType,
+  type Playbook,
+  type PlaybookBlock,
+  workbenchApi,
+} from "@/api/workbench";
+
+interface ChatItem {
+  id: string;
+  role: "user" | "assistant";
+  text: string;
+}
+
+const PLATFORM_LABELS: Record<string, string> = {
+  all: "不限市场",
+  auto: "自动锁定最高热平台",
+  tmall: "天猫",
+  jd: "京东",
+  douyin: "抖音",
+  xiaohongshu: "小红书",
+  taobao: "淘宝",
+};
+
+const PARAM_LABELS: Record<string, string> = {
+  keyword: "关键词",
+  metric: "关注指标",
+  platform: "市场范围",
+  days: "观察天数",
+  limit: "样本数量",
+  top_k: "对比数量",
+  focus: "分析侧重",
+  price_tier: "价格定位",
+  style_note: "设计偏好",
+  metric_note: "口径说明",
+  sku: "商品编号",
+  store: "店铺",
+  category: "类目",
+  threshold_pct: "提醒阈值",
+  margin_pct: "毛利率",
+  interval_minutes: "间隔分钟数",
+};
+
+function ModuleIcon({ type }: { type: ModuleType }) {
+  const cls = "h-4 w-4 text-[#5C5B56] shrink-0";
+  if (type === "market_trend") return <BarChart2 className={cls} strokeWidth={1.6} />;
+  if (type === "fetch") return <Activity className={cls} strokeWidth={1.6} />;
+  if (type === "product_list") return <Package className={cls} strokeWidth={1.6} />;
+  if (type === "trend") return <TrendingUp className={cls} strokeWidth={1.6} />;
+  if (type === "market_insight") return <Compass className={cls} strokeWidth={1.6} />;
+  if (type === "compare") return <LayoutGrid className={cls} strokeWidth={1.6} />;
+  if (type === "review") return <MessageSquare className={cls} strokeWidth={1.6} />;
+  if (type === "product_design") return <Layers className={cls} strokeWidth={1.6} />;
+  if (type === "custom") return <Wrench className={cls} strokeWidth={1.6} />;
+  return <SlidersHorizontal className={cls} strokeWidth={1.6} />;
+}
+
+function Sparkline({
+  points,
+  accentColor = "#161614",
+}: {
+  points: Array<{ date: string; value: number | null }>;
+  accentColor?: string;
+}) {
+  const valid = points.filter((p) => typeof p.value === "number") as Array<{
+    date: string;
+    value: number;
+  }>;
+  if (valid.length < 2) {
+    return <div className="text-xs text-[#8A8882] py-2">暂无足够历史点位绘制走势</div>;
+  }
+  const values = valid.map((p) => p.value);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min || 1;
+  const width = 200;
+  const height = 54;
+  const padX = 4;
+  const padY = 8;
+
+  const coords = valid.map((p, idx) => {
+    const x = padX + (idx / (valid.length - 1)) * (width - padX * 2);
+    const y = padY + (1 - (p.value - min) / span) * (height - padY * 2);
+    return { x, y };
+  });
+  const polyline = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const last = coords[coords.length - 1];
+
+  return (
+    <div className="shrink-0">
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+        <line x1="0" y1="12" x2={width} y2="12" stroke="#ECEAE4" strokeWidth="1" />
+        <line x1="0" y1="28" x2={width} y2="28" stroke="#ECEAE4" strokeWidth="1" />
+        <line x1="0" y1="44" x2={width} y2="44" stroke="#ECEAE4" strokeWidth="1" />
+        <polyline
+          fill="none"
+          stroke={accentColor}
+          strokeWidth="1.6"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={polyline}
+        />
+        <circle cx={last.x} cy={last.y} r="2.5" fill="#B83B2A" />
+      </svg>
+      <div className="flex justify-between text-[11px] font-mono tabular-nums text-[#8A8882] mt-1">
+        <span>{valid[0].date}</span>
+        <span>{valid[Math.floor(valid.length / 2)].date}</span>
+        <span>{valid[valid.length - 1].date}</span>
+      </div>
+    </div>
+  );
+}
+
+const visionLabels: Record<keyof Vision, string> = {
+  silhouette: "版型轮廓", craft_details: "领型与工艺细节", fabric_guess: "面料质感推测",
+  color_palette: "主配色方案", visual_pros_cons: "主图构图优缺点与借鉴点",
+};
+
+interface ItemActions {
+  busy: boolean;
+  setBusy: (value: boolean) => void;
+  update: (item: WorkbenchItem, patch: Partial<WorkbenchItem>) => void;
+}
+
+function ProductPreview({ item }: { item: WorkbenchItem }) {
+  const [shot, setShot] = React.useState("");
+  const path = item.screenshot_url;
+  React.useEffect(() => {
+    setShot("");
+    if (!path) return;
+    const controller = new AbortController();
+    let src = "";
+    workbenchApi.captureImage(path, controller.signal).then(blob => {
+      if (!controller.signal.aborted) {
+        src = URL.createObjectURL(blob);
+        setShot(src);
+      }
+    }).catch(() => undefined);
+    return () => {
+      controller.abort();
+      if (src) URL.revokeObjectURL(src);
+    };
+  }, [path]);
+  const image = item.image_url || item.image || "";
+  const preview = shot || (/^https?:\/\//i.test(image) ? image : "");
+  return preview ? (
+    <a href={preview} target="_blank" rel="noopener noreferrer" className="block w-full max-w-sm">
+      <img src={preview} referrerPolicy="no-referrer" alt={item.name} loading="lazy"
+        className="max-h-60 w-full rounded border border-[#E6E4DD] bg-white object-contain" />
+      <span className="mt-1 block underline">{shot ? "查看首屏截图" : "查看商品大图"}</span>
+    </a>
+  ) : null;
+}
+
+function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActions }) {
+  const pending = item.pending_task;
+  const [link, setLink] = React.useState("");
+  const [analyzing, setAnalyzing] = React.useState(false);
+  const [visionError, setVisionError] = React.useState("");
+  const [open, setOpen] = React.useState(false);
+  const [loading, setLoading] = React.useState(false);
+  const [message, setMessage] = React.useState("");
+  const price = item.price;
+  const image = item.image_url || item.image;
+  const url = item.url;
+  const monthly = item.monthly_sales;
+  const volume = item.sales_volume;
+  const priceText = price == null ? "未标价" : "¥" + price.toFixed(2);
+
+  async function analyze() {
+    if (analyzing) return;
+    actions.setBusy(true);
+    setAnalyzing(true);
+    setVisionError("");
+    try {
+      const res = await workbenchApi.visionAnalyze(item.name, image || link.trim(), item.platform, price);
+      if (res.data) actions.update(item, { vision: res.data, vision_message: undefined });
+      else setVisionError(res.message || "暂未取得识图结果");
+    } catch {
+      setVisionError("识图失败，请稍后重试");
+    } finally {
+      setAnalyzing(false);
+      actions.setBusy(false);
+    }
+  }
+
+  async function refresh() {
+    if (loading) return;
+    actions.setBusy(true);
+    setLoading(true);
+    setMessage("");
+    try {
+      const result = await workbenchApi.itemDetail(item, pending);
+      if (result.status === "done" && result.data) {
+        const values = Object.entries(result.data).filter(([, value]) => value != null && value !== "");
+        actions.update(item, { ...Object.fromEntries(values), pending_task: undefined, needs_login: false, detail_message: undefined });
+        setMessage("已更新实时返回的字段，其余信息保留原值");
+      } else {
+        actions.update(item, { pending_task: result.pending_task, needs_login: result.needs_login, detail_message: result.message });
+        setMessage(result.message || "暂未取到详情");
+      }
+    } catch {
+      setMessage("查询失败，请检查商品编号或稍后重试");
+    } finally {
+      setLoading(false);
+      actions.setBusy(false);
+    }
+  }
+
+  return (
+    <div className="border-b last:border-0 border-[#E6E4DD] text-[13px] tabular-nums">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-3 py-2.5 text-left hover:bg-[#F8F7F4]">
+        <span className="min-w-0 flex-1 break-words font-medium">{item.name}</span>
+        <span className="whitespace-nowrap">{priceText}</span>
+        <span className="text-xs text-[#5C5B56]">{PLATFORM_LABELS[item.platform] || "其他平台"}</span>
+        <span className="text-xs whitespace-nowrap">{open ? "收起" : "展开"}</span>
+      </button>
+      {open && (
+        <div className="flex flex-wrap gap-3 bg-[#F8F7F4] p-3 text-xs leading-relaxed text-[#5C5B56]">
+          <ProductPreview item={item} />
+          <div className="min-w-0 flex-1 basis-40 space-y-1 break-words">
+            {item.detail_source === "本机浏览器" && <p className="text-[#0F5C43]">来自本机浏览器</p>}
+            <p>价格 {priceText}</p>
+            {item.sales_text && <p>{item.sales_text}</p>}
+            <p>月销量 {monthly == null ? "暂无数据" : monthly.toLocaleString() + " 件"}</p>
+            {monthly == null && volume != null && <p>销量 {volume.toLocaleString()} 件（周期未注明）</p>}
+            <p>店铺 {item.shop_name || "暂无数据"}</p>
+            <p>促销 {item.promo || "暂无数据"}</p>
+            {url && <a href={url} target="_blank" rel="noopener noreferrer"
+              className="inline-block text-[#0F5C43] underline">查看原商品链接</a>}
+            <button type="button" disabled={actions.busy || loading || (!item.product_id && !url)} onClick={refresh}
+              className="block rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">
+              {loading ? "正在查询……" : pending ? "继续查询" : item.needs_login ? "重跑单品详情" : "拉取单品实时详情"}
+            </button>
+            <p role="status" className={item.needs_login ? "text-[#B83B2A]" : undefined}>{message || item.detail_message || (!item.product_id && !url ? "缺少商品编号和链接" : "联网查询可能消耗额度")}</p>
+          </div>
+          <div className="basis-full space-y-2 border-t border-[#E6E4DD] pt-3">
+            {!!item.reviews?.length && <section className="space-y-1 break-words pb-2">
+              <h4 className="font-medium text-[#161614]">买家评价摘录</h4>
+              {item.reviews.slice(0, 2).map((review, i) => <blockquote key={i}>{review}</blockquote>)}
+            </section>}
+            {!image && <input type="url" aria-label="商品图片链接" placeholder="粘贴商品图片链接"
+              className="w-full rounded border border-[#E6E4DD] bg-white p-2"
+              value={link} disabled={analyzing} onChange={e => setLink(e.target.value)} />}
+            <button type="button" disabled={actions.busy || analyzing || loading || !(image || link.trim())} onClick={analyze}
+              className="rounded border border-[#D5D2C9] bg-white px-3 py-2 text-[#161614] disabled:opacity-50">
+              {analyzing ? "正在识图……" : "识图分析"}
+            </button>
+            <p role="status">{visionError || item.vision_message || "自动识别商品主图的版型、工艺与配色"}</p>
+            {item.vision && <dl className="space-y-2 rounded bg-white p-3">
+              {(Object.keys(visionLabels) as (keyof Vision)[]).map(key => (
+                <div key={key}>
+                  <dt className="font-medium text-[#161614]">{visionLabels[key]}</dt>
+                  <dd>{item.vision?.[key]}</dd>
+                </div>
+              ))}
+            </dl>}
+            {item.vision && <p>已加入商品分析。重跑后续新品设计模块即可引用。</p>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OutputBody({ output, block, actions }: {
+  output?: BlockOutput; block: PlaybookBlock; actions: ItemActions;
+}) {
+  const [showSource, setShowSource] = React.useState(false);
+
+  if (!output || output.status === "idle") {
+    return (
+      <div className="mt-4 pt-3 border-t border-[#E6E4DD] text-xs text-[#8A8882]">
+        点击上方「运行方案」或右侧「重跑」拉取最新结果
+      </div>
+    );
+  }
+  if (output.status === "waiting") {
+    return <p className="mt-4 text-xs text-[#5C5B56]">等待前序模块完成</p>;
+  }
+
+
+  if (output.status === "running") {
+    return (
+      <div className="mt-4 pt-3 border-t border-[#E6E4DD] text-xs text-[#5C5B56]">
+        {output.message || "正在准备「" + block.title + "」……"}
+      </div>
+    );
+  }
+
+  if (output.status === "error") {
+    return (
+      <div className="mt-4 pt-3 border-t border-[#E6E4DD] text-xs text-[#B83B2A]">
+        执行受阻：{output.error || "服务暂未返回有效结果"}
+      </div>
+    );
+  }
+
+  const data = (output.data || {}) as Record<string, unknown>;
+  const cardType = output.card_type;
+
+  return (
+    <div className="mt-4 pt-4 border-t border-[#E6E4DD]">
+      {/* 1. 跨市场热度与搜索量 */}
+      {cardType === "market_trend" && (
+        <div className="space-y-3">
+          {typeof data.proxy_note === "string" && (
+            <div className="text-xs px-3 py-2 rounded bg-[#F8F7F4] border border-[#E6E4DD] text-[#5C5B56]">
+              {data.proxy_note}
+            </div>
+          )}
+          <div className="space-y-2.5">
+            {(
+              (data.markets as Array<{
+                platform: string;
+                platform_label: string;
+                indicator: string;
+                sample_count: number;
+                avg_price: number | null;
+                monthly_sales: number | null;
+                sample_sales: number | null;
+                gmv: number | null;
+                heat_score: number;
+                status: string;
+              }>) || []
+            ).map((m) => {
+              const allScores = ((data.markets as Array<{ heat_score: number }>) || []).map(
+                (x) => x.heat_score,
+              );
+              const maxScore = Math.max(1, ...allScores);
+              const leading = allScores.length > 1 && m.platform === data.top_platform &&
+                allScores.filter(score => score === m.heat_score).length === 1;
+              const pct = Math.max(0, Math.round((m.heat_score / maxScore) * 100));
+              return (
+                <div key={m.platform} className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
+                    <span className="whitespace-nowrap font-medium text-[#161614]">{m.platform_label}</span>
+                    {leading && <span className="whitespace-nowrap rounded bg-[#EBF4F0] px-1.5 py-0.5 text-[11px] text-[#0F5C43]">当前领先</span>}
+                    <div className="ml-auto flex flex-wrap justify-end gap-x-2 text-[#5C5B56]">
+                      {m.monthly_sales != null ? (
+                        <span className="whitespace-nowrap">月销 {m.monthly_sales.toLocaleString()}</span>
+                      ) : m.sample_sales != null ? (
+                        <span className="whitespace-nowrap">样本销量 {m.sample_sales.toLocaleString()}</span>
+                      ) : <span className="whitespace-nowrap">{m.sample_count} 款样本</span>}
+                      {m.gmv != null && <span className="whitespace-nowrap">销售额 ¥{m.gmv.toLocaleString()}</span>}
+                      {m.avg_price != null && <span className="whitespace-nowrap">均价 ¥{m.avg_price.toFixed(2)}</span>}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 text-xs text-[#5C5B56]">
+                    <div className="h-1.5 min-w-0 flex-1 rounded-full bg-[#F2F0EB] overflow-hidden">
+                      <div className="h-full rounded-full" style={{ width: pct + "%",
+                        backgroundColor: leading ? "#0F5C43" : "#161614" }} />
+                    </div>
+                    <span>{m.status}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 2. AI 市场解析与评价 */}
+      {cardType === "insight_card" && (
+        <div className="space-y-2.5">
+          <div className="text-sm font-semibold leading-snug text-[#161614]">
+            {String(data.headline || "")}
+          </div>
+          <ul className="space-y-1.5 text-[13px] leading-relaxed text-[#5C5B56] list-disc pl-4">
+            {((data.points as string[]) || []).map((pt, i) => (
+              <li key={i}>{pt}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {/* 3. 热销商品列表 */}
+      {cardType === "product_list" && (
+        <div>
+          {Array.isArray(data.items) && data.items.length > 0 ? (
+            (data.items as WorkbenchItem[]).map((item, i) => data.store_ranking === true ? (
+              <div key={i} className="border-b border-[#E6E4DD] py-3 text-[13px] leading-[1.65] last:border-0">
+                <div className="flex items-baseline gap-2 font-medium">
+                  <span className="tabular-nums text-[#8A8882]">{i + 1}</span>
+                  <span className="min-w-0 break-words">{item.name}</span>
+                </div>
+                <p className="text-[#5C5B56]">{item.platform_label}　{item.shop_name}</p>
+                <div className="mt-1 flex flex-wrap gap-x-4 tabular-nums">
+                  <span>销量 {item.sales_volume ?? "暂无数据"}</span>
+                  <span>销售额 {item.sales == null ? "暂无数据" : "¥" + item.sales.toFixed(2)}</span>
+                  <span>均价 {item.price == null ? "暂无数据" : "¥" + item.price.toFixed(2)}</span>
+                </div>
+              </div>
+            ) : (
+              <ProductRow key={(item.product_id || item.name) + "-" + i} item={item} actions={actions} />
+            ))
+          ) : (
+            <div className="text-xs text-[#8A8882]">
+              {data.store_ranking === true ? "当前范围暂无商品，请检查店铺、平台和已导入的经营日报。" : "暂无对应商品，请确认数据源已连接，勾选联网实时抓取后重跑。"}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 4. 新品设计与开发方案 */}
+      {cardType === "design_card" && (
+        <div className="space-y-4">
+          <div className="text-sm font-semibold leading-snug text-[#161614]">
+            {String(data.product_concept || "")}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13px]">
+            <div className="p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD]">
+              <div className="text-xs text-[#8A8882] mb-1">目标人群与场景</div>
+              <div className="text-[#161614] leading-relaxed">
+                {String(data.target_audience || "")}
+              </div>
+              <div className="text-xs text-[#5C5B56] mt-1">{String(data.usage_scene || "")}</div>
+            </div>
+            <div className="p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD]">
+              <div className="text-xs text-[#8A8882] mb-1">定价与毛利思路</div>
+              <div className="text-[#161614] leading-relaxed">
+                {String(data.price_suggestion || "")}
+              </div>
+            </div>
+            <div className="p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] sm:col-span-2">
+              <div className="text-xs text-[#8A8882] mb-1">版型、面料与配色要素</div>
+              <div className="text-[#161614] leading-relaxed">
+                {String(data.design_elements || "")}
+              </div>
+            </div>
+          </div>
+          {Array.isArray(data.differentiators) && data.differentiators.length > 0 && (
+            <div className="space-y-1">
+              <div className="text-xs font-medium text-[#8A8882]">核心差异化卖点</div>
+              <ul className="list-disc pl-4 space-y-1 text-[13px] text-[#5C5B56]">
+                {(data.differentiators as string[]).map((d, i) => (
+                  <li key={i}>{d}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {typeof data.sampling_checklist === "string" && (
+            <div className="text-xs text-[#5C5B56] pt-2 border-t border-[#E6E4DD]">
+              打样验收：{data.sampling_checklist}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 5. 自定义模块输出 */}
+      {cardType === "custom_card" && (
+        <div className="space-y-2">
+          <div className="text-sm font-semibold leading-snug text-[#161614]">
+            {String(data.headline || "")}
+          </div>
+          <p className="text-[13px] leading-relaxed text-[#5C5B56] whitespace-pre-line">
+            {String(data.body || "")}
+          </p>
+        </div>
+      )}
+
+      {/* 6. 实时商品动向 */}
+      {cardType === "price_trend" && (
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div className="space-y-1.5">
+            {typeof data.price === "number" ? (
+              <div className="flex items-baseline gap-2.5">
+                <span className="font-mono tabular-nums text-[28px] font-semibold tracking-tight leading-snug text-[#161614]">
+                  ¥{data.price.toFixed(2)}
+                </span>
+                {typeof data.delta_pct === "number" && (
+                  <span
+                    className={`font-mono tabular-nums text-xs font-medium px-2 py-0.5 rounded ${
+                      data.delta_pct < 0
+                        ? "bg-[#FBECE9] text-[#B83B2A]"
+                        : "bg-[#EBF4F0] text-[#0F5C43]"
+                    }`}
+                  >
+                    {data.delta_pct > 0 ? `+${data.delta_pct}%` : `${data.delta_pct}%`}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="text-sm font-medium text-[#161614]">暂未取到最新价格</div>
+            )}
+            {typeof data.fallback_note === "string" && data.fallback_note && (
+              <div className="text-xs text-[#5C5B56]">{data.fallback_note}</div>
+            )}
+          </div>
+          <Sparkline
+            points={
+              Array.isArray(data.series)
+                ? (data.series as Array<{ date: string; value: number | null }>)
+                : []
+            }
+          />
+        </div>
+      )}
+
+      {/* 7. 店内销量与转化走势 */}
+      {cardType === "store_trend" && (
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+          <div className="grid grid-cols-3 gap-4">
+            <div>
+              <div className="text-xs text-[#8A8882]">累计订单</div>
+              <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
+                {String(data.total_orders ?? 0)}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-[#8A8882]">累计销售额</div>
+              <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
+                ¥{Number(data.total_sales ?? 0).toLocaleString()}
+              </div>
+            </div>
+            <div>
+              <div className="text-xs text-[#8A8882]">平均转化率</div>
+              <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
+                {typeof data.avg_cvr === "number" ? `${data.avg_cvr}%` : "暂无"}
+              </div>
+            </div>
+          </div>
+          <Sparkline
+            points={
+              Array.isArray(data.series)
+                ? (data.series as Array<{ date: string; value: number | null }>)
+                : []
+            }
+            accentColor="#0F5C43"
+          />
+        </div>
+      )}
+
+      {/* 8. 竞品横向对比 */}
+      {cardType === "compare_table" && (
+        <div>
+          {Array.isArray(data.rows) && data.rows.length > 0 ? (
+            <table className="w-full text-[13px] border-collapse">
+              <tbody>
+                {(
+                  data.rows as Array<{
+                    name: string;
+                    platform: string;
+                    price: number | null;
+                    delta_pct: number | null;
+                    promo: string;
+                  }>
+                ).map((row, i) => (
+                  <tr
+                    key={`${row.name}-${i}`}
+                    className={
+                      i < (data.rows as unknown[]).length - 1 ? "border-b border-[#E6E4DD]" : ""
+                    }
+                  >
+                    <td className="py-2.5 pr-3 font-medium text-[#161614]">{row.name}</td>
+                    <td className="py-2.5 px-2 font-mono tabular-nums text-right text-[#161614]">
+                      {typeof row.price === "number" ? `¥${row.price.toFixed(2)}` : "未标价"}
+                    </td>
+                    <td className="py-2.5 px-2 font-mono tabular-nums text-right text-xs">
+                      {typeof row.delta_pct === "number" ? (
+                        <span className={row.delta_pct < 0 ? "text-[#B83B2A]" : "text-[#0F5C43]"}>
+                          {row.delta_pct > 0 ? `+${row.delta_pct}%` : `${row.delta_pct}%`}
+                        </span>
+                      ) : (
+                        <span className="text-[#8A8882]">持平</span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-2 text-right text-xs text-[#5C5B56] hidden sm:table-cell">
+                      {row.promo}
+                    </td>
+                    <td className="py-2.5 pl-2 text-right text-xs text-[#8A8882]">
+                      {PLATFORM_LABELS[row.platform] || "其他平台"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <div className="text-xs text-[#8A8882]">
+              暂无同品类关注商品，你可以补充商品链接或勾选联网实时抓取。
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 9. 差评与消费者偏好 */}
+      {cardType === "review_card" && (
+        <div className="space-y-1.5">
+          <div className="text-sm font-semibold leading-snug text-[#161614]">
+            {String(data.headline || "暂无评价摘要")}
+          </div>
+          {typeof output.source_detail?.["登录提示"] === "string" && (
+            <p role="status" className="text-xs text-[#B83B2A]">{output.source_detail["登录提示"]}</p>
+          )}
+          <p className="text-[13px] leading-relaxed text-[#5C5B56]">
+            {String(data.suggestion || "")}
+          </p>
+        </div>
+      )}
+
+      {/* 10. 应对建议 */}
+      {cardType === "advice_card" && (
+        <div className="space-y-1.5">
+          <div className="text-sm font-semibold leading-snug text-[#161614]">
+            {String(data.headline || "暂无建议")}
+          </div>
+          <p className="text-[13px] leading-relaxed text-[#5C5B56]">
+            {String(data.detail || "")}
+          </p>
+        </div>
+      )}
+
+      {output.source_detail && (
+        <div className="mt-3 pt-2 flex items-center justify-between text-xs">
+          <button
+            type="button"
+            onClick={() => setShowSource((prev) => !prev)}
+            className="text-[#8A8882] hover:text-[#161614] cursor-pointer transition-colors"
+          >
+            {showSource ? "收起来源详情" : "查看来源详情"}
+          </button>
+        </div>
+      )}
+      {showSource && output.source_detail && (
+        <div className="mt-2 p-3 rounded bg-[#F8F7F4] border border-[#E6E4DD] text-xs font-mono text-[#5C5B56] space-y-1">
+          {Object.entries(output.source_detail).map(([k, v]) => (
+            <div key={k} className="flex justify-between gap-4">
+              <span className="text-[#8A8882]">{k}</span>
+              <span className="min-w-0 break-words text-right">{String(v)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type DropSlot = { stage: number; index: number };
+type CardDrag = {
+  pointer: number;
+  block: PlaybookBlock;
+  box: DOMRect;
+  offsetX: number;
+  offsetY: number;
+  slot: DropSlot | null;
+};
+
+const stageLabel = (stage: number) => String(stage).padStart(2, "0");
+
+// 测量网格外框，内部卡片的让位动画不会改变命中范围。
+function locateSlot(rail: HTMLElement, x: number, y: number): DropSlot | null {
+  for (const zone of Array.from(rail.querySelectorAll<HTMLElement>("[data-stage]"))) {
+    const bounds = zone.getBoundingClientRect();
+    if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) continue;
+    const stage = Number(zone.dataset.stage);
+    const cells = Array.from(zone.querySelectorAll<HTMLElement>("[data-cell]"));
+    const gap = cells.findIndex(cell => cell.dataset.cell === "gap");
+    let nearest = 0;
+    let distance = Infinity;
+    let after = false;
+    cells.forEach((cell, i) => {
+      const rect = cell.getBoundingClientRect();
+      const dx = Math.max(rect.left - x, 0, x - rect.right);
+      const dy = Math.max(rect.top - y, 0, y - rect.bottom);
+      if (dx * dx + dy * dy >= distance) return;
+      distance = dx * dx + dy * dy;
+      nearest = i;
+      after = rect.width < bounds.width * 0.75
+        ? x > rect.left + rect.width / 2
+        : y > rect.top + rect.height / 2;
+    });
+    // 已有占位时直接交换网格位置，防止指针静止时落点来回跳动。
+    return { stage, index: gap >= 0 ? nearest : nearest + Number(after) };
+  }
+  return null;
+}
+
+const sources: ModuleType[] = ["market_trend", "product_list", "fetch", "trend"];
+
+function compactStages(blocks: PlaybookBlock[]) {
+  const stages = [...new Set(blocks.map(b => b.stage))].sort((a, b) => a - b);
+  return blocks.map(b => ({ ...b, stage: stages.indexOf(b.stage) + 1 }))
+    .sort((a, b) => a.stage - b.stage);
+}
+
+function ordered(plan: Playbook): Playbook {
+  return { ...plan, blocks: compactStages(plan.blocks) };
+}
+
+const localOnly: RunPermissions = {
+  allow_live_mcp: false, allow_browser_detail: false, allow_browser_reviews: false, allow_vision: false,
+};
+
+function needsSearch(block: PlaybookBlock) {
+  return block.type === "market_trend";
+}
+
+function isWholeStore(plan: Playbook) {
+  return !plan.target.keyword?.trim() && !plan.target.sku?.trim() && !plan.blocks.some(needsSearch);
+}
+
+function highlight(node: HTMLElement | null) {
+  if (!node) return;
+  node.scrollIntoView({ block: "center" });
+  node.focus({ preventScroll: true });
+  node.animate?.([{ borderColor: "#B83B2A" }, { borderColor: "#D5D2C9" }], 1100);
+}
+
+const permissionLabels: Record<keyof RunPermissions, string> = {
+  allow_live_mcp: "授权外部联网实时抓取（KlearData 行情、热销商品与公开讨论）",
+  allow_browser_detail: "授权单页浏览器 0 积分遍历全部样本（抓价格、销量、截图与评价）",
+  allow_vision: "授权对抓取到的商品截图自动调用识图分析",
+  allow_browser_reviews: "授权提取真实买家评价",
+};
+
+interface PlanRun {
+  running: boolean;
+  retryId?: string;
+  steps: RunStep[];
+  expanded: boolean;
+  interrupted: boolean;
+  // 以模块编号记录等待状态、当前工具文案和已完成的结果。
+  progress: Record<string, BlockOutput>;
+}
+
+const idleRun: PlanRun = { running: false, steps: [], expanded: false, interrupted: false, progress: {} };
+
+interface Confirmation {
+  custom: string[];
+  draft: string;
+  warning?: string;
+  terms: string[];
+  selected: string[];
+  focuses: string[];
+  focus: string;
+  permissions: RunPermissions;
+}
+
+function StoreManager() {
+  const input = React.useRef<HTMLInputElement>(null);
+  const [stores, setStores] = React.useState<ImportedStore[]>([]);
+  const [busy, setBusy] = React.useState(true);
+  const [message, setMessage] = React.useState("");
+  const [failed, setFailed] = React.useState(false);
+
+  async function refresh() {
+    setBusy(true);
+    try {
+      setStores(await workbenchApi.listStores());
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  React.useEffect(() => { void refresh(); }, []);
+
+  async function change(action: () => Promise<string>) {
+    setBusy(true);
+    setMessage("");
+    try {
+      setMessage(await action());
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error && /[一-龥]/.test(error.message)
+        ? error.message : "操作未完成，请检查网络后重试");
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="border-y border-[#E6E4DD] py-4 leading-relaxed tabular-nums">
+      <h3 className="text-sm font-semibold text-[#161614]">我的店铺与 CSV 导入</h3>
+      <input hidden ref={input} type="file" accept=".csv,.xlsx" onChange={event => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (file) void change(async () => {
+          const result = await workbenchApi.importOperationsCsv(file);
+          return "已导入 " + result.rows + " 条记录";
+        });
+      }} />
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" disabled={busy} onClick={() => input.current?.click()}
+          className="rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">选择 CSV / Excel 导入</button>
+        <button type="button" onClick={() => workbenchApi.downloadOperationsTemplate()
+          .catch(() => setMessage("下载失败，请检查登录状态后重试"))}
+          className="rounded border border-[#D5D2C9] bg-white px-3 py-2 hover:bg-[#F2F0EB]">下载 CSV 模板</button>
+      </div>
+      <p role="status" className="mt-2 text-[#5C5B56]">{message || (busy ? "正在处理……" : "")}</p>
+      {failed ? <button type="button" disabled={busy} className="underline" onClick={refresh}>
+        店铺列表加载失败，点击重试
+      </button> : !busy && !stores.length ? <p>暂无导入记录</p> :
+        <ul className="divide-y divide-[#E6E4DD]">
+          {stores.map(row => (
+            <li key={row.store} className="flex items-center justify-between gap-2 py-2">
+              <div className="min-w-0 break-words">
+                <div className="font-medium">{row.store}</div>
+                <div className="text-[#5C5B56]">
+                  {row.platforms.map(name => PLATFORM_LABELS[name] || name).join("、") || "平台未填"}
+                  {"　"}{row.product_count} 款商品
+                </div>
+                <div className="text-[#5C5B56]">最近日期 {row.latest_day}</div>
+              </div>
+              <button type="button" disabled={busy} aria-label={"删除店铺数据 " + row.store}
+                className="shrink-0 p-2 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
+                onClick={() => {
+                  if (!window.confirm("确认删除「" + row.store + "」的全部 " + row.row_count + " 条经营记录？删除后无法恢复。")) return;
+                  void change(async () => {
+                    const result = await workbenchApi.deleteStore(row.store);
+                    return "已删除 " + result.deleted_rows + " 条记录";
+                  });
+                }}>删除</button>
+            </li>
+          ))}
+        </ul>}
+    </section>
+  );
+}
+
+export function WorkbenchPage() {
+  const navigate = useNavigate();
+  const user = getStoredUser();
+  const selectionKey = "workbench.selected." + user?.username;
+
+  const [browserAction, setBrowserAction] = React.useState("");
+  const [browserMessage, setBrowserMessage] = React.useState("");
+
+  async function updateBrowser(loginUrl?: string) {
+    setBrowserAction(loginUrl || "refresh");
+    setBrowserMessage("");
+    try {
+      const opened = loginUrl ? await workbenchApi.openCaptureBrowser(loginUrl) : null;
+      const result = opened ?? await workbenchApi.captureBrowserStatus();
+      setBoot(prev => prev && { ...prev, capture_browser_running: result.browser_running,
+        platform_logins: result.platform_logins,
+        capture_browser_ready: result.playwright_available && result.chrome_found });
+      if (opened) {
+        setBrowserMessage(opened.ok ? "请在采集浏览器中完成登录或验证，再点「刷新状态」。"
+          : opened.message || "打开失败，请稍后重试");
+      } else {
+        setBrowserMessage("登录状态已刷新");
+      }
+    } catch {
+      setBrowserMessage(loginUrl ? "无法打开采集浏览器，请稍后重试" : "暂时无法刷新登录状态，请稍后重试");
+    } finally {
+      setBrowserAction("");
+    }
+  }
+
+  const [boot, setBoot] = React.useState<BootstrapResponse | null>(null);
+  const [loading, setLoading] = React.useState(true);
+  const [playbook, setPlaybook] = React.useState<Playbook | null>(null);
+  const activePlan = React.useRef<Playbook | null>(null);
+  const [runsByPlan, setRunsByPlan] = React.useState<Record<string, PlanRun>>({});
+  const { running: runningAll, steps, expanded, interrupted, progress } = runsByPlan[playbook?.id ?? ""] ?? idleRun;
+  const anyRunning = Object.values(runsByPlan).some(run => run.running);
+  const outputs = { ...playbook?.last_outputs, ...progress };
+
+  function updateRun(id: string, update: (run: PlanRun) => PlanRun) {
+    setRunsByPlan(prev => ({ ...prev, [id]: update(prev[id] ?? idleRun) }));
+  }
+
+  const messages = React.useRef<HTMLDivElement>(null);
+  const canvas = React.useRef<HTMLElement>(null);
+  const [itemBusy, setItemBusy] = React.useState(false);
+  const [live, setLive] = React.useState(false);
+
+  const [gate, setGate] = React.useState<Confirmation>();
+  const [hint, setHint] = React.useState("");
+  const [typing, setTyping] = React.useState<{ id: string; text: string }>();
+  const confirmation = React.useRef<HTMLElement>(null);
+  const keywordInput = React.useRef<HTMLInputElement>(null);
+  const liveConfirmation = React.useRef<HTMLDivElement>(null);
+  const [customSaving, setCustomSaving] = React.useState(false);
+  const [customError, setCustomError] = React.useState("");
+  const [writing, setWriting] = React.useState<string>();
+  const [creating, setCreating] = React.useState<string>();
+  const chat = playbook?.chat_history ?? [];
+  React.useLayoutEffect(() => {
+    const node = messages.current;
+    if (node) node.scrollTop = node.scrollHeight;
+  }, [playbook?.id, chat.length, typing, hint, steps.length, runningAll, Boolean(gate)]);
+  const awaitingConfirmation = Boolean(gate);
+  React.useLayoutEffect(() => {
+    if (awaitingConfirmation) highlight(confirmation.current);
+  }, [awaitingConfirmation]);
+
+
+  function activate(plan: Playbook) {
+    activePlan.current = plan;
+    try { sessionStorage.setItem(selectionKey, plan.id); } catch { /* 仅记录当前页签选择 */ }
+    setPlaybook(plan);
+  }
+
+  const [input, setInput] = React.useState("");
+  const [composing, setComposing] = React.useState(false);
+  const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
+
+  const stages = Array.from(new Set(playbook?.blocks.map(b => b.stage) ?? []))
+    .sort((a, b) => a - b);
+  const nextStage = 1 + Math.max(0, ...(playbook?.blocks.map(b => b.stage) ?? []));
+  const rail = React.useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = React.useState<CardDrag | null>(null);
+  const point = React.useRef({ x: 0, y: 0 });
+  const positions = React.useRef(new Map<string, DOMRect>());
+
+  // 模块参数展开与菜单状态
+  const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
+  React.useEffect(() => setCollapsed(new Set()), [playbook?.id]);
+  const [expandedParams, setExpandedParams] = React.useState<Record<string, boolean>>({});
+  const [addMenuOpen, setAddMenuOpen] = React.useState(false);
+  const [drawerOpen, setDrawerOpen] = React.useState(false);
+
+  // 自定义模块创建器状态
+  const [customModalOpen, setCustomModalOpen] = React.useState(false);
+  const [customName, setCustomName] = React.useState("");
+  const [customDesc, setCustomDesc] = React.useState("");
+  const [customPrompt, setCustomPrompt] = React.useState("");
+  const [customNetwork, setCustomNetwork] = React.useState(false);
+  const [customParams, setCustomParams] = React.useState<CustomParamDef[]>([
+    { key: "keyword", label: "关键词", default_value: "新中式女装" },
+    { key: "metric", label: "关注指标", default_value: "搜索量" },
+  ]);
+  const [checkingFeasibility, setCheckingFeasibility] = React.useState(false);
+  const [feasibility, setFeasibility] = React.useState<FeasibilityResult | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    workbenchApi
+      .bootstrap()
+      .then((res) => {
+        if (!active) return;
+        setBoot(res);
+        let selected: string | null = null;
+        try { selected = sessionStorage.getItem(selectionKey); } catch { /* 默认打开最近保存的方案 */ }
+        const first = [...res.saved_playbooks, ...res.presets].find(p => p.id === selected)
+          ?? res.saved_playbooks[0] ?? res.presets[0];
+        setLive(first.permissions?.allow_live_mcp ?? res.mcp_connected);
+        activate(ordered(first));
+        setPendingLiveConfirm(!Object.keys(first.last_outputs ?? {}).length && first.blocks.some((b) => b.needs_approval));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const [saving, setSaving] = React.useState(false);
+  const [notice, setNotice] = React.useState("");
+  const switchingBlocked = itemBusy || saving || !!gate || composing;
+  const busy = switchingBlocked || runningAll;
+  const saves = React.useRef(Promise.resolve());
+  const remember = React.useCallback((plan: Playbook) => {
+    setBoot(prev => prev && { ...prev,
+      saved_playbooks: [plan, ...prev.saved_playbooks.filter(p => p.id !== plan.id)],
+    });
+  }, []);
+
+  const failedPlans = React.useRef(new Set<string>());
+  const pendingWrites = React.useRef(0);
+  const [unsaved, setUnsaved] = React.useState<Playbook[]>([]);
+  // 编辑和单品补查从最新快照合并，按产生顺序写库。
+  function queueSave(plan: Playbook) {
+    activate(plan);
+    setNotice("");
+    remember(plan);
+    writeSnapshot(plan);
+  }
+
+  function retrySave(id: string) {
+    const latest = boot?.saved_playbooks.find(p => p.id === id);
+    if (latest) writeSnapshot(latest);
+  }
+
+  function writeSnapshot(plan: Playbook) {
+    pendingWrites.current++;
+    setWriting(plan.id);
+    saves.current = saves.current.then(async () => {
+      try {
+        await workbenchApi.savePlaybook(plan);
+        failedPlans.current.delete(plan.id);
+        setUnsaved(prev => prev.filter(p => p.id !== plan.id));
+      } catch {
+        failedPlans.current.add(plan.id);
+        setUnsaved(prev => [...prev.filter(p => p.id !== plan.id), plan]);
+      } finally {
+        pendingWrites.current--;
+        setCreating(id => id === plan.id ? undefined : id);
+        if (!pendingWrites.current) setWriting(undefined);
+      }
+    });
+  }
+
+  React.useEffect(() => {
+    function warnIfUnsaved(event: BeforeUnloadEvent) {
+      if (!pendingWrites.current && !failedPlans.current.size && !itemBusy && !anyRunning && !composing) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warnIfUnsaved);
+    return () => window.removeEventListener("beforeunload", warnIfUnsaved);
+  }, [itemBusy, anyRunning, composing]);
+
+  function persistPlaybook(next: Playbook) {
+    if (busy || !playbook) return;
+    const plan = ordered(next);
+    if (boot?.presets.some(p => p.id === plan.id)) plan.id = crypto.randomUUID();
+    if (next.target.keyword !== playbook.target.keyword || next.target.platform !== playbook.target.platform ||
+        next.target.metric !== playbook.target.metric) plan.last_outputs = {};
+    else if (next.blocks !== playbook.blocks) {
+      plan.last_outputs = Object.fromEntries(next.blocks.flatMap(block => {
+        const old = playbook.blocks.find(b => b.id === block.id);
+        const output = next.last_outputs?.[block.id];
+        return output && old?.params === block.params ? [[block.id, output] as const] : [];
+      }));
+    }
+    queueSave(plan);
+  }
+
+  function finishBlock(id: string, result: BlockOutput) {
+    const plan = activePlan.current;
+    if (!plan) return;
+    queueSave({ ...plan, last_outputs: { ...plan.last_outputs, [id]: result } });
+  }
+
+  function pickUp(e: React.PointerEvent<HTMLButtonElement>, block: PlaybookBlock) {
+    const card = e.currentTarget.closest("article");
+    if (!card || !rail.current || busy || drag || !e.isPrimary || e.button !== 0) return;
+    e.preventDefault();
+    rail.current.setPointerCapture(e.pointerId);
+    const box = card.getBoundingClientRect();
+    point.current = { x: e.clientX, y: e.clientY };
+    setDrag({
+      block, pointer: e.pointerId, box, slot: null,
+      offsetX: e.clientX - box.left, offsetY: e.clientY - box.top,
+    });
+  }
+
+  React.useLayoutEffect(() => {
+    const old = positions.current;
+    const next = new Map<string, DOMRect>();
+    rail.current?.querySelectorAll<HTMLElement>("[data-card]").forEach(cell => {
+      const id = cell.dataset.card || "";
+      const rect = cell.getBoundingClientRect();
+      next.set(id, rect);
+      const from = old.get(id);
+      if (!drag || !from || drag.block.id === id || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      const dx = from.left - rect.left;
+      const dy = from.top - rect.top;
+      if (dx || dy) cell.querySelector("article")?.animate([
+        { transform: `translate(${dx}px, ${dy}px)` }, { transform: "translate(0, 0)" },
+      ], { duration: 160, easing: "ease-out" });
+    });
+    positions.current = next;
+  }, [drag, playbook]);
+
+  const pointer = drag?.pointer;
+  React.useEffect(() => {
+    if (pointer === undefined) return;
+    const cancel = () => setDrag(null);
+    const escape = (e: KeyboardEvent) => { if (e.key === "Escape") cancel(); };
+    let frame: number;
+    let lastPoint: typeof point.current | undefined;
+    const pane = window.matchMedia("(min-width: 1024px)").matches ? canvas.current : null;
+    const scrollTop = () => pane?.scrollTop ?? window.scrollY;
+    let lastScroll = scrollTop();
+    function follow() {
+      const root = rail.current;
+      if (!root) return;
+      const { x, y } = point.current;
+      const edge = y < 72 ? y - 72 : Math.max(0, y - window.innerHeight + 56);
+      if (edge) (pane ?? window).scrollBy(0, Math.max(-18, Math.min(18, edge / 3)));
+      if (point.current !== lastPoint || scrollTop() !== lastScroll) {
+        lastPoint = point.current;
+        lastScroll = scrollTop();
+        const slot = locateSlot(root, x, y);
+        setDrag(prev => !prev || (prev.slot?.stage === slot?.stage && prev.slot?.index === slot?.index)
+          ? prev : { ...prev, slot });
+      }
+      frame = requestAnimationFrame(follow);
+    }
+    frame = requestAnimationFrame(follow);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("keydown", escape);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("keydown", escape);
+    };
+  }, [pointer]);
+
+  function drop(e: React.PointerEvent<HTMLDivElement>) {
+    if (!drag || drag.pointer !== e.pointerId || !playbook) return;
+    setDrag(null);
+    const slot = locateSlot(e.currentTarget, e.clientX, e.clientY);
+    if (!slot || busy || !playbook.blocks.includes(drag.block)) return;
+    const blocks = playbook.blocks.filter(b => b !== drag.block);
+    const index = blocks.filter(b => b.stage < slot.stage).length + slot.index;
+    if (slot.stage === drag.block.stage && playbook.blocks.indexOf(drag.block) === index) return;
+    blocks.splice(index, 0, { ...drag.block, stage: slot.stage });
+    persistPlaybook({ ...playbook, blocks });
+  }
+
+  function moveTo(idx: number, target: number) {
+    if (!playbook) return;
+    if (target < 0 || target >= playbook.blocks.length) return;
+    const nextBlocks = [...playbook.blocks];
+    const [moved] = nextBlocks.splice(idx, 1);
+    nextBlocks.splice(target, 0, { ...moved, stage: playbook.blocks[target].stage });
+    persistPlaybook({ ...playbook, blocks: nextBlocks });
+  };
+
+  function missingKeyword(plan: Playbook) {
+    if (plan.target.keyword?.trim() || plan.target.sku?.trim() ||
+        !plan.blocks.some(b => needsSearch(b) && !String(b.params?.keyword ?? "").trim())) return false;
+    setNotice("外部行情需要关键词。请输入品类或商品关键词，或移除外部行情模块后分析全店。");
+    highlight(keywordInput.current);
+    return true;
+  }
+
+  async function prepareGate(plan: Playbook) {
+    if (missingKeyword(plan) || isWholeStore(plan)) return;
+    setSaving(true);
+    setHint("正在为你生成细分词与权限确认项……");
+    setNotice("");
+    try {
+      const { questions } = await workbenchApi.clarify(plan);
+      const terms = [...new Set(questions.flatMap(q => q.options.flatMap(o => o.sub_keywords ?? [])))];
+      const focuses = questions[1]?.options.map(o => o.label) ?? [];
+      const connected = Boolean(boot?.capture_browser_ready || boot?.browser_extension_connected);
+      const online = Boolean(boot?.mcp_connected);
+      setNotice("请在确认卡片中核对采集权限，或选择仅用本地数据运行。");
+      setGate({ terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "", permissions: {
+        allow_live_mcp: online, allow_browser_detail: connected, allow_browser_reviews: connected,
+        allow_vision: connected && plan.blocks.some(b => b.type === "product_design"),
+      } });
+    } catch {
+      setNotice("暂时无法获取细分词，请点击运行方案重试");
+    } finally {
+      setHint("");
+      setSaving(false);
+    }
+  }
+
+  async function runAllBlocks(online: boolean, retry?: PlaybookBlock, single = false, concept = false, mode?: "local" | "confirmed") {
+    if (gate) {
+      setNotice("请先确认采集权限，或选择仅用本地数据运行。");
+      highlight(confirmation.current);
+      return;
+    }
+    if (!playbook || busy) return;
+    if (missingKeyword(playbook)) return;
+    if (isWholeStore(playbook)) {
+      const plan = { ...playbook, is_new: false, permissions: localOnly };
+      return executePlan(plan, localOnly, retry ? [retry] : plan.blocks, concept, retry?.id);
+    }
+    if (playbook.is_new) return prepareGate(playbook);
+    if (online && !mode && !concept && liveConfirmation.current) {
+      setNotice("请在确认卡片中选择立即抓取或仅用本地数据运行。");
+      highlight(liveConfirmation.current);
+      return;
+    }
+    const permissions = concept || mode === "local" ? localOnly : { ...localOnly, ...playbook.permissions, allow_live_mcp: online };
+    const blocks = retry ? playbook.blocks.filter(b => {
+      if (b.id === retry.id) return true;
+      if (single) return false;
+      if (b.stage < retry.stage) return sources.includes(b.type);
+      return b.stage === retry.stage && b.type === "product_list" &&
+        (retry.type === "review" || retry.type === "compare");
+    }) : playbook.blocks;
+    await executePlan(playbook, permissions, blocks, concept, retry?.id);
+  }
+
+  function addKeywords() {
+    if (!gate || !playbook) return;
+    const main = (playbook.target.keyword || playbook.target.sku || "").trim();
+    const words = [...new Set(gate.draft.split(/[,，]/).map(word => word.trim()).filter(Boolean))];
+    if (!words.length || words.includes(main) || words.some(word => Array.from(word).length > 40)) {
+      setGate({ ...gate, warning: "请输入与主词不同的细分词，每个词最多 40 字" });
+      return;
+    }
+    const selected = [...new Set([...gate.selected, ...words])];
+    if (selected.length > 3) {
+      setGate({ ...gate, warning: "最多选 3 个细分词，请减少输入或取消部分勾选" });
+      return;
+    }
+    const custom = [...new Set([...gate.custom, ...words.filter(word => !gate.terms.includes(word))])];
+    setGate({ ...gate, custom, selected, draft: "", warning: undefined });
+  }
+
+  async function confirmRun(local: boolean) {
+    if (!gate || !playbook || saving) return;
+    const permissions = local ? localOnly : { ...gate.permissions, allow_browser_reviews: gate.permissions.allow_browser_detail };
+    const sampleLimit = gate.selected.length ? 10 : Math.min(10, Math.max(1, ...playbook.blocks.filter(b => b.type === "product_list")
+      .map(b => Number(b.params?.top_k || b.params?.limit) || 10)));
+    const target: Playbook["target"] = { ...playbook.target,
+      sub_keywords: gate.selected,
+      preferences: gate.focus ? [gate.focus] : [],
+      auto_enrich_top: permissions.allow_browser_detail ? sampleLimit : permissions.allow_vision ? 2 : 0,
+    };
+    const name = playbook.name === "新方案" ? (target.keyword?.trim() || target.sku || "商品") + "选品方案" : playbook.name;
+    setSaving(true);
+    try {
+      await saves.current;
+      const saved = await workbenchApi.savePlaybook({ ...playbook, name, target, permissions, is_new: false });
+      remember(saved);
+      activate(saved);
+      failedPlans.current.delete(saved.id);
+      setUnsaved(prev => prev.filter(p => p.id !== saved.id));
+      setGate(undefined);
+      setLive(permissions.allow_live_mcp);
+      void executePlan(saved, permissions, saved.blocks);
+    } catch {
+      setNotice("方案保存失败，尚未运行，请重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function executePlan(plan: Playbook, permissions: RunPermissions, blocks: PlaybookBlock[], concept = false, retryId?: string) {
+    const id = plan.id;
+    updateRun(id, () => ({
+      ...idleRun, running: true, expanded: true, retryId,
+      progress: Object.fromEntries(blocks.map(b => [b.id, { status: "waiting" } as BlockOutput])),
+    }));
+    setPendingLiveConfirm(false);
+    setNotice("");
+    const completed: Record<string, BlockOutput> = {};
+    try {
+      await saves.current;
+      const results = await workbenchApi.runStream({
+        playbook: plan, ...permissions, block_ids: blocks.map(b => b.id), allow_concept_draft: concept,
+      }, event => {
+        if (event.type === "done" || event.type === "error") return;
+        if (event.type === "block_done") {
+          completed[event.block_id] = event.output;
+          updateRun(id, run => ({ ...run, progress: { ...run.progress, [event.block_id]: event.output } }));
+          return;
+        }
+        updateRun(id, run => ({
+          ...run,
+          steps: [...run.steps, event],
+          progress: event.type === "thinking" ? run.progress : {
+            ...run.progress, [event.block_id]: { status: "running", message: event.text },
+          },
+        }));
+      });
+      // 服务端在发送完成事件之前已保存结果。后台完成时只更新对应方案。
+      const updated = { ...plan, last_outputs: results };
+      if (activePlan.current?.id === id) activate(updated);
+      remember(updated);
+      failedPlans.current.delete(id);
+      setUnsaved(prev => prev.filter(p => p.id !== id));
+      updateRun(id, run => ({ ...run, running: false, expanded: false, progress: {} }));
+    } catch {
+      const partial = { ...plan, last_outputs: { ...plan.last_outputs, ...completed } };
+      if (activePlan.current?.id === id) activate(partial);
+      remember(partial);
+      failedPlans.current.add(id);
+      setUnsaved(prev => [...prev.filter(p => p.id !== id), partial]);
+      updateRun(id, run => ({ ...run, running: false, interrupted: true, progress: {} }));
+    }
+  }
+
+  const handleSelectPreset = (preset: Playbook) => {
+    if (switchingBlocked) return;
+    setNotice("");
+    const plan = boot?.saved_playbooks.find(p => p.id === preset.id) ?? preset;
+    setLive(plan.permissions?.allow_live_mcp ?? Boolean(boot?.mcp_connected));
+    activate(ordered(plan));
+    setExpandedParams({});
+    canvas.current?.scrollTo(0, 0);
+    setPendingLiveConfirm(!Object.keys(plan.last_outputs ?? {}).length && plan.blocks.some(b => b.needs_approval));
+  };
+
+  function createPlan() {
+    if (!boot || switchingBlocked) return;
+    const next = { ...boot.presets[0], id: crypto.randomUUID(), is_new: true, name: "新方案",
+      target: { keyword: "", platform: "all", metric: "销量" } };
+    handleSelectPreset(next);
+    setCreating(next.id);
+    queueSave(next);
+  }
+
+  async function removePlan(plan: Playbook) {
+    if (!boot || switchingBlocked || runsByPlan[plan.id]?.running || !window.confirm("删除「" + plan.name + "」？")) return;
+    setSaving(true);
+    try {
+      await saves.current;
+      await workbenchApi.deletePlaybook(plan.id);
+      setBoot(prev => prev && { ...prev, saved_playbooks: prev.saved_playbooks.filter(p => p.id !== plan.id) });
+      setRunsByPlan(prev => { const next = { ...prev }; delete next[plan.id]; return next; });
+      failedPlans.current.delete(plan.id);
+      setUnsaved(prev => prev.filter(p => p.id !== plan.id));
+      if (playbook?.id === plan.id) handleSelectPreset(boot.presets[0]);
+      setNotice("");
+    } catch {
+      setNotice("删除失败，请稍后重试");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const handleSend = async (customText?: string) => {
+    const text = (customText ?? input).trim();
+    if (!text || !playbook || busy) return;
+    setInput("");
+    setComposing(true);
+    setHint("正在整理回复……");
+    const history: ChatItem[] = [...chat, { id: crypto.randomUUID(), role: "user", text }];
+    queueSave({ ...playbook, chat_history: history });
+    try {
+      const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
+        mode?: "chat" | "plan";
+        assistant_reply?: string;
+      } = await workbenchApi.compose(text, playbook);
+      setHint("");
+      const reply = { id: crypto.randomUUID(), role: "assistant" as const, text: res.assistant_reply ?? res.reply };
+      const showReply = async (plan: Playbook) => {
+        setTyping({ id: reply.id, text: "" });
+        queueSave(plan);
+        const chars = Array.from(reply.text);
+        const stride = Math.max(4, Math.ceil(chars.length / 32));
+        for (let i = stride; i < chars.length; i += stride) {
+          setTyping({ id: reply.id, text: chars.slice(0, i).join("") });
+          await new Promise(resolve => window.setTimeout(resolve, 16));
+        }
+        setTyping(undefined);
+      };
+      if (res.mode === "chat") {
+        await showReply({ ...playbook, chat_history: [...history, reply] });
+        return;
+      }
+      updateRun(playbook.id, () => idleRun);
+      setPendingLiveConfirm(false);
+      const next = ordered(res.playbook);
+      next.is_new = playbook.is_new || next.is_new;
+      const samePlan = next.id === playbook.id;
+      if (boot?.presets.some(p => p.id === next.id)) next.id = crypto.randomUUID();
+      next.chat_history = [...history, reply];
+      if (samePlan && !next.is_new) next.permissions = playbook.permissions;
+      next.last_outputs = samePlan && next.target.keyword === playbook.target.keyword &&
+        next.target.platform === playbook.target.platform && next.target.store === playbook.target.store &&
+        next.target.sku === playbook.target.sku ? playbook.last_outputs : {};
+      if (next.id !== playbook.id) {
+        queueSave({ ...playbook, chat_history: next.chat_history });
+      }
+      await showReply(next);
+      if (next.is_new) await prepareGate(next);
+      else setPendingLiveConfirm(res.needs_approval);
+    } catch {
+      queueSave({ ...playbook, chat_history: [...history, {
+        id: crypto.randomUUID(), role: "assistant", text: "暂时无法回复，请稍后重试。",
+      }] });
+    } finally {
+      setHint("");
+      setTyping(undefined);
+      setComposing(false);
+    }
+  };
+
+  const handleAddStandardModule = (type: ModuleType) => {
+    if (!playbook || !boot) return;
+    const def = boot.registry.find((r) => r.type === type);
+    if (!def) return;
+    const nextBlock: PlaybookBlock = {
+      id: `b_${type}_${Date.now()}`,
+      type: def.type,
+      stage: type === "product_list" ? 2 : def.category === "data" ? 1 : def.category === "action" ? 3 : 2,
+      title: def.title,
+      params: { ...def.default_params },
+      needs_approval: def.needs_approval,
+    };
+    const nextBlocks = [...playbook.blocks, nextBlock];
+    persistPlaybook({ ...playbook, blocks: nextBlocks });
+    setAddMenuOpen(false);
+  };
+
+  const handleAddCustomModuleToPlan = (mod: CustomModuleDef) => {
+    if (!playbook) return;
+    const defaultParams: Record<string, unknown> = {};
+    for (const p of mod.params_schema) {
+      if (p.key) defaultParams[p.key] = p.default_value;
+    }
+    const nextBlock: PlaybookBlock = {
+      id: `b_custom_${Date.now()}`,
+      stage: 2,
+      type: "custom",
+      custom_module_id: mod.id,
+      param_labels: Object.fromEntries(mod.params_schema.map(p => [p.key, p.label])),
+      title: mod.name,
+      params: defaultParams,
+      prompt_template: mod.prompt_template,
+      allow_network: mod.allow_network,
+      needs_approval: mod.allow_network,
+    };
+    persistPlaybook({ ...playbook, blocks: [...playbook.blocks, nextBlock] });
+    setAddMenuOpen(false);
+  };
+
+  const handleCheckFeasibility = async () => {
+    if (!customName.trim() || checkingFeasibility) return;
+    setCheckingFeasibility(true);
+    setFeasibility(null);
+    try {
+      const res = await workbenchApi.checkCustomModule({
+        name: customName.trim(),
+        description: customDesc.trim(),
+        params_schema: customParams.filter((p) => p.label.trim()),
+        prompt_template: customPrompt.trim(),
+        allow_network: customNetwork,
+      });
+      setFeasibility(res);
+    } finally {
+      setCheckingFeasibility(false);
+    }
+  };
+
+  const handleSaveCustomModule = async () => {
+    if (!customName.trim() || !boot || customSaving) return;
+    setCustomSaving(true);
+    setCustomError("");
+    try {
+      const saved = await workbenchApi.saveCustomModule({
+        name: customName.trim(),
+        description: customDesc.trim(),
+        params_schema: customParams.filter((p) => p.label.trim()),
+        prompt_template: customPrompt.trim(),
+        allow_network: customNetwork,
+        feasibility: feasibility || {},
+      });
+      setBoot(prev => prev && { ...prev, custom_modules: [saved, ...prev.custom_modules] });
+      handleAddCustomModuleToPlan(saved);
+      setCustomModalOpen(false);
+      setCustomName("");
+      setCustomDesc("");
+      setCustomPrompt("");
+      setFeasibility(null);
+    } catch {
+      setCustomError("模块保存失败，请重试。");
+    } finally {
+      setCustomSaving(false);
+    }
+  };
+
+  const handleUpdateBlockParam = (blockId: string, key: string, value: string | number) => {
+    if (!playbook) return;
+    const nextBlocks = playbook.blocks.map((b) => {
+      if (b.id !== blockId) return b;
+      const params = { ...b.params, [key]: value };
+      if (b.type !== "custom" && (key === "keyword" || key === "platform" || key === "metric") &&
+          (!value || value === playbook.target[key])) delete params[key];
+      return { ...b, params };
+    });
+    persistPlaybook({ ...playbook, blocks: nextBlocks });
+  };
+
+  const handleRemoveBlock = (id: string) => {
+    if (!playbook) return;
+    persistPlaybook({ ...playbook, blocks: playbook.blocks.filter((b) => b.id !== id) });
+  };
+
+  const handleLogout = async () => {
+    if (switchingBlocked || anyRunning || unsaved.length) return;
+    await saves.current;
+    if (failedPlans.current.size) return;
+    clearAuth();
+    navigate("/login", { replace: true });
+  };
+
+  if (loading || !playbook || !boot) {
+    return (
+      <div className="min-h-screen bg-[#F8F7F4] text-[#5C5B56] flex items-center justify-center text-sm">
+        正在加载工作台……
+      </div>
+    );
+  }
+
+  const canCollect = boot.capture_browser_ready || boot.mcp_connected || boot.browser_extension_connected;
+  const customPlans = boot.saved_playbooks.filter(p => !boot.presets.some(preset => preset.id === p.id));
+  return (
+    <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
+      {/* 顶部极简导航：52px */}
+      <header className="sticky top-0 z-20 shrink-0 h-[52px] px-5 sm:px-8 bg-[#F8F7F4] border-b border-[#E6E4DD] flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 shrink-0">
+          <span className="text-[16px] font-semibold tracking-tight text-[#161614]">AURA</span>
+          <span className="text-xs text-[#8A8882] hidden sm:inline">商品动向工作台</span>
+        </div>
+
+        <nav className="flex items-center gap-6 h-full overflow-x-auto whitespace-nowrap">
+          {boot.presets.map((preset) => {
+            const active = playbook.id === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                disabled={switchingBlocked}
+                onClick={() => handleSelectPreset({ ...preset, is_new: false })}
+                className={`h-full text-[13px] font-medium cursor-pointer border-b-2 transition-colors ${
+                  active
+                    ? "text-[#161614] border-[#161614]"
+                    : "text-[#8A8882] border-transparent hover:text-[#161614]"
+                }`}
+              >
+                {preset.name}
+                {runsByPlan[preset.id]?.running && <span className="ml-2 text-xs text-[#0F5C43]">运行中</span>}
+              </button>
+            );
+          })}
+        </nav>
+
+        <button
+          type="button"
+          onClick={() => {
+            setDrawerOpen(true);
+            void workbenchApi.bootstrap().then(status => setBoot(prev => prev && {
+              ...prev, platform_logins: status.platform_logins, capture_browser_ready: status.capture_browser_ready,
+              capture_browser_running: status.capture_browser_running,
+              browser_extension_connected: status.browser_extension_connected,
+              browser_connector_running: status.browser_connector_running,
+            })).catch(() => setBrowserMessage("暂时无法刷新浏览器状态"));
+          }}
+          className="text-xs px-2.5 py-1.5 rounded-md text-[#5C5B56] hover:text-[#161614] hover:bg-[#F2F0EB] cursor-pointer transition-colors flex items-center gap-1.5 shrink-0"
+        >
+          <Settings className="h-4 w-4" strokeWidth={1.6} />
+          <span className="hidden sm:inline">数据源与设置</span>
+        </button>
+      </header>
+
+      {/* 双栏主工作区 */}
+      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-1">
+        {/* 左侧：AI 指挥对话 */}
+        <section className="min-w-0 lg:h-full lg:overflow-hidden lg:col-span-5 xl:col-span-4 border-b lg:border-b-0 lg:border-r border-[#E6E4DD] px-5 sm:px-7 py-6 flex flex-col">
+          <div className="shrink-0">
+            <div className="space-y-2 border-b border-[#E6E4DD] pb-4 text-[13px]">
+              <div className="flex items-center justify-between">
+                <h2 className="font-medium">方案列表</h2>
+                <button type="button" disabled={switchingBlocked || Boolean(creating)} onClick={createPlan}
+                  className="active:scale-[0.98] rounded px-2 py-1 hover:bg-[#F2F0EB]">{creating ? "正在新建……" : "新建方案"}</button>
+              </div>
+              <div className="max-h-44 lg:max-h-[18vh] overflow-y-auto">
+                {!customPlans.length && <p className="text-xs text-[#5C5B56]">还没有保存的方案</p>}
+                {customPlans.map(plan => (
+                  <div key={plan.id} className="flex items-center gap-2">
+                    <button type="button" disabled={switchingBlocked} onClick={() => handleSelectPreset(plan)}
+                      className={"min-w-0 flex-1 truncate rounded p-2 text-left hover:bg-[#F2F0EB] " +
+                        (playbook.id === plan.id ? "bg-[#F2F0EB] font-medium" : "")}>
+                      {plan.name}{writing === plan.id ? "（正在保存）" : plan.is_new && !isWholeStore(plan) ? "（待确认）" : ""}
+                      {plan.target.keyword && !plan.name.includes(plan.target.keyword) ? "　" + plan.target.keyword : ""}
+                    </button>
+                    {runsByPlan[plan.id]?.running && <span className="shrink-0 text-xs text-[#0F5C43]">运行中</span>}
+                    <button type="button" disabled={switchingBlocked || runsByPlan[plan.id]?.running} onClick={() => removePlan(plan)}
+                      className="p-2 text-xs text-[#5C5B56] hover:text-[#B83B2A]">删除</button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          <div ref={messages} className="min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
+            {!chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
+              选择顶部预设方案，或输入你想研究的品类和目标。
+            </p>}
+            {chat.map((item) => (
+              <div
+                key={item.id}
+                className={
+                  item.role === "user"
+                    ? "rounded-lg px-4 py-3 bg-[#F2F0EB] text-[13.5px] leading-relaxed text-[#161614]"
+                    : "whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]"
+                }
+              >
+                {typing?.id === item.id ? typing.text : item.text}
+              </div>
+            ))}
+
+            {hint && <p role="status" className="text-[13px] leading-[1.65] text-[#5C5B56]">{hint}</p>}
+            {(runningAll || steps.length > 0 || interrupted) && (
+              <section className="rounded-lg border border-[#E6E4DD] bg-white p-3 text-[13px] leading-[1.65]">
+                <button disabled={runningAll} aria-expanded={expanded} className="text-left font-medium"
+                  onClick={() => updateRun(playbook.id, run => ({ ...run, expanded: !run.expanded }))}>
+                  {runningAll ? "执行过程" : (interrupted ? "执行中断" : "已完成 " + steps.length + " 步分析与工具调用") +
+                    (expanded ? "　收起过程" : "　展开查看过程")}
+                </button>
+                {expanded && <ol className="ml-1 mt-2 space-y-2 border-l border-[#E6E4DD] pl-3 text-[#5C5B56]">
+                  {steps.map((step, i) => <li key={i} className="relative">
+                    {runningAll && i === steps.length - 1 &&
+                      <span className="absolute -left-4 top-2 h-1.5 w-1.5 rounded-full bg-[#161614]" />}
+                    <span className={step.type === "tool_done" && !step.ok ? "text-[#B83B2A]" : undefined}>{step.text}</span>
+                  </li>)}
+                </ol>}
+              </section>
+            )}
+            {gate && <section ref={confirmation} tabIndex={-1} aria-label="新方案确认与权限设置"
+              className="space-y-3 rounded-lg border border-[#E6E4DD] bg-white p-4 text-[13px] leading-[1.65]">
+              <h2 className="font-semibold leading-[1.35]">新方案确认与权限设置</h2>
+              <fieldset disabled={saving} className="space-y-1">
+                <legend className="font-medium">细分词范围</legend>
+                <p className="text-xs leading-[1.65] text-[#5C5B56]">默认只查主词「{playbook.target.keyword || playbook.target.sku}」。可多选推荐词，联网时会额外消耗采集额度。</p>
+                {[...gate.terms, ...gate.custom].map(term => (
+                  <div key={term} className="flex items-center gap-2">
+                    <label className="flex min-w-0 items-center gap-2">
+                      <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
+                        disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
+                        onChange={e => setGate({ ...gate, warning: undefined, selected: e.target.checked
+                          ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
+                      <span className="min-w-0 break-words">{term}</span>
+                    </label>
+                    {gate.custom.includes(term) && (
+                      <button type="button" aria-label={"删除细分词" + term}
+                        className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
+                        onClick={() => setGate({ ...gate, warning: undefined,
+                          custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
+                        删除
+                      </button>
+                    )}
+                  </div>
+                ))}
+                <div className="flex items-center gap-2 pt-2">
+                  <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
+                    className="min-w-0 flex-1 rounded border border-[#E6E4DD] px-2 py-1 focus:border-[#D5D2C9]"
+                    value={gate.draft} onChange={e => setGate({ ...gate, draft: e.target.value, warning: undefined })}
+                    onKeyDown={e => {
+                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        addKeywords();
+                      }
+                    }} />
+                  <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
+                    className="rounded border border-[#D5D2C9] px-3 py-1 disabled:opacity-50">添加</button>
+                </div>
+                <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
+                {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
+              </fieldset>
+              {gate.focuses.length > 0 && <label className="block">分析重点
+                <select disabled={saving} value={gate.focus} className="ml-2 max-w-full rounded border border-[#E6E4DD] p-1"
+                  onChange={e => setGate({ ...gate, focus: e.target.value })}>
+                  {gate.focuses.map(f => <option key={f}>{f}</option>)}
+                </select>
+              </label>}
+              <fieldset disabled={saving} className="space-y-2">
+                <legend className="font-medium">权限确认清单</legend>
+                {(Object.keys(permissionLabels) as (keyof RunPermissions)[]).filter(key => key !== "allow_browser_reviews").map(key => (
+                  <label key={key} className="flex items-start gap-2">
+                    <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key]}
+                      onChange={e => setGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } })} />
+                    {permissionLabels[key]}
+                  </label>
+                ))}
+                <p className="text-xs text-[#5C5B56]">最多遍历 10 款。识图会将首屏截图或主图发给模型。未读到评价时，还会发送评价区截图，可能消耗额度。</p>
+                {!boot.capture_browser_ready && <p className="text-xs text-[#5C5B56]">
+                  {boot.browser_extension_connected ? "插件仅支持读取详情与评价，识图使用主图" : "请先在数据源与设置中检查采集浏览器"}
+                </p>}
+              </fieldset>
+              <div className="flex flex-wrap items-center gap-3">
+                <button disabled={saving} onClick={() => confirmRun(false)}
+                  className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存并启动……" : "确认权限并开始运行"}</button>
+                <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据运行</button>
+                <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
+              </div>
+            </section>}
+            {pendingLiveConfirm && !isWholeStore(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
+              <div ref={liveConfirmation} tabIndex={-1} className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
+                <div>
+                  <div className="text-[13px] font-medium text-[#161614]">
+                    需要确认一次外部实时抓取
+                  </div>
+                  <div className="text-xs text-[#8A8882] mt-1">
+                    针对「{playbook.target.keyword || "当前商品"}」拉取外部行情，不会修改店铺设置
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={busy || !canCollect}
+                    onClick={() => runAllBlocks(true, undefined, false, false, "confirmed")}
+                    className="active:scale-[0.98] text-xs font-medium px-3.5 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50"
+                  >
+                    立即抓取并运行
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => runAllBlocks(false, undefined, false, false, "local")}
+                    className="active:scale-[0.98] text-xs px-3 py-2 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] text-[#5C5B56] hover:text-[#161614] cursor-pointer transition-colors disabled:opacity-50"
+                  >
+                    仅用本地数据
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="shrink-0 pt-4 border-t border-[#E6E4DD] space-y-2.5">
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  handleSend(
+                    "抓取新中式女装在哪个市场搜索量最高（不限市场），解析评价，分析对应商品列表并设计开发新品",
+                  )
+                }
+                className="text-xs px-2.5 py-1 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:border-[#D5D2C9] hover:text-[#161614] cursor-pointer transition-colors"
+              >
+                试跑：新中式女装选品开发
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSend("加上差评与消费者偏好提取")}
+                className="text-xs px-2.5 py-1 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:border-[#D5D2C9] hover:text-[#161614] cursor-pointer transition-colors"
+              >
+                + 加消费者偏好分析
+              </button>
+            </div>
+
+            {unsaved.map(plan => <p key={plan.id} role="alert" className="text-xs text-[#B83B2A]">
+              「{plan.name}」未保存
+              <button type="button" disabled={switchingBlocked || writing === plan.id || runsByPlan[plan.id]?.running} className="active:scale-[0.98] ml-2 underline"
+                onClick={() => retrySave(plan.id)}>{writing === plan.id ? "正在保存……" : "重试保存"}</button>
+            </p>)}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSend();
+              }}
+              className="rounded-lg px-3.5 py-2 bg-[#FFFFFF] border border-[#E6E4DD] focus-within:border-[#161614] flex items-center gap-2 transition-colors"
+            >
+              <input
+                type="text"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                disabled={composing}
+                placeholder="说一个商品、指标或市场，自动编排右侧方案"
+                className="flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
+              />
+              <button
+                type="submit"
+                disabled={busy || !input.trim()}
+                className="p-1.5 rounded-md text-[#5C5B56] hover:text-[#161614] cursor-pointer disabled:opacity-40 transition-colors"
+                title="发送"
+              >
+                <Send className="h-4 w-4" strokeWidth={1.6} />
+              </button>
+            </form>
+          </div>
+        </section>
+
+        {/* 右侧：模块化积木方案轨道 */}
+        <section ref={canvas} className="min-w-0 lg:h-full lg:overflow-y-auto lg:col-span-7 xl:col-span-8 px-5 sm:px-9 py-6 flex flex-col justify-between">
+          <div>
+            {/* 方案标题与目标参数快速编辑 */}
+            <div className="pb-5 mb-5 border-b border-[#E6E4DD] flex flex-wrap items-end justify-between gap-4">
+              <div className="space-y-2 min-w-0 flex-1">
+                <h1 className="text-[16px] font-semibold leading-snug text-[#161614]">
+                  {playbook.name}
+                </h1>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={playbook.target.platform || "all"}
+                    onChange={(e) =>
+                      persistPlaybook({
+                        ...playbook,
+                        target: { ...playbook.target, platform: e.target.value },
+                      })
+                    }
+                    className="text-xs px-2.5 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none cursor-pointer"
+                  >
+                    <option value="all">不限市场（全平台）</option>
+                    <option value="tmall">天猫</option>
+                    <option value="jd">京东</option>
+                    <option value="douyin">抖音</option>
+                    <option value="xiaohongshu">小红书</option>
+                  </select>
+                  <select
+                    value={playbook.target.metric || "搜索量"}
+                    onChange={(e) =>
+                      persistPlaybook({
+                        ...playbook,
+                        target: { ...playbook.target, metric: e.target.value },
+                      })
+                    }
+                    className="text-xs px-2.5 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none cursor-pointer"
+                  >
+                    <option value="搜索量">指标：搜索量（热度替代）</option>
+                    <option value="销量">指标：销量</option>
+                    <option value="价格">指标：价格</option>
+                    <option value="热度">指标：讨论热度</option>
+                  </select>
+                  <input
+                    ref={keywordInput}
+                    aria-label="品类或商品关键词"
+                    type="text"
+                    value={playbook.target.keyword || ""}
+                    onChange={(e) =>
+                      persistPlaybook({
+                        ...playbook,
+                        target: { ...playbook.target, keyword: e.target.value, sub_keywords: [], preferences: [], auto_enrich_top: 0 },
+                      })
+                    }
+                    placeholder={playbook.blocks.some(needsSearch) ? "输入品类或商品关键词" : "留空分析全店商品"}
+                    className="text-xs px-3 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] w-48 max-w-full outline-none focus:border-[#161614]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 relative">
+                <button
+                  type="button"
+                  onClick={() => setAddMenuOpen((prev) => !prev)}
+                  className="text-xs px-3 py-2 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:text-[#161614] cursor-pointer transition-colors inline-flex items-center gap-1"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  添加模块
+                </button>
+                {addMenuOpen && (
+                  <div className="absolute right-0 sm:right-24 top-11 z-30 w-80 max-h-[420px] overflow-y-auto rounded-lg bg-[#FFFFFF] border border-[#E6E4DD] p-3 space-y-3">
+                    <div className="flex items-center justify-between pb-2 border-b border-[#E6E4DD]">
+                      <span className="text-xs font-semibold text-[#161614]">选择模块加入方案</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAddMenuOpen(false);
+                          setCustomError("");
+                          setCustomModalOpen(true);
+                        }}
+                        className="text-xs font-medium text-[#0F5C43] hover:underline cursor-pointer"
+                      >
+                        + 新建自定义模块
+                      </button>
+                    </div>
+
+                    {boot.custom_modules.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[11px] font-medium text-[#8A8882] px-1">
+                          我的自定义模块
+                        </div>
+                        {boot.custom_modules.map((cm) => (
+                          <button
+                            key={cm.id}
+                            type="button"
+                            onClick={() => handleAddCustomModuleToPlan(cm)}
+                            className="w-full text-left px-2.5 py-2 rounded-md hover:bg-[#F8F7F4] cursor-pointer transition-colors"
+                          >
+                            <div className="text-xs font-medium text-[#161614]">{cm.name}</div>
+                            <div className="text-[11px] text-[#8A8882] mt-0.5">
+                              {cm.description || cm.feasibility?.label || "自定义分析模块"}
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {(["data", "analysis", "action"] as const).map((cat) => {
+                      const items = boot.registry.filter((r) => r.category === cat);
+                      const label =
+                        cat === "data" ? "取数类" : cat === "analysis" ? "分析类" : "产出与决策类";
+                      return (
+                        <div key={cat} className="space-y-1">
+                          <div className="text-[11px] font-medium text-[#8A8882] px-1">{label}</div>
+                          {items.map((mod) => (
+                            <button
+                              key={mod.type}
+                              type="button"
+                              onClick={() => handleAddStandardModule(mod.type)}
+                              className="w-full text-left px-2.5 py-2 rounded-md hover:bg-[#F8F7F4] cursor-pointer transition-colors"
+                            >
+                              <div className="text-xs font-medium text-[#161614]">{mod.title}</div>
+                              <div className="text-[11px] text-[#8A8882] mt-0.5">
+                                {mod.description}
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div className="flex gap-3 text-xs text-[#5C5B56]">
+                  <button type="button" className="hover:text-[#161614]" onClick={() =>
+                    setCollapsed(new Set(playbook.blocks.map(block => block.id)))}>全部收起</button>
+                  <button type="button" className="hover:text-[#161614]" onClick={() => setCollapsed(new Set())}>全部展开</button>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-[#5C5B56]">
+                  <input type="checkbox" checked={live && !isWholeStore(playbook)} disabled={busy || !canCollect || isWholeStore(playbook)}
+                    className="accent-[#0F5C43]" onChange={e => setLive(e.target.checked)} />
+                  外部行情联网抓取
+                </label>
+                {!canCollect && !isWholeStore(playbook) && <span className="text-xs text-[#5C5B56]">请先检查采集浏览器或配置外部数据源</span>}
+                <button
+                  type="button"
+                  disabled={busy && !gate}
+                  onClick={() => runAllBlocks(live)}
+                  className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  {(saving && (gate || hint)) || (runningAll && !steps.length) ? "正在启动……" : gate ? "查看权限确认" : runningAll ? "运行中……" : Object.keys(outputs).length ? "重跑方案" : "运行方案"}
+                </button>
+              </div>
+            </div>
+
+            {Boolean(playbook.target.auto_enrich_top) && <p className="mb-3 text-xs text-[#5C5B56]">
+              按已确认权限处理最多 {playbook.permissions?.allow_browser_detail ? 10 : playbook.target.auto_enrich_top} 款商品，识图可能消耗额度
+              <button disabled={busy} className="ml-2 underline" onClick={() =>
+                persistPlaybook({ ...playbook, target: { ...playbook.target, auto_enrich_top: 0 },
+                  permissions: { ...localOnly, allow_live_mcp: playbook.permissions?.allow_live_mcp ?? live } })
+              }>停止自动补查</button>
+            </p>}
+            {interrupted && <p role="status" className="mb-4 text-sm text-[#B83B2A]">执行中断，结果可能未保存，请核对后再运行</p>}
+            {notice && <p role="status" className="mb-4 text-sm text-[#B83B2A]">{notice}</p>}
+            {!!playbook.target.sub_keywords?.length && <p className="mb-3 text-xs text-[#5C5B56]">
+              细分词　{playbook.target.sub_keywords.join("、")}　联网时会额外消耗采集额度
+            </p>}
+            {!!playbook.target.preferences?.length && <p className="mb-3 text-xs text-[#5C5B56]">
+              分析重点　{playbook.target.preferences.join("、")}
+            </p>}
+            <div key={playbook.id} ref={rail} className="space-y-4"
+              onPointerMove={e => {
+                if (!drag || e.pointerId !== drag.pointer) return;
+                point.current = { x: e.clientX, y: e.clientY };
+                const floating = e.currentTarget.querySelector<HTMLElement>("[data-floating]");
+                if (floating) {
+                  floating.style.left = (e.clientX - drag.offsetX) + "px";
+                  floating.style.top = (e.clientY - drag.offsetY) + "px";
+                }
+              }}
+              onPointerUp={drop}
+              onPointerCancel={e => { if (e.pointerId === pointer) setDrag(null); }}
+              onLostPointerCapture={e => { if (e.pointerId === pointer) setDrag(null); }}
+            >
+              {stages.map(stage => {
+                const group = playbook.blocks.filter(b => b.stage === stage);
+                if (!group.length) return null;
+                const slot = drag?.slot?.stage === stage ? drag.slot : null;
+                const cells: (PlaybookBlock | null)[] = [...group];
+                if (slot && drag) {
+                  const source = cells.indexOf(drag.block);
+                  if (source >= 0) cells.splice(source, 1);
+                  cells.splice(slot.index, 0, source >= 0 ? drag.block : null);
+                }
+                return (
+                  <section key={stage} data-stage={stage}
+                    className={`-mx-2 rounded-lg border p-2 transition-colors ${slot ? "border-[#0F5C43]" : "border-transparent"}`}>
+                    <h2 className={`mb-3 rounded px-2 py-1 text-xs font-medium tabular-nums ${slot ? "bg-[#EBF4F0] text-[#0F5C43]" : "text-[#5C5B56]"}`}>
+                      {slot ? (
+                        <>松手并入阶段 {stageLabel(stage)}<span className="ml-3">并行执行</span></>
+                      ) : (
+                        <>阶段 {stageLabel(stage)}
+                          {group.length > 1 && <span className="ml-3">{group.length} 个模块并行</span>}
+                        </>
+                      )}
+                    </h2>
+                    <div className={cells.length > 1 ? "grid grid-cols-1 xl:grid-cols-2 gap-4" : ""}>
+                      {cells.map(blk => {
+                        if (!blk) return (
+                          <div key="preview" data-cell="gap" aria-hidden="true"
+                            style={{ minHeight: drag?.box.height }}
+                            className="ml-10 rounded-lg border border-dashed border-[#0F5C43] bg-[#EBF4F0]" />
+                        );
+                        const idx = playbook.blocks.indexOf(blk);
+                        const fields = blk.type === "market_trend"
+                          ? { keyword: "", platform: "", metric: "", ...blk.params }
+                          : blk.type === "product_list" ? { keyword: "", platform: "", ...blk.params } : blk.params;
+                        const out = outputs[blk.id];
+                        const num = String(idx + 1).padStart(2, "0");
+                        const isLast = idx === playbook.blocks.length - 1;
+                        const isRunning = out?.status === "running";
+                        const isDragging = drag?.block === blk;
+                        const folded = collapsed.has(blk.id);
+                        const foldButton = (
+                          <button type="button" aria-expanded={!folded}
+                            className="shrink-0 rounded px-2 py-1 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]"
+                            onClick={() => setCollapsed(previous => {
+                              const next = new Set(previous);
+                              if (next.has(blk.id)) next.delete(blk.id);
+                              else next.add(blk.id);
+                              return next;
+                            })}>
+                            {folded ? "展开" : "收起"}
+                          </button>
+                        );
+                        const paramOpen = !!expandedParams[blk.id];
+
+                        return (
+                          <div key={blk.id} data-card={blk.id} data-cell={isDragging ? "gap" : "card"} className="flex min-w-0 items-stretch gap-3 sm:gap-4">
+                            <div className="flex flex-col items-center pt-4 w-7 shrink-0 select-none">
+                              <span className="font-mono tabular-nums text-xs font-medium text-[#8A8882]">
+                                {num}
+                              </span>
+                              {!isLast && <div className="w-px flex-1 mt-2 bg-[#E6E4DD]" />}
+                            </div>
+
+                            {isDragging && drag && (
+                              <div aria-hidden="true" style={{ minHeight: drag.box.height }}
+                                className={`flex-1 rounded-lg border border-dashed ${slot ? "border-[#0F5C43] bg-[#EBF4F0]" : "border-[#8A8882]"}`} />
+                            )}
+                            <article
+                              data-floating={isDragging || undefined}
+                              style={isDragging && drag ? {
+                                position: "fixed", left: drag.box.left, top: drag.box.top,
+                                width: drag.box.width, height: drag.box.height,
+                                transformOrigin: `${drag.offsetX}px ${drag.offsetY}px`,
+                                transform: "scale(1.02)", zIndex: 60, pointerEvents: "none",
+                                boxShadow: "0 6px 18px rgba(22,22,20,0.10)",
+                              } : undefined}
+                              className={`min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
+                                isDragging || isRunning ? "border-[#161614]" : "border-[#E6E4DD]"
+                              }`}
+                            >
+                              {folded && <div className="flex items-center gap-3">
+                                <span className="max-w-[55%] truncate text-sm font-semibold">{blk.title}</span>
+                                <span className="min-w-0 flex-1 truncate text-xs text-[#5C5B56]">
+                                  {isRunning ? "运行中……" : out?.meta || out?.message ||
+                                    boot.registry.find(r => r.type === blk.type)?.description || "自定义模块"}
+                                </span>
+                                {foldButton}
+                              </div>}
+                              <div hidden={folded}>
+                              <div className="flex flex-wrap items-start justify-between gap-3">
+                                <div className="flex items-start gap-2.5 min-w-0">
+                                  <button
+                                    type="button"
+                                    disabled={busy}
+                                    onPointerDown={e => pickUp(e, blk)}
+                                    className="mt-0.5 p-0.5 rounded text-[#8A8882] hover:text-[#161614] cursor-grab active:cursor-grabbing shrink-0 touch-none"
+                                    title="拖动调整顺序或移入其他阶段"
+                                  >
+                                    <GripVertical className="h-4 w-4" strokeWidth={1.6} />
+                                  </button>
+                                  <span className="mt-0.5">
+                                    <ModuleIcon type={blk.type} />
+                                  </span>
+                                  <div className="min-w-0">
+                                    <div className="text-sm font-semibold leading-snug text-[#161614]">
+                                      {blk.title}
+                                    </div>
+                                    <div className="text-xs text-[#8A8882] mt-0.5">
+                                      {out?.meta ||
+                                        boot.registry.find((r) => r.type === blk.type)?.description ||
+                                        "自定义模块"}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                  <select aria-label={blk.title + "的阶段"} value={stage} disabled={busy}
+                                    className="rounded border border-[#E6E4DD] bg-white px-1 py-1"
+                                    onChange={e => persistPlaybook({ ...playbook, blocks: playbook.blocks.map(b =>
+                                      b === blk ? { ...b, stage: Number(e.target.value) } : b
+                                    ) })}>
+                                    {stages.map(n => <option key={n} value={n}>阶段 {n}</option>)}
+                                    <option value={nextStage}>新建阶段 {nextStage}</option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() => moveTo(idx, idx - 1)}
+                                    disabled={idx === 0}
+                                    className="p-1 rounded text-[#8A8882] hover:text-[#161614] disabled:opacity-25 cursor-pointer"
+                                    title="上移"
+                                  >
+                                    <ArrowUp className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => moveTo(idx, idx + 1)}
+                                    disabled={isLast}
+                                    className="p-1 rounded text-[#8A8882] hover:text-[#161614] disabled:opacity-25 cursor-pointer"
+                                    title="下移"
+                                  >
+                                    <ArrowDown className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedParams((prev) => ({ ...prev, [blk.id]: !prev[blk.id] }))
+                                    }
+                                    className={`px-2 py-1 rounded cursor-pointer transition-colors ${
+                                      paramOpen
+                                        ? "bg-[#F2F0EB] text-[#161614]"
+                                        : "text-[#5C5B56] hover:text-[#161614] hover:bg-[#F8F7F4]"
+                                    }`}
+                                  >
+                                    参数
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy && !gate}
+                                    onClick={() => playbook.is_new ? runAllBlocks(live)
+                                      : runAllBlocks(live, blk, true)}
+                                    className="active:scale-[0.98] px-2 py-1 rounded text-[#5C5B56] hover:text-[#161614] hover:bg-[#F8F7F4] cursor-pointer transition-colors inline-flex items-center gap-1"
+                                  >
+                                    <RotateCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                    {runningAll && runsByPlan[playbook.id]?.retryId === blk.id ? "已触发重跑" : playbook.is_new ? "运行方案" : "重跑"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemoveBlock(blk.id)}
+                                    className="px-1.5 py-1 rounded text-[#8A8882] hover:text-[#B83B2A] cursor-pointer transition-colors"
+                                  >
+                                    移除
+                                  </button>
+                                  {foldButton}
+                                </div>
+                              </div>
+
+                              {/* 可展开的模块参数编辑区 */}
+                              {paramOpen && (
+                                <div className="mt-3 p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                                  {Object.entries(fields || {}).length > 0 ? (
+                                    Object.entries(fields).map(([k, v]) => (
+                                      <label key={k} className="space-y-1 block">
+                                        <span className="text-[#5C5B56] block">
+                                          {blk.param_labels?.[k] || boot.custom_modules.find(mod => mod.id === blk.custom_module_id)
+                                            ?.params_schema.find(param => param.key === k)?.label ||
+                                            PARAM_LABELS[k] || "自定义参数"}
+                                        </span>
+                                        {k === "platform" ? (
+                                          <select
+                                            value={String(v)}
+                                            onChange={(e) =>
+                                              handleUpdateBlockParam(blk.id, k, e.target.value)
+                                            }
+                                            className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none"
+                                          >
+                                            <option value="">跟随方案平台</option>
+                                            <option value="all">不限市场（全平台）</option>
+                                            <option value="auto">自动锁定最高热平台</option>
+                                            <option value="tmall">天猫</option>
+                                            <option value="jd">京东</option>
+                                            <option value="douyin">抖音</option>
+                                            <option value="xiaohongshu">小红书</option>
+                                          </select>
+                                        ) : k === "metric" && blk.type !== "custom" ? (
+                                          <select
+                                            value={String(v)}
+                                            onChange={(e) =>
+                                              handleUpdateBlockParam(blk.id, k, e.target.value)
+                                            }
+                                            className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none"
+                                          >
+                                            <option value="">跟随方案指标</option>
+                                            <option value="搜索量">搜索量（热度替代）</option>
+                                            <option value="销量">销量</option>
+                                            <option value="价格">价格</option>
+                                            <option value="热度">讨论热度</option>
+                                          </select>
+                                        ) : (
+                                          <input
+                                            type={typeof v === "number" ? "number" : "text"}
+                                            placeholder={k === "keyword" ? playbook.target.keyword : undefined}
+                                            value={String(v ?? "")}
+                                            onChange={(e) =>
+                                              handleUpdateBlockParam(
+                                                blk.id,
+                                                k,
+                                                typeof v === "number"
+                                                  ? Number(e.target.value)
+                                                  : e.target.value,
+                                              )
+                                            }
+                                            className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
+                                          />
+                                        )}
+                                      </label>
+                                    ))
+                                  ) : (
+                                    <div className="text-[#8A8882] sm:col-span-2">
+                                      该模块自动承接前序步骤输出，无需额外参数。
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+
+                              {out?.concept_draft && <p className="mt-4 text-xs font-medium text-[#B83B2A]">概念草案，未含实测样本</p>}
+                              {out?.status === "blocked_no_data" ? (
+                                <div className="mt-4 space-y-3 border-t border-[#E6E4DD] pt-3 text-xs">
+                                  <p>{out.message}</p>
+                                  <div className="flex flex-wrap gap-2">
+                                    <button disabled={busy || !canCollect} onClick={() => runAllBlocks(true, blk)}
+                                      className="rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">重新联网抓取上游</button>
+                                    <button disabled={busy} className="rounded border border-[#D5D2C9] px-3 py-2"
+                                      onClick={() => runAllBlocks(false, blk, true, true)}>
+                                      仅凭行业通识生成概念草案
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : <OutputBody output={out} block={blk}
+                                actions={{ busy, setBusy: setItemBusy, update(item, patch) {
+                                  const result = activePlan.current?.last_outputs?.[blk.id];
+                                  const items = result?.data?.items as WorkbenchItem[] | undefined;
+                                  if (!result || !items?.includes(item)) return;
+                                  finishBlock(blk.id, { ...result, data: {
+                                    ...result.data, items: items.map(row => row === item ? { ...row, ...patch } : row),
+                                  } });
+                                } }} />}
+                              </div>
+                            </article>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })}
+              {drag && (
+                <div data-stage={nextStage}
+                  className={`rounded-lg border border-dashed py-6 text-center text-sm tabular-nums transition-colors ${
+                    drag.slot?.stage === nextStage ? "border-[#0F5C43] bg-[#EBF4F0] text-[#0F5C43]" : "border-[#8A8882] text-[#5C5B56]"
+                  }`}>
+                  + 松手新建阶段 {stageLabel(nextStage)}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 底部定时巡检条 */}
+          <div className="mt-6 pt-4 border-t border-[#E6E4DD] flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={playbook.schedule.enabled}
+                onClick={() =>
+                  persistPlaybook({
+                    ...playbook,
+                    schedule: { ...playbook.schedule, enabled: !playbook.schedule.enabled },
+                  })
+                }
+                className={`w-9 h-5 rounded-full relative cursor-pointer transition-colors ${
+                  playbook.schedule.enabled ? "bg-[#0F5C43]" : "bg-[#CFCBC2]"
+                }`}
+              >
+                <span
+                  className={`block w-3.5 h-3.5 rounded-full bg-[#FFFFFF] absolute top-[3px] transition-transform ${
+                    playbook.schedule.enabled ? "translate-x-[19px]" : "translate-x-[3px]"
+                  }`}
+                />
+              </button>
+              <span className="text-[13px] font-medium text-[#161614]">定时巡检</span>
+              <select
+                value={playbook.schedule.interval_minutes}
+                onChange={(e) =>
+                  persistPlaybook({
+                    ...playbook,
+                    schedule: { ...playbook.schedule, interval_minutes: Number(e.target.value) },
+                  })
+                }
+                className="text-xs px-2 py-1 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] outline-none cursor-pointer"
+              >
+                <option value={30}>每 30 分钟</option>
+                <option value={60}>每 1 小时</option>
+                <option value={360}>每 6 小时</option>
+                <option value={1440}>每天 09:00</option>
+              </select>
+            </div>
+            <span className="text-xs text-[#8A8882]">
+              {playbook.schedule.enabled
+                ? `波动超过 ${playbook.schedule.threshold_pct ?? 5}% 时提醒`
+                : "已暂停自动巡检，仅在你点运行时更新"}
+            </span>
+          </div>
+        </section>
+      </main>
+
+      {/* 新建自定义模块弹窗（带 AI 可行性预检） */}
+      {customModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/25 p-4">
+          <div className="w-full max-w-lg rounded-lg bg-[#FFFFFF] border border-[#E6E4DD] p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#161614]">新建自定义模块</h2>
+              <button
+                type="button"
+                disabled={customSaving}
+                onClick={() => setCustomModalOpen(false)}
+                className="p-1 text-[#8A8882] hover:text-[#161614] cursor-pointer"
+              >
+                <X className="h-4 w-4" strokeWidth={1.6} />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <label className="block space-y-1">
+                <span className="text-[#5C5B56]">模块名称</span>
+                <input
+                  type="text"
+                  value={customName}
+                  onChange={(e) => setCustomName(e.target.value)}
+                  placeholder="例如：新中式面料卖点提炼"
+                  className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
+                />
+              </label>
+
+              <label className="block space-y-1">
+                <span className="text-[#5C5B56]">一句话说明（给这个模块定目标）</span>
+                <input
+                  type="text"
+                  value={customDesc}
+                  onChange={(e) => setCustomDesc(e.target.value)}
+                  placeholder="例如：汇总热销商品的面料与剪裁关键词，给出打样建议"
+                  className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
+                />
+              </label>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[#5C5B56]">模块参数（拖入方案后可随时修改）</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomParams((prev) => [
+                        ...prev,
+                        { key: `param_${prev.length + 1}`, label: "", default_value: "" },
+                      ])
+                    }
+                    className="text-[#0F5C43] hover:underline cursor-pointer"
+                  >
+                    + 加一行参数
+                  </button>
+                </div>
+                {customParams.map((p, idx) => (
+                  <div key={p.key} className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={p.label}
+                      onChange={(e) =>
+                        setCustomParams((prev) =>
+                          prev.map((x, i) => (i === idx ? { ...x, label: e.target.value } : x)),
+                        )
+                      }
+                      aria-label="参数名称（中文）"
+                      placeholder="参数名称（中文）"
+                      className="px-2.5 py-1.5 rounded border border-[#E6E4DD] text-[#161614] outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={p.default_value}
+                      onChange={(e) =>
+                        setCustomParams((prev) =>
+                          prev.map((x, i) =>
+                            i === idx ? { ...x, default_value: e.target.value } : x,
+                          ),
+                        )
+                      }
+                      aria-label="默认值（中文）"
+                      placeholder="默认值（中文）"
+                      className="px-2.5 py-1.5 rounded border border-[#E6E4DD] text-[#161614] outline-none"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <label className="block space-y-1">
+                <span className="text-[#5C5B56]">执行指令（说明如何处理前序数据）</span>
+                <textarea
+                  rows={3}
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                  placeholder="例如：结合前序热销商品列表和设定参数，提炼前 3 个高转化面料卖点，并给出打样注意事项。"
+                  className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
+                />
+              </label>
+
+              <label className="flex items-center gap-2 text-[#5C5B56] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={customNetwork}
+                  onChange={(e) => setCustomNetwork(e.target.checked)}
+                />
+                允许该模块联网查询行情
+              </label>
+
+              {/* AI 可行性预检结果框 */}
+              {feasibility && (
+                <div
+                  className={`p-3.5 rounded-md border space-y-1.5 ${
+                    feasibility.verdict === "feasible"
+                      ? "bg-[#EBF4F0] border-[#B8DACB]"
+                      : feasibility.verdict === "partial"
+                        ? "bg-[#FEF9C3] border-[#FDE047]"
+                        : "bg-[#FBECE9] border-[#F2C4BC]"
+                  }`}
+                >
+                  <div className="font-semibold text-[#161614]">
+                    可行性评估：{feasibility.label}
+                  </div>
+                  <div className="text-[#161614] leading-relaxed">{feasibility.reason}</div>
+                  {feasibility.suggestion && (
+                    <div className="text-[#5C5B56] leading-relaxed">
+                      建议：{feasibility.suggestion}
+                    </div>
+                  )}
+                  {feasibility.suggested_prompt && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomPrompt(feasibility.suggested_prompt);
+                        setCustomNetwork(feasibility.allow_network_recommended);
+                      }}
+                      className="text-xs font-medium text-[#0F5C43] hover:underline cursor-pointer pt-1"
+                    >
+                      采用优化后的指令
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-[#E6E4DD] flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={!customName.trim() || checkingFeasibility}
+                onClick={handleCheckFeasibility}
+                className="text-xs px-3.5 py-2 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] text-[#161614] hover:border-[#161614] cursor-pointer transition-colors disabled:opacity-50"
+              >
+                {checkingFeasibility ? "正在评估可行性……" : "评估可行性"}
+              </button>
+              {customError && <p role="alert" className="text-xs text-[#B83B2A]">{customError}</p>}
+              <button
+                type="button"
+                disabled={customSaving || !customName.trim() || feasibility?.verdict === "infeasible"}
+                onClick={handleSaveCustomModule}
+                className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-40"
+              >
+                {customSaving ? "正在保存……" : "保存并加入方案"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 右上角抽屉：收纳数据源、导入和原有高级模块 */}
+      {drawerOpen && (
+        <div className="fixed inset-0 z-30 flex justify-end bg-black/20">
+          <div className="w-96 max-w-full overflow-y-auto bg-[#FFFFFF] border-l border-[#E6E4DD] p-6 flex flex-col justify-between h-full">
+            <div className="space-y-6">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-[#161614]">数据源与设置</h2>
+                <button
+                  type="button"
+                  onClick={() => setDrawerOpen(false)}
+                  className="p-1 text-[#8A8882] hover:text-[#161614] cursor-pointer"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.6} />
+                </button>
+              </div>
+
+              <div className="space-y-3 text-xs">
+                <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
+                  <div className="font-medium text-[#161614]">外部行情源</div>
+                  <div className="text-[#5C5B56] mt-1">
+                    {boot.mcp_connected
+                      ? `已连接（${boot.mcp_name}，共 ${boot.mcp_count} 个启用源）`
+                      : "未连接外部行情源"}
+                  </div>
+                </div>
+                <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-medium text-[#161614]">单页采集浏览器（Chrome）</div>
+                    <button type="button" disabled={Boolean(browserAction)} onClick={() => updateBrowser()}
+                      className="rounded border border-[#D5D2C9] bg-white px-2 py-1 text-xs hover:bg-[#F2F0EB] disabled:opacity-50">
+                      {browserAction === "refresh" ? "正在刷新……" : "刷新状态"}
+                    </button>
+                  </div>
+                  <p className="mt-1 leading-[1.65] text-[#5C5B56]">
+                    {boot.capture_browser_running ? "正在运行" : boot.capture_browser_ready ? "已就绪" : "未检测到可用的采集环境"}
+                  </p>
+                  <h3 className="mt-3 font-medium">各平台账号登录状态</h3>
+                  <ul aria-label="各平台账号登录状态" tabIndex={0}
+                    className="mt-1 max-h-48 overflow-y-auto divide-y divide-[#E6E4DD]">
+                    {boot.platform_logins.map(account => (
+                      <li key={account.platform} className="flex items-center justify-between gap-2 py-2">
+                        <div className="flex flex-wrap items-baseline gap-x-2">
+                          <span>{account.label}</span>
+                          <span className={account.logged_in ? "text-[#0F5C43]" : "text-[#8A8882]"}>
+                            {account.logged_in ? "已登录" : "未登录"}
+                          </span>
+                        </div>
+                        <button type="button" disabled={busy || Boolean(browserAction) || !boot.capture_browser_ready}
+                          aria-label={account.label + (account.logged_in ? "重新登录" : "去登录")}
+                          onClick={() => updateBrowser(account.login_url)}
+                          className="shrink-0 rounded border border-[#D5D2C9] bg-white px-2 py-1 text-xs hover:bg-[#F2F0EB] disabled:opacity-50">
+                          {browserAction === account.login_url ? "正在打开……" : account.logged_in ? "重新登录" : "去登录"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <p role="status" className="mt-2 leading-[1.65] text-[#5C5B56]">{browserMessage || "状态根据本机登录记录判断，以平台页面为准。"}</p>
+                </div>
+                <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
+                  <div className="font-medium text-[#161614]">本机浏览器采集插件</div>
+                  <p className={boot.browser_extension_connected ? "mt-1 text-[#0F5C43]" : "mt-1 text-[#5C5B56]"}>
+                    {boot.browser_extension_connected ? "已连接（读取单品与评价不消耗积分）" : "未连接"}
+                  </p>
+                  <p className="mt-1 leading-relaxed text-[#5C5B56]">
+                    {boot.browser_extension_connected
+                      ? "识图单独计费。"
+                      : boot.browser_connector_running ? "请检查浏览器扩展是否已连接" : "请启动本机采集服务"}
+                  </p>
+                </div>
+                <StoreManager />
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-medium text-[#8A8882] mb-2">原有完整模块入口</div>
+                {[
+                  { label: "运营总览与日报导入", to: "/overview" },
+                  { label: "市场商品动态与链接添加", to: "/competitors" },
+                  { label: "经营任务中心", to: "/tasks" },
+                  { label: "外部数据源配置", to: "/settings" },
+                  { label: "业务知识库", to: "/rag" },
+                  { label: "用户管理", to: "/users" },
+                ].map((link) => (
+                  <button
+                    key={link.to}
+                    type="button"
+                    onClick={() => {
+                      setDrawerOpen(false);
+                      navigate(link.to);
+                    }}
+                    className="w-full text-left text-[13px] px-3 py-2 rounded-md text-[#5C5B56] hover:bg-[#F8F7F4] hover:text-[#161614] cursor-pointer transition-colors"
+                  >
+                    {link.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="pt-4 border-t border-[#E6E4DD] flex items-center justify-between text-xs text-[#8A8882]">
+              <span>当前账号：{user?.display_name || user?.username || "admin"}</span>
+              <button
+                type="button"
+                disabled={switchingBlocked || anyRunning || !!unsaved.length} onClick={handleLogout}
+                className="inline-flex items-center gap-1 text-[#5C5B56] hover:text-[#B83B2A] cursor-pointer transition-colors"
+              >
+                <LogOut className="h-3.5 w-3.5" strokeWidth={1.6} />
+                退出
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default WorkbenchPage;

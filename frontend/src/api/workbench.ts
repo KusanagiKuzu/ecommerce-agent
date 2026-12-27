@@ -1,0 +1,371 @@
+import { apiFetch, getToken } from "./client";
+
+export type ModuleType =
+  | "market_trend"
+  | "fetch"
+  | "product_list"
+  | "trend"
+  | "market_insight"
+  | "compare"
+  | "review"
+  | "product_design"
+  | "advice"
+  | "custom";
+
+export interface ModuleDef {
+  type: ModuleType;
+  category: "data" | "analysis" | "action";
+  category_label: string;
+  title: string;
+  description: string;
+  card_type: string;
+  needs_approval: boolean;
+  default_params: Record<string, unknown>;
+}
+
+export interface CustomParamDef {
+  key: string;
+  label: string;
+  default_value: string;
+}
+
+export interface FeasibilityResult {
+  verdict: "feasible" | "partial" | "infeasible";
+  label: string;
+  reason: string;
+  suggestion: string;
+  suggested_prompt: string;
+  allow_network_recommended: boolean;
+}
+
+export interface CustomModuleDef {
+  id: string;
+  name: string;
+  description: string;
+  params_schema: CustomParamDef[];
+  prompt_template: string;
+  allow_network: boolean;
+  feasibility: Partial<FeasibilityResult>;
+}
+
+export interface PlaybookBlock {
+  stage: number;
+  id: string;
+  type: ModuleType;
+  title: string;
+  params: Record<string, unknown>;
+  needs_approval?: boolean;
+  custom_module_id?: string;
+  param_labels?: Record<string, string>;
+  prompt_template?: string;
+  allow_network?: boolean;
+}
+
+export interface Clarification {
+  title: string;
+  options: { label: string; sub_keywords?: string[]; auto_enrich_top?: 0 | 2 }[];
+}
+
+export interface Vision {
+  silhouette: string;
+  craft_details: string;
+  fabric_guess: string;
+  color_palette: string;
+  visual_pros_cons: string;
+}
+
+export interface PlaybookTarget {
+  sub_keywords?: string[];
+  preferences?: string[];
+  auto_enrich_top?: number;
+  keyword?: string;
+  platform?: string;
+  metric?: string;
+  store?: string;
+  sku?: string;
+}
+
+export interface PlaybookSchedule {
+  enabled: boolean;
+  interval_minutes: number;
+  threshold_pct?: number;
+}
+
+export interface RunPermissions {
+  allow_live_mcp: boolean;
+  allow_browser_detail: boolean;
+  allow_vision: boolean;
+  allow_browser_reviews: boolean;
+}
+
+export interface Playbook {
+  permissions?: RunPermissions;
+  last_outputs?: Record<string, BlockOutput>;
+  chat_history?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  is_new: boolean;
+  id: string;
+  name: string;
+  target: PlaybookTarget;
+  blocks: PlaybookBlock[];
+  schedule: PlaybookSchedule;
+}
+
+export interface StoreOption {
+  store: string;
+  platform: string;
+  skus: string[];
+}
+
+export interface PlatformLogin {
+  platform: string;
+  label: string;
+  logged_in: boolean;
+  login_url: string;
+}
+
+interface CaptureBrowserStatus {
+  browser_running: boolean;
+  playwright_available: boolean;
+  chrome_found: boolean;
+  platform_logins: PlatformLogin[];
+}
+
+export interface BootstrapResponse {
+  platform_logins: PlatformLogin[];
+  presets: Playbook[];
+  saved_playbooks: Playbook[];
+  registry: ModuleDef[];
+  custom_modules: CustomModuleDef[];
+  stores: StoreOption[];
+  watches: Array<{
+    id: number;
+    name: string;
+    platform: string;
+    product_type: string;
+    url: string;
+    active: boolean;
+  }>;
+  capture_browser_ready: boolean;
+  capture_browser_running: boolean;
+  browser_connector_running: boolean;
+  browser_extension_connected: boolean;
+  mcp_connected: boolean;
+  mcp_name: string;
+  mcp_count: number;
+}
+
+export interface BlockOutput {
+  has_data?: boolean;
+  concept_draft?: boolean;
+  message?: string;
+  status: "waiting" | "blocked_no_data" | "idle" | "running" | "done" | "error";
+  card_type?: string;
+  meta?: string;
+  data?: Record<string, unknown>;
+  source_detail?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface ComposeResponse {
+  reply: string;
+  playbook: Playbook;
+  needs_approval: boolean;
+}
+
+export interface WorkbenchItem {
+  screenshot_url?: string;
+  reviews?: string[];
+  vision?: Vision;
+  pending_task?: string;
+  detail_message?: string;
+  detail_source?: string;
+  needs_login?: boolean;
+  image_url?: string | null;
+  sales_text?: string | null;
+  vision_message?: string;
+  platform: string;
+  name: string;
+  product_id?: string;
+  url?: string | null;
+  image?: string | null;
+  shop_name?: string | null;
+  price?: number | null;
+  sales_volume?: number | null;
+  sales?: number | null;
+  platform_label?: string;
+  monthly_sales?: number | null;
+  promo?: string | null;
+}
+
+export type RunStep =
+  | { type: "thinking"; stage: number; text: string }
+  | { type: "tool_start"; stage: number; block_id: string; tool: string; text: string }
+  | { type: "tool_done"; stage: number; block_id: string; tool: string; ok: boolean; text: string };
+
+type RunEvent = RunStep
+  | { type: "block_done"; stage: number; block_id: string; output: BlockOutput }
+  | { type: "done"; playbook_id: string; outputs: Record<string, BlockOutput> }
+  | { type: "error"; text: string };
+
+async function runStream(
+  payload: RunPermissions & { playbook: Playbook; block_ids?: string[]; allow_concept_draft?: boolean },
+  onEvent: (event: RunEvent) => void,
+) {
+  const token = getToken();
+  const response = await fetch("/api/workbench/run-stream", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json", Accept: "text/event-stream",
+      ...(token ? { Authorization: "Bearer " + token } : {}),
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok || !response.body) throw new Error("暂时无法连接执行服务");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      const lines = (buffer + (value ?? "")).split(/\r?\n/);
+      buffer = done ? "" : lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.startsWith("data:")) continue;
+        const event: RunEvent = JSON.parse(line.slice(5));
+        if (event.type === "error") throw new Error(event.text);
+        onEvent(event);
+        if (event.type === "done") return event.outputs;
+      }
+      if (done) throw new Error("执行连接已中断");
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+export interface ImportedStore {
+  store: string;
+  platforms: string[];
+  product_count: number;
+  row_count: number;
+  latest_day: string;
+}
+
+export const workbenchApi = {
+  listStores: () => apiFetch<ImportedStore[]>("/api/workbench/stores"),
+  deleteStore: (storeName: string) =>
+    apiFetch<{ deleted_rows: number; store: string }>(
+      "/api/workbench/stores/" + encodeURIComponent(storeName), { method: "DELETE" },
+    ),
+  importOperationsCsv: (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    return apiFetch<{ rows: number; days: string[] }>("/api/imports/operations", { method: "POST", body });
+  },
+  downloadOperationsTemplate: async () => {
+    const token = getToken();
+    if (!token) throw new Error("请先登录");
+    const response = await fetch("/api/imports/operations/template", {
+      headers: { Authorization: "Bearer " + token }, redirect: "error",
+    });
+    if (!response.ok || !response.headers.get("content-type")?.includes("text/csv")) {
+      throw new Error("模板下载失败，请检查登录状态后重试");
+    }
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = "经营日报模板.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  },
+  runStream,
+  captureBrowserStatus: () => apiFetch<CaptureBrowserStatus>("/api/workbench/browser/status"),
+  openCaptureBrowser: (url?: string) =>
+    apiFetch<CaptureBrowserStatus & { ok: boolean; message?: string }>(
+      "/api/workbench/browser/open", { method: "POST", body: JSON.stringify({ url }) },
+    ),
+  captureImage: async (path: string, signal: AbortSignal) => {
+    if (!/^\/api\/workbench\/captures\/cap_[a-f0-9]{12}\.jpg$/.test(path)) throw new Error("截图路径无效");
+    const response = await fetch(path, {
+      signal, redirect: "error", headers: { Authorization: "Bearer " + getToken() },
+    });
+    if (!response.ok || response.headers.get("content-type") !== "image/jpeg") throw new Error("截图暂不可用");
+    return response.blob();
+  },
+  clarify: (playbook: Playbook) =>
+    apiFetch<{ questions: Clarification[] }>("/api/workbench/clarify", {
+      method: "POST", body: JSON.stringify({ playbook }),
+    }),
+
+  deletePlaybook: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/workbench/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  visionAnalyze: (name: string, image_url: string, platform: string, price?: number | null) =>
+    apiFetch<{ status: "done" | "error"; data?: Vision; message?: string }>("/api/workbench/vision-analyze", {
+      method: "POST", body: JSON.stringify({ name, image_url, platform, price }),
+    }),
+
+  itemDetail: ({ platform, product_id, url, name }: WorkbenchItem, pending_task?: string) =>
+    apiFetch<{ status: "done" | "error" | "pending"; needs_login?: boolean; pending_task?: string; data?: WorkbenchItem; message?: string }>("/api/workbench/item-detail", {
+      method: "POST",
+      body: JSON.stringify({ platform, product_id, url, name, pending_task }),
+    }),
+
+  bootstrap: () => apiFetch<BootstrapResponse>("/api/workbench/bootstrap"),
+
+  compose: (message: string, playbook: Playbook) =>
+    apiFetch<ComposeResponse>("/api/workbench/compose", {
+      method: "POST",
+      body: JSON.stringify({ message, playbook }),
+    }),
+
+  runBlock: (payload: {
+    block: PlaybookBlock;
+    target: PlaybookTarget;
+    allow_live_mcp: boolean;
+    allow_concept_draft?: boolean;
+    context_outputs: Record<string, unknown>;
+  }) =>
+    apiFetch<BlockOutput>("/api/workbench/run-block", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  savePlaybook: (playbook: Playbook) =>
+    apiFetch<Playbook>(`/api/workbench/playbooks/${encodeURIComponent(playbook.id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ playbook }),
+    }),
+
+  checkCustomModule: (payload: {
+    name: string;
+    description: string;
+    params_schema: CustomParamDef[];
+    prompt_template: string;
+    allow_network: boolean;
+  }) =>
+    apiFetch<FeasibilityResult>("/api/workbench/custom-modules/check", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  saveCustomModule: (payload: {
+    id?: string;
+    name: string;
+    description: string;
+    params_schema: CustomParamDef[];
+    prompt_template: string;
+    allow_network: boolean;
+    feasibility: Partial<FeasibilityResult>;
+  }) =>
+    apiFetch<CustomModuleDef>("/api/workbench/custom-modules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCustomModule: (id: string) =>
+    apiFetch<{ ok: boolean }>(`/api/workbench/custom-modules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+};

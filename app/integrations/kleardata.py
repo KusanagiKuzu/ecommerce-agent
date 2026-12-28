@@ -7,6 +7,7 @@ import logging
 import os
 import re
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 from app.db.models import McpConnection
 from app.services.tool_policy import PermissionDenied
@@ -111,7 +112,11 @@ def market_providers(db, reference=None) -> list["KlearData"]:
     connections = market_connections(db)
     if not connections:
         raise ProviderError("请在「MCP 对接」中配置并启用至少一个可用的市场数据源连接")
-    return [KlearData(conn) for conn in connections]
+    providers = [KlearData(conn) for conn in connections]
+    available = [provider for provider in providers if provider._cached_supports_run() is not False]
+    if not available:
+        raise ProviderError("暂无可用的市场查询连接，请检查数据源或稍后重试")
+    return available
 
 
 _CREDIT_EXHAUSTED_CODES = frozenset(
@@ -226,6 +231,17 @@ def _summarize_exception(exc: BaseException) -> str:
     return msg or type(exc).__name__
 
 
+def _keep_previous(exc, operation, previous):
+    code = getattr(exc, "error_code", None)
+    timeout = isinstance(exc, TimeoutError) or code in {"mcp_read_timeout", "mcp_connect_timeout"}
+    if previous and (timeout or code == "mcp_connection_error"):
+        logger.warning("MCP %s 备用连接异常（%s），保留先前结果", operation, code or type(exc).__name__)
+        return True
+    if timeout or code in _CREDIT_EXHAUSTED_CODES:
+        raise exc
+    return False
+
+
 async def run_with_failover(
     providers: list["KlearData"],
     operation: str,
@@ -271,11 +287,12 @@ async def run_with_failover(
                 and not has_meaningful_data(result)
             ):
                 result = await provider.refresh(result)
-        except (asyncio.CancelledError, PermissionDenied, TimeoutError):
+        except (asyncio.CancelledError, PermissionDenied):
             raise
         except Exception as exc:
-            if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout", *_CREDIT_EXHAUSTED_CODES}:
-                raise
+            previous = first_empty or first_service_error
+            if _keep_previous(exc, operation, previous):
+                return previous
             last_exc = exc
             if idx + 1 < len(providers):
                 logger.warning(
@@ -426,11 +443,12 @@ async def run_detail_with_escalation(
                     and not is_failover_error(payload)
                 ):
                     payload = await provider.refresh(payload)
-            except (asyncio.CancelledError, PermissionDenied, TimeoutError):
+            except (asyncio.CancelledError, PermissionDenied):
                 raise
             except Exception as exc:
-                if isinstance(exc, McpError) and exc.error_code in {"mcp_read_timeout", "mcp_connect_timeout", *_CREDIT_EXHAUSTED_CODES}:
-                    raise
+                previous = first_empty or first_service_error
+                if _keep_previous(exc, operation, previous):
+                    return previous
                 if single_query:
                     raise
                 last_exc = exc
@@ -537,9 +555,12 @@ class KlearData:
         self.client = McpClient(connection)
         self.client.headers.setdefault("Accept-Language", "zh-CN")
         self.reference = {"id": connection.id, "revision": connection.revision}
+        self.market_source = bool(getattr(connection, "market_source", False))
+        if not self.market_source and urlsplit(self.client.endpoint).hostname in {"mcp.apify.com", "api.apify.com"}:
+            self._set_supports_run(False)
 
     def _cap_cache_key(self) -> tuple:
-        return (self.reference.get("id"), self.reference.get("revision"))
+        return (self.reference.get("id"), self.reference.get("revision"), self.client.endpoint, self.market_source)
 
     def _cached_supports_run(self) -> bool | None:
         import time
@@ -597,14 +618,20 @@ class KlearData:
             payload["approved_plan_digest"] = digest
         if pages is not None:
             payload["pages"] = pages
-        async with self.client.session() as session:
-            if cached_support is None:
-                tools = await listed_tools(session)
-                has_run = any(t.name == "run" for t in tools)
-                self._set_supports_run(has_run)
-                if not has_run:
-                    raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
-            return await _call(session, "run", payload)
+        try:
+            async with self.client.session() as session:
+                if cached_support is None:
+                    tools = await listed_tools(session)
+                    has_run = any(t.name == "run" for t in tools)
+                    self._set_supports_run(has_run)
+                    if not has_run:
+                        raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
+                return await _call(session, "run", payload)
+        except (McpError, TimeoutError):
+            # 只缓存握手或工具探测失败，业务调用超时不改变已知能力。
+            if cached_support is None and self._cached_supports_run() is None:
+                self._set_supports_run(False)
+            raise
 
     async def task_status(self, task_ref):
         return await self._read_task(self._status, task_ref)

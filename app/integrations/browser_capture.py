@@ -21,7 +21,9 @@ from app.integrations.local_browser import _MARKETS, _WALL
 _ROOT = Path(__file__).resolve().parents[2]
 PROFILE_DIR = Path(os.getenv("AURA_BROWSER_PROFILE_DIR") or _ROOT / ".browser_profile")
 CAPTURE_DIR = Path(os.getenv("AURA_CAPTURE_DIR") or _ROOT / "data" / "workbench_captures")
-LOGIN_MESSAGE = "该页面需要你在采集浏览器中完成登录或验证，完成后再点重跑"
+LOGIN_MESSAGE = "该页面需要你在采集浏览器中完成登录，完成后再点重跑"
+VERIFICATION_MESSAGE = "该商品在后台浏览器触发了临时安全验证（你的登录态仍在），已尝试备用通道或请稍后重跑"
+_PROBE = object()
 _jobs = Queue()
 _lock = threading.Lock()
 _running = threading.Event()
@@ -213,9 +215,9 @@ def open_login_browser(url: str = "https://www.taobao.com") -> dict:
         return {"ok": False, "message": "打开采集浏览器超时，请稍后重试"}
 
 
-async def capture_product_page(url: str, *, include_reviews: bool = True) -> dict:
+async def capture_product_page(url: str, *, include_reviews: bool = True, probe_only: bool = False) -> dict:
     try:
-        return await asyncio.wait_for(asyncio.wrap_future(_submit(url, include_reviews)), 25)
+        return await asyncio.wait_for(asyncio.wrap_future(_submit(url, _PROBE if probe_only else include_reviews)), 25)
     except asyncio.TimeoutError:
         return {"ok": False, "message": "采集超时，请稍后重试"}
 
@@ -270,16 +272,26 @@ _REVIEWS = r"""() => {
 }"""
 
 
-_LOGIN_URL = re.compile(r"login\.|passport\.|punish|verify|sec\.taobao|captcha", re.I)
+_LOGIN_URL = re.compile(r"login\.|passport\.", re.I)
+_VERIFICATION_URL = re.compile(r"punish|baxia|verify|sec\.taobao|captcha", re.I)
+
+
+RESTRICTED_MESSAGE = "该页面被平台限制展示，已跳过截图与识图"
 
 
 def _blocked(page, has_price=False):
+    if _VERIFICATION_URL.search(page.url):
+        return {"ok": False, "needs_login": True, "message": VERIFICATION_MESSAGE}
     if _LOGIN_URL.search(page.url):
         return {"ok": False, "needs_login": True, "message": LOGIN_MESSAGE}
-    if not has_price:
-        text = page.evaluate("() => document.body?.innerText || ''")
-        if _WALL.search(text) or re.search(r"登录查看更多|拖动滑块|滑动验证", text):
-            return {"ok": False, "needs_login": True, "message": LOGIN_MESSAGE}
+    text = page.evaluate("() => document.body?.innerText || ''").strip()
+    if re.search(r"滑块|安全验证|人机验证|滑动验证|访问验证|请完成验证|captcha", text, re.I):
+        return {"ok": False, "needs_login": True, "message": VERIFICATION_MESSAGE}
+    if not has_price and (_WALL.search(text) or "登录查看更多" in text):
+        return {"ok": False, "needs_login": True, "message": LOGIN_MESSAGE}
+    if (re.search(r"暂时无法展示该商品的信息|页面不存在|商品不存在|商品已下架", text)
+            or (not has_price and (not text or re.search(r"打开\s*抖音\s*APP", text, re.I)))):
+        return {"ok": False, "message": RESTRICTED_MESSAGE}
     if not _allowed(page.url):
         return {"ok": False, "message": "页面已离开支持的电商平台"}
     return None
@@ -287,12 +299,14 @@ def _blocked(page, has_price=False):
 
 def _capture(page, url, include_reviews):
     page.wait_for_timeout(1500)
-    if _LOGIN_URL.search(page.url) or not _allowed(page.url):
+    if _LOGIN_URL.search(page.url) or _VERIFICATION_URL.search(page.url) or not _allowed(page.url):
         return _blocked(page)
     fields = page.evaluate(_PRODUCT)
     has_price = (fields.get("price") or 0) > 0
     if error := _blocked(page, has_price):
         return error
+    if include_reviews is _PROBE:
+        return {"ok": bool(has_price or fields.get("shop_name") or fields.get("sales_text"))}
     jpeg = page.screenshot(type="jpeg", quality=82, full_page=False, timeout=3000)
     if error := _blocked(page, has_price):
         return error
@@ -304,14 +318,19 @@ def _capture(page, url, include_reviews):
             page.wait_for_timeout(600)
             if error := _blocked(page, has_price):
                 return error
-        try:
-            tab = page.get_by_text(re.compile(
-                r"^(?:查看|更多)?\s*(?:宝贝评价|用户评价|商品评价|全部评价|累计评价|评价)\s*[（(]?[\d.,万亿千+条人\s]*[）)]?\s*[>›»]?$"
-            ))
-            tab.filter(visible=True).first.click(timeout=1500)
-            page.wait_for_timeout(1200)
-        except Exception:
-            pass  # Reviews may already be inline.
+        count = r"\s*[·•]?\s*[（(]?[\d.,万亿千+条人\s]*[）)]?\s*[>›»]?$"
+        for title in (r"查看\s*全部评价", r"用户评价", r"宝贝评价",
+                      r"(?:查看|更多)?\s*(?:宝贝评价|用户评价|商品评价|全部评价|累计评价|评价)"):
+            try:
+                tab = page.get_by_text(re.compile("^" + title + count)).filter(visible=True)
+                if not tab.count():
+                    continue
+                tab.first.click(timeout=1500)
+                page.wait_for_timeout(1200)
+                break
+            except Exception:
+                if error := _blocked(page, has_price):
+                    return error
         if error := _blocked(page, has_price):
             return error
         try:

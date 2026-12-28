@@ -5,12 +5,15 @@ import os
 import re
 import shutil
 import threading
+from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 _SHARED_SESSION_ID: str | None = None
+_worker = None
 _SESSION_LOCK = threading.Lock()
 
 LOGIN_MESSAGE = "该页面需要你在 Chrome 中完成登录或验证，完成后再点重跑"
@@ -93,9 +96,9 @@ def _reviews(fields, text):
         match = re.match(r"(?:买家|用户|顾客|消费者|商品)?(?:评价|评论|追评|好评|差评)\s*[:：]\s*(.+)", line)
         if match:
             add(match[1])
-        elif re.match(r"^(?:商品评价|宝贝评价|买家评价|用户评价|全部评价|商品评论|评价|评论)(?:$|[\s（(0-9])", line):
+        elif re.match(r"^(?:大家评|商品评价|宝贝评价|买家评价|用户评价|全部评价|商品评论|评价|评论)(?:$|[\s（(0-9])", line):
             section = True
-        elif re.match(r"商品详情|猜你喜欢|相关推荐|问大家|查看全部|店铺推荐|商品规格", line):
+        elif re.match(r"扫码下载|登录后查看更多|商品详情|猜你喜欢|相关推荐|问大家|查看全部|店铺推荐|商品规格", line):
             section = False
         elif section and re.match(r"(?:.{1,16}\*{2,}.{0,8}[:：]|[“「]|(?:\d+[.、]\s*))", line):
             add(line)
@@ -159,9 +162,28 @@ def _review_button(parts):
         sid = item.get("snapshot_id") or snapshot
         if not (isinstance(ref, str) and ref and isinstance(sid, str) and sid):
             continue
-        if any("评价" in str(item.get(k, "")) for k in ("text", "label", "name", "aria_label", "innerText")):
+        if any(re.search(r"大家评|评价|评论", str(item.get(k, ""))) for k in ("text", "label", "name", "aria_label", "innerText")):
             return {"snapshot_id": sid, "element_ref": ref}
     return None
+
+
+def _redirected(parts):
+    # 只检查页面地址，不把快照里的登录链接当成跳转。
+    for part in parts:
+        while isinstance(part, dict):
+            source = part.get("source")
+            for obj in (part, source):
+                if not isinstance(obj, dict):
+                    continue
+                for key in ("origin", "url", "current_url", "final_url", "page_url"):
+                    value = obj.get(key)
+                    if isinstance(value, str):
+                        address = urlsplit(value.split("?", 1)[0].split("#", 1)[0])
+                        if re.search(r"(?:^|\.)(?:login\.|passport\.|sec\.taobao)|punish|verify",
+                                     (address.hostname or "") + address.path, re.I):
+                            return True
+            part = part.get("result") or part.get("data")
+    return False
 
 
 async def _read_page(session, url, reviews):
@@ -169,36 +191,39 @@ async def _read_page(session, url, reviews):
     args = {"url": url, "visibility": "silent"}
     if _SHARED_SESSION_ID:
         args["session_id"] = _SHARED_SESSION_ID
-    for attempt in range(2):
-        result = await session.call_tool("navigate", args)
-        parts = _decode(result)
-        failure = next((v for k, v in _walk(parts) if k in ("code", "error", "text")
-                        and v in ("session_mismatch", "browser_capacity")), None)
-        if not failure:
-            break
-        _SHARED_SESSION_ID = None
-        if attempt:
-            message = "本机浏览器会话已满" if failure == "browser_capacity" else "本机浏览器会话已失效"
-            return {"ok": False, "message": message}
-        args = {"url": url, "visibility": "silent"}
-
-    if not result.isError:
-        # 即使跳转到登录页，也要保留本次已分配的标签页。
-        _SHARED_SESSION_ID = next((v for k, v in _walk(parts)
-                                   if k == "session_id" and isinstance(v, str) and v), args.get("session_id"))
-    session_id = _SHARED_SESSION_ID
     tool = "navigate"
+    wall = False
+    fallback = None
     while True:
-        if _WALL.search(json.dumps(parts, ensure_ascii=False)):
+        result = await session.call_tool(tool, args)
+        parts = _decode(result)
+        fields = list(_walk(parts))
+        if any(k in ("code", "error", "text") and v in (
+            "session_mismatch", "browser_capacity", "extension_disconnected", "connection_closed"
+        ) for k, v in fields):
+            raise ConnectionError("浏览器会话已失效")
+        if tool == "navigate" and not result.isError:
+            _SHARED_SESSION_ID = next((v for k, v in fields if k == "session_id"
+                                       and isinstance(v, str) and v), args.get("session_id"))
+        if _redirected(parts):
             return {"ok": False, "needs_login": True, "message": LOGIN_MESSAGE}
-        if result.isError and tool not in ("observe", "click"):
-            return {"ok": False, "message": "本机浏览器未能读取该页面"}
-        if not session_id:
-            return {"ok": False, "message": "未取得浏览器会话"}
-        if tool == "extract":
-            return _parse(parts, url, reviews)
+        parsed = _parse(parts, url, reviews)
+        if parsed["ok"] and not result.isError:
+            fallback = parsed
+        wall = wall or any(
+            (k == "needs_login" and v is True) or
+            (isinstance(v, str) and k not in ("url", "href", "origin") and _WALL.search(v))
+            for k, v in fields
+        )
+        if tool == "extract" or not _SHARED_SESSION_ID or (result.isError and tool not in ("observe", "click")):
+            if fallback:
+                return fallback
+            if wall:
+                return {"ok": False, "needs_login": True, "message": LOGIN_MESSAGE}
+            return parsed if tool == "extract" and not result.isError else {
+                "ok": False, "message": "本机浏览器未能读取该页面"}
 
-        args = {"session_id": session_id}
+        args = {"session_id": _SHARED_SESSION_ID}
         if reviews and tool == "navigate":
             tool = "observe"
         elif tool in ("observe", "click"):
@@ -211,18 +236,75 @@ async def _read_page(session, url, reviews):
                 args["pixels"] = 1600
         else:
             tool = "extract"
-        result = await session.call_tool(tool, args)
-        parts = _decode(result)
 
 
-async def _collect(command, url, reviews):
+@asynccontextmanager
+async def _connect(command):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     params = StdioServerParameters(command=command, args=[], env={"PYTHONIOENCODING": "utf-8"})
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
-        await session.initialize()
-        return await _read_page(session, url, reviews)
+        await asyncio.wait_for(session.initialize(), 10)
+        yield session
+
+
+class _BrowserWorker:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.jobs = asyncio.Queue()
+        self.thread = threading.Thread(target=self._run, name="asklear-browser", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._serve())
+        finally:
+            self.loop.close()
+
+    def submit(self, command, url, reviews):
+        future = Future()
+        self.loop.call_soon_threadsafe(self.jobs.put_nowait, (future, command, url, reviews, False))
+        return future
+
+    async def _serve(self):
+        global _SHARED_SESSION_ID
+        # MCP 的进入和退出必须在同一个任务中，空闲时仍让事件循环处理管道。
+        pending = await self.jobs.get()
+        while pending is not None:
+            future, command, url, reviews, retried = pending
+            if future.done():
+                pending = await self.jobs.get()
+                continue
+            try:
+                async with _connect(command) as session:
+                    while pending is not None:
+                        future, _, url, reviews, retried = pending
+                        if not future.cancelled():
+                            result = await asyncio.wait_for(_read_page(session, url, reviews), 22)
+                            if not future.done():
+                                future.set_result(result)
+                        pending = None
+                        pending = await self.jobs.get()
+            except Exception:
+                _SHARED_SESSION_ID = None
+                if pending is None:
+                    pending = await self.jobs.get()
+                elif not retried:
+                    pending = (future, command, url, reviews, True)
+                elif not future.done():
+                    future.set_result({"ok": False, "message": "本机浏览器连接已断开，请检查插件"})
+                    pending = await self.jobs.get()
+
+
+async def _collect(command, url, reviews):
+    global _worker
+    with _SESSION_LOCK:
+        if _worker is None or not _worker.thread.is_alive():
+            _worker = _BrowserWorker()
+        future = _worker.submit(command, url, reviews)
+    return await asyncio.wrap_future(future)
 
 
 async def _fetch(url, reviews):
@@ -238,17 +320,7 @@ async def _fetch(url, reviews):
         if not command:
             return {"ok": False, "message": "未找到本机浏览器采集程序"}
 
-        # A dedicated loop also supports subprocess pipes on Windows selector-based servers.
-        def run():
-            # 每次采集在独立事件循环中运行，跨线程锁要覆盖导航到提取的全过程。
-            if not _SESSION_LOCK.acquire(timeout=25):
-                raise asyncio.TimeoutError
-            try:
-                return asyncio.run(asyncio.wait_for(_collect(command, url, reviews), timeout=22))
-            finally:
-                _SESSION_LOCK.release()
-
-        return await asyncio.to_thread(run)
+        return await asyncio.wait_for(_collect(command, url, reviews), timeout=50)
     except asyncio.TimeoutError:
         return {"ok": False, "message": "本机浏览器读取超时"}
     except Exception:

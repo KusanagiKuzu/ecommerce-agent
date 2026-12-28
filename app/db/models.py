@@ -27,6 +27,25 @@ class Base(DeclarativeBase):
     pass
 
 
+class WorkbenchItemCache(Base):
+    __tablename__ = "workbench_item_cache"
+    __table_args__ = (UniqueConstraint("platform", "product_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    platform: Mapped[str] = mapped_column(String(32), index=True)
+    product_id: Mapped[str] = mapped_column(String(128), index=True)
+    last_list_title: Mapped[str | None] = mapped_column(Text)
+    last_list_price: Mapped[float | None] = mapped_column(Float)
+    detail_json: Mapped[dict | None] = mapped_column(JSON)
+    detail_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    reviews_json: Mapped[dict | None] = mapped_column(JSON)
+    reviews_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    vision_image_url: Mapped[str | None] = mapped_column(Text)
+    vision_json: Mapped[dict | None] = mapped_column(JSON)
+    vision_updated_at: Mapped[datetime | None] = mapped_column(DateTime)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now)
+
+
 # ==================== 用户认证 ====================
 
 

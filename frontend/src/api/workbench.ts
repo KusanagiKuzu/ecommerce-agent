@@ -92,6 +92,10 @@ export interface PlaybookSchedule {
 }
 
 export interface RunPermissions {
+  paid_item_limit?: 1 | 2;
+  force_refresh?: boolean;
+  allow_paid_detail: boolean;
+  allow_paid_reviews: boolean;
   allow_live_mcp: boolean;
   allow_browser_detail: boolean;
   allow_vision: boolean;
@@ -121,6 +125,17 @@ export interface PlatformLogin {
   label: string;
   logged_in: boolean;
   login_url: string;
+}
+
+export interface BrowserProbe {
+  checked_at: string;
+  platforms: {
+    platform: string;
+    label: string;
+    status: "ok" | "needs_login" | "needs_verify" | "unavailable" | "offline";
+    message: string;
+  }[];
+  warnings: string[];
 }
 
 interface CaptureBrowserStatus {
@@ -172,9 +187,22 @@ export interface ComposeResponse {
   needs_approval: boolean;
 }
 
-export interface WorkbenchItem {
+export interface CacheMeta {
+  from_cache?: boolean;
+  cache_updated_at?: string | null;
+  cache_age_label?: string | null;
+  cache_invalidated_reason?: string | null;
+}
+
+export interface WorkbenchItem extends CacheMeta {
+  list_title?: string | null;
+  list_price?: number | null;
+  review_cache?: CacheMeta;
+  vision_cache?: CacheMeta;
   screenshot_url?: string;
   reviews?: string[];
+  review_source?: string;
+  review_credits?: number | null;
   vision?: Vision;
   pending_task?: string;
   detail_message?: string;
@@ -207,39 +235,48 @@ type RunEvent = RunStep
   | { type: "done"; playbook_id: string; outputs: Record<string, BlockOutput> }
   | { type: "error"; text: string };
 
+type RunRequest = RunPermissions & { playbook: Playbook; block_ids?: string[]; allow_concept_draft?: boolean };
+
 async function runStream(
-  payload: RunPermissions & { playbook: Playbook; block_ids?: string[]; allow_concept_draft?: boolean },
+  payload: RunRequest,
   onEvent: (event: RunEvent) => void,
+  signal?: AbortSignal,
 ) {
-  const token = getToken();
-  const response = await fetch("/api/workbench/run-stream", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json", Accept: "text/event-stream",
-      ...(token ? { Authorization: "Bearer " + token } : {}),
-    },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok || !response.body) throw new Error("暂时无法连接执行服务");
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "";
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      const lines = (buffer + (value ?? "")).split(/\r?\n/);
-      buffer = done ? "" : lines.pop() ?? "";
-      for (const line of lines) {
-        if (!line.startsWith("data:")) continue;
-        const event: RunEvent = JSON.parse(line.slice(5));
-        if (event.type === "error") throw new Error(event.text);
-        onEvent(event);
-        if (event.type === "done") return event.outputs;
+    const token = getToken();
+    const response = await fetch("/api/workbench/run-stream", {
+      signal,
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json", Accept: "text/event-stream",
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok || !response.body) throw new Error("暂时无法连接执行服务");
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        const lines = (buffer + (value ?? "")).split(/\r?\n/);
+        buffer = done ? "" : lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          const event: RunEvent = JSON.parse(line.slice(5));
+          if (event.type === "error") throw new Error(event.text);
+          onEvent(event);
+          if (event.type === "done") return event.outputs;
+        }
+        if (done) throw new Error("执行连接已中断");
       }
-      if (done) throw new Error("执行连接已中断");
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
-  } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+  } catch (error) {
+    if (signal?.aborted || (error instanceof Error && error.name === "AbortError")) return;
+    throw error;
   }
 }
 
@@ -280,6 +317,14 @@ export const workbenchApi = {
     window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   },
   runStream,
+  runPlaybook: (payload: RunRequest) =>
+    apiFetch<{ outputs: Record<string, BlockOutput>; playbook_id: string }>("/api/workbench/run", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  probeBrowserAccess: (platforms?: string[], force = false) =>
+    apiFetch<BrowserProbe>("/api/workbench/browser/probe", {
+      method: "POST", body: JSON.stringify({ platforms, force }),
+    }),
   captureBrowserStatus: () => apiFetch<CaptureBrowserStatus>("/api/workbench/browser/status"),
   openCaptureBrowser: (url?: string) =>
     apiFetch<CaptureBrowserStatus & { ok: boolean; message?: string }>(
@@ -301,15 +346,24 @@ export const workbenchApi = {
   deletePlaybook: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/workbench/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
-  visionAnalyze: (name: string, image_url: string, platform: string, price?: number | null) =>
-    apiFetch<{ status: "done" | "error"; data?: Vision; message?: string }>("/api/workbench/vision-analyze", {
-      method: "POST", body: JSON.stringify({ name, image_url, platform, price }),
+  visionAnalyze: (name: string, image_url: string, platform: string, price?: number | null, product_id = "", force_refresh = false) =>
+    apiFetch<CacheMeta & { status: "done" | "error"; data?: Vision; message?: string }>("/api/workbench/vision-analyze", {
+      method: "POST", body: JSON.stringify({ name, image_url, platform, price, product_id, force_refresh }),
     }),
 
-  itemDetail: ({ platform, product_id, url, name }: WorkbenchItem, pending_task?: string) =>
-    apiFetch<{ status: "done" | "error" | "pending"; needs_login?: boolean; pending_task?: string; data?: WorkbenchItem; message?: string }>("/api/workbench/item-detail", {
+  fetchItemReviews: (payload: { platform: string; product_id: string; title?: string; force_refresh?: boolean }) =>
+    apiFetch<CacheMeta & { status: "done" | "error"; reviews: string[]; credits_used: number | null; message: string }>(
+      "/api/workbench/item-reviews", { method: "POST", body: JSON.stringify(payload) },
+    ),
+
+  fetchItemDetail: (payload: {
+    platform: string; product_id?: string; url?: string | null; name?: string; pending_task?: string;
+    force_refresh?: boolean; list_title?: string | null; list_price?: number | null;
+    prefer_official?: boolean; browser_only?: boolean; include_reviews?: boolean;
+  }) =>
+    apiFetch<CacheMeta & { status: "done" | "error" | "pending"; needs_login?: boolean; pending_task?: string; data?: WorkbenchItem; message?: string }>("/api/workbench/item-detail", {
       method: "POST",
-      body: JSON.stringify({ platform, product_id, url, name, pending_task }),
+      body: JSON.stringify(payload),
     }),
 
   bootstrap: () => apiFetch<BootstrapResponse>("/api/workbench/bootstrap"),
@@ -320,7 +374,7 @@ export const workbenchApi = {
       body: JSON.stringify({ message, playbook }),
     }),
 
-  runBlock: (payload: {
+  runBlock: (payload: Partial<RunPermissions> & {
     block: PlaybookBlock;
     target: PlaybookTarget;
     allow_live_mcp: boolean;

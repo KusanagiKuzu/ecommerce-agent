@@ -26,11 +26,13 @@ import { clearAuth, getStoredUser } from "@/api/client";
 import {
   type ImportedStore,
   type RunPermissions,
+  type CacheMeta,
   type RunStep,
   type Vision,
   type WorkbenchItem,
   type BlockOutput,
   type BootstrapResponse,
+  type BrowserProbe,
   type CustomModuleDef,
   type CustomParamDef,
   type FeasibilityResult,
@@ -153,12 +155,12 @@ const visionLabels: Record<keyof Vision, string> = {
 interface ItemActions {
   busy: boolean;
   setBusy: (value: boolean) => void;
-  update: (item: WorkbenchItem, patch: Partial<WorkbenchItem>) => void;
+  update: (item: WorkbenchItem, patch: Partial<WorkbenchItem & { detail_note?: string }>) => void;
 }
 
 function ProductPreview({ item }: { item: WorkbenchItem }) {
   const [shot, setShot] = React.useState("");
-  const path = item.screenshot_url;
+  const path = item.detail_source === "官方详情接口" && item.image_url ? undefined : item.screenshot_url;
   React.useEffect(() => {
     setShot("");
     if (!path) return;
@@ -186,7 +188,65 @@ function ProductPreview({ item }: { item: WorkbenchItem }) {
   ) : null;
 }
 
-function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActions }) {
+function cacheMeta({ from_cache, cache_updated_at, cache_age_label, cache_invalidated_reason }: CacheMeta) {
+  return { from_cache, cache_updated_at, cache_age_label, cache_invalidated_reason };
+}
+
+function CacheNote({ meta, label = "" }: { meta?: CacheMeta; label?: string }) {
+  if (!meta?.from_cache && !meta?.cache_invalidated_reason) return null;
+  return <p className="border-l-2 border-[#0F5C43] pl-2 text-xs leading-[1.65] text-[#0F5C43]">
+    {meta.cache_invalidated_reason || (label + "本地缓存 · 更新于 " + meta.cache_age_label + " · 本次 0 积分")}
+  </p>;
+}
+
+function ReviewQuery({ item, actions }: { item: WorkbenchItem; actions: ItemActions }) {
+  const [readingReviews, setReadingReviews] = React.useState(false);
+  const [message, setMessage] = React.useState("");
+  const official = Boolean(item.review_source || item.reviews?.length);
+  if (!item.product_id || !["tmall", "taobao", "jd"].includes(item.platform)) return null;
+
+  async function fetchReviews(force = false) {
+    if (!item.product_id || actions.busy || readingReviews) return;
+    setReadingReviews(true);
+    actions.setBusy(true);
+    setMessage("");
+    try {
+      const result = await workbenchApi.fetchItemReviews({
+        platform: item.platform, product_id: item.product_id, title: item.name, force_refresh: force,
+      });
+      if (result.status === "done") {
+        actions.update(item, {
+          review_cache: cacheMeta(result), reviews: result.reviews, review_source: "KlearData 官方商品评论接口", review_credits: result.credits_used,
+        });
+      }
+      setMessage(result.from_cache ? "" : result.message + (result.credits_used == null ? "" : "，本次消耗 " + result.credits_used + " 积分"));
+    } catch {
+      setMessage("评论查询结果未确认，请先核对积分记录");
+    } finally {
+      setReadingReviews(false);
+      actions.setBusy(false);
+    }
+  }
+
+
+  return <div className="space-y-1 py-2 text-xs leading-[1.65]">
+    <CacheNote meta={item.review_cache} label="评论来自" />
+    <button type="button" disabled={actions.busy || readingReviews} onClick={() => fetchReviews(official)}
+      className="rounded border border-[#D5D2C9] bg-white px-3 py-2 text-[#161614] disabled:opacity-50">
+      {readingReviews ? "正在查询评论……" : official ? "强制刷新评论" : "拉取官方评论"}
+    </button>
+    <p>实时查询每款约 48 积分</p>
+    <p role="status">{message}</p>
+  </div>;
+}
+
+function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: string }; actions: ItemActions }) {
+  const [productLink, setProductLink] = React.useState("");
+  const supportsReviews = ["tmall", "taobao", "jd"].includes(item.platform);
+  const canFetchReviews = supportsReviews && !item.reviews?.length && !item.pending_task;
+
+  const detailCost = item.platform === "jd" ? "每款约 96 积分" : item.platform === "douyin"
+    ? "按接口实际用量扣积分" : "每款约 24 积分";
   const pending = item.pending_task;
   const [link, setLink] = React.useState("");
   const [analyzing, setAnalyzing] = React.useState(false);
@@ -207,8 +267,8 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
     setAnalyzing(true);
     setVisionError("");
     try {
-      const res = await workbenchApi.visionAnalyze(item.name, image || link.trim(), item.platform, price);
-      if (res.data) actions.update(item, { vision: res.data, vision_message: undefined });
+      const res = await workbenchApi.visionAnalyze(item.name, image || link.trim(), item.platform, price, item.product_id);
+      if (res.data) actions.update(item, { vision: res.data, vision_cache: cacheMeta(res), vision_message: undefined });
       else setVisionError(res.message || "暂未取得识图结果");
     } catch {
       setVisionError("识图失败，请稍后重试");
@@ -218,23 +278,44 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
     }
   }
 
-  async function refresh() {
-    if (loading) return;
+  async function refresh(fromLink = false, force = false) {
+    if (loading || actions.busy) return;
     actions.setBusy(true);
     setLoading(true);
     setMessage("");
     try {
-      const result = await workbenchApi.itemDetail(item, pending);
+      const result = await workbenchApi.fetchItemDetail({
+        platform: item.platform, product_id: item.product_id, name: item.name,
+        url: fromLink ? productLink.trim() : item.url, pending_task: pending,
+        force_refresh: force, list_title: item.list_title ?? item.name,
+        list_price: "list_price" in item ? item.list_price : item.detail_source ? null : item.price,
+        prefer_official: !fromLink, browser_only: fromLink, include_reviews: fromLink,
+      });
       if (result.status === "done" && result.data) {
-        const values = Object.entries(result.data).filter(([, value]) => value != null && value !== "");
-        actions.update(item, { ...Object.fromEntries(values), pending_task: undefined, needs_login: false, detail_message: undefined });
-        setMessage("已更新实时返回的字段，其余信息保留原值");
+        const values = Object.entries(result.data).filter(([key, value]) =>
+          value != null && value !== "" && !(fromLink && key === "url") && (key !== "reviews" || result.data?.reviews?.length));
+        actions.update(item, {
+          ...Object.fromEntries(values), ...cacheMeta(result),
+          list_title: item.list_title ?? item.name,
+          list_price: "list_price" in item ? item.list_price : item.detail_source ? null : item.price,
+          ...(fromLink && result.data.reviews?.length ? { review_source: undefined, review_cache: undefined } : {}),
+          pending_task: undefined, needs_login: false,
+          detail_message: undefined, detail_note: undefined,
+          ...(result.data.image_url && result.data.image_url !== image ? { vision: undefined, vision_cache: undefined, vision_message: undefined } : {}),
+        });
+        if (fromLink && result.data.reviews?.length) setProductLink("");
+        setMessage(fromLink
+          ? result.data.reviews?.length ? "已更新详情和买家评价" : "已更新详情，页面未显示可提取的买家评价"
+          : result.from_cache ? "" : "已更新实时返回的字段，其余信息保留原值");
       } else {
-        actions.update(item, { pending_task: result.pending_task, needs_login: result.needs_login, detail_message: result.message });
+        actions.update(item, {
+          pending_task: result.pending_task, needs_login: result.needs_login,
+          detail_message: result.message, detail_note: result.needs_login ? undefined : item.detail_note,
+        });
         setMessage(result.message || "暂未取到详情");
       }
     } catch {
-      setMessage("查询失败，请检查商品编号或稍后重试");
+      setMessage(fromLink ? "抓取失败，请检查链接是否对应当前商品" : "查询失败，请检查商品编号或稍后重试");
     } finally {
       setLoading(false);
       actions.setBusy(false);
@@ -252,9 +333,10 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
       </button>
       {open && (
         <div className="flex flex-wrap gap-3 bg-[#F8F7F4] p-3 text-xs leading-relaxed text-[#5C5B56]">
+          {item.detail_note && <p className="basis-full text-xs leading-[1.65] text-[#5C5B56]">{item.detail_note}</p>}
           <ProductPreview item={item} />
           <div className="min-w-0 flex-1 basis-40 space-y-1 break-words">
-            {item.detail_source === "本机浏览器" && <p className="text-[#0F5C43]">来自本机浏览器</p>}
+            {item.detail_source && <p className="text-[#0F5C43]">来自{item.detail_source}</p>}
             <p>价格 {priceText}</p>
             {item.sales_text && <p>{item.sales_text}</p>}
             <p>月销量 {monthly == null ? "暂无数据" : monthly.toLocaleString() + " 件"}</p>
@@ -263,16 +345,37 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
             <p>促销 {item.promo || "暂无数据"}</p>
             {url && <a href={url} target="_blank" rel="noopener noreferrer"
               className="inline-block text-[#0F5C43] underline">查看原商品链接</a>}
-            <button type="button" disabled={actions.busy || loading || (!item.product_id && !url)} onClick={refresh}
+            <button type="button" disabled={actions.busy || loading || (!item.product_id && !url)} onClick={() => refresh()}
               className="block rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">
-              {loading ? "正在查询……" : pending ? "继续查询" : item.needs_login ? "重跑单品详情" : "拉取单品实时详情"}
+              {loading ? "正在查询……" : pending ? "继续查询" : "拉取官方详情（含主图）"}
             </button>
-            <p role="status" className={item.needs_login ? "text-[#B83B2A]" : undefined}>{message || item.detail_message || (!item.product_id && !url ? "缺少商品编号和链接" : "联网查询可能消耗额度")}</p>
+            <CacheNote meta={item} />
+            {!pending && <div className="flex flex-wrap items-center gap-2 py-1">
+              <button type="button" disabled={actions.busy || loading || (!item.product_id && !url)}
+                onClick={() => refresh(false, true)} className="py-1 text-[#161614] underline disabled:opacity-50">
+                强制刷新
+              </button>
+              <span>实时更新可能消耗积分，{detailCost}</span>
+            </div>}
+            <ReviewQuery item={item} actions={actions} />
+            <p role="status" className={item.needs_login ? "text-[#B83B2A]" : undefined}>{message || (item.detail_message !== item.detail_note && item.detail_message) || (!item.product_id && !url ? "缺少商品编号和链接" : "")}</p>
           </div>
           <div className="basis-full space-y-2 border-t border-[#E6E4DD] pt-3">
+            {canFetchReviews && (
+              <div className="flex flex-wrap items-center gap-2 pb-2">
+                <input type="url" aria-label="粘贴完整商品链接抓取真实评论" placeholder="粘贴完整商品链接抓取真实评论"
+                  className="min-w-0 flex-1 basis-56 rounded border border-[#D5D2C9] bg-white px-2 py-2 text-[#161614]"
+                  value={productLink} maxLength={4096} disabled={loading} onChange={e => setProductLink(e.target.value)} />
+                <button type="button" disabled={actions.busy || loading || !productLink.trim()} onClick={() => refresh(true)}
+                  className="rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">
+                  本机采集评论与详情（0 积分）
+                </button>
+              </div>
+            )}
             {!!item.reviews?.length && <section className="space-y-1 break-words pb-2">
               <h4 className="font-medium text-[#161614]">买家评价摘录</h4>
-              {item.reviews.slice(0, 2).map((review, i) => <blockquote key={i}>{review}</blockquote>)}
+              {item.review_source && <p>来自官方评论接口，重跑「买家评价与痛点提取」即可引用。</p>}
+              {item.reviews.map((review, i) => <blockquote key={i}>{review}</blockquote>)}
             </section>}
             {!image && <input type="url" aria-label="商品图片链接" placeholder="粘贴商品图片链接"
               className="w-full rounded border border-[#E6E4DD] bg-white p-2"
@@ -281,6 +384,7 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
               className="rounded border border-[#D5D2C9] bg-white px-3 py-2 text-[#161614] disabled:opacity-50">
               {analyzing ? "正在识图……" : "识图分析"}
             </button>
+            <CacheNote meta={item.vision_cache} label="识图来自" />
             <p role="status">{visionError || item.vision_message || "自动识别商品主图的版型、工艺与配色"}</p>
             {item.vision && <dl className="space-y-2 rounded bg-white p-3">
               {(Object.keys(visionLabels) as (keyof Vision)[]).map(key => (
@@ -427,7 +531,7 @@ function OutputBody({ output, block, actions }: {
                 </div>
               </div>
             ) : (
-              <ProductRow key={(item.product_id || item.name) + "-" + i} item={item} actions={actions} />
+              <ProductRow key={item.platform + "-" + (item.product_id || item.name) + "-" + i} item={item} actions={actions} />
             ))
           ) : (
             <div className="text-xs text-[#8A8882]">
@@ -630,6 +734,17 @@ function OutputBody({ output, block, actions }: {
           <p className="text-[13px] leading-relaxed text-[#5C5B56]">
             {String(data.suggestion || "")}
           </p>
+          {Array.isArray(data.items) && (data.items as WorkbenchItem[]).map((item, i) => (
+            <section key={i} className="border-t border-[#E6E4DD] pt-2 text-[13px] leading-[1.65]">
+              <h4 className="font-medium">{item.name || "商品 " + (i + 1)}</h4>
+              <ReviewQuery item={item} actions={actions} />
+              <details>
+                <summary className="cursor-pointer">查看评价原文（{item.reviews?.length} 条）</summary>
+                {item.reviews?.map((text, index) => <blockquote key={index}>{text}</blockquote>)}
+              </details>
+              <p className="text-xs text-[#5C5B56]">刷新原文后，重跑评价模块更新摘要。</p>
+            </section>
+          ))}
         </div>
       )}
 
@@ -661,7 +776,7 @@ function OutputBody({ output, block, actions }: {
           {Object.entries(output.source_detail).map(([k, v]) => (
             <div key={k} className="flex justify-between gap-4">
               <span className="text-[#8A8882]">{k}</span>
-              <span className="min-w-0 break-words text-right">{String(v)}</span>
+              <span className="min-w-0 break-words text-right">{String(v).replace("KlearData ", "").replace("Chrome", "浏览器")}</span>
             </div>
           ))}
         </div>
@@ -688,6 +803,7 @@ function locateSlot(rail: HTMLElement, x: number, y: number): DropSlot | null {
     const bounds = zone.getBoundingClientRect();
     if (x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) continue;
     const stage = Number(zone.dataset.stage);
+    if (zone.hasAttribute("data-insert")) return { stage, index: 0 };
     const cells = Array.from(zone.querySelectorAll<HTMLElement>("[data-cell]"));
     const gap = cells.findIndex(cell => cell.dataset.cell === "gap");
     let nearest = 0;
@@ -723,6 +839,7 @@ function ordered(plan: Playbook): Playbook {
 }
 
 const localOnly: RunPermissions = {
+  allow_paid_detail: false, allow_paid_reviews: false,
   allow_live_mcp: false, allow_browser_detail: false, allow_browser_reviews: false, allow_vision: false,
 };
 
@@ -741,10 +858,26 @@ function highlight(node: HTMLElement | null) {
   node.animate?.([{ borderColor: "#B83B2A" }, { borderColor: "#D5D2C9" }], 1100);
 }
 
-const permissionLabels: Record<keyof RunPermissions, string> = {
-  allow_live_mcp: "授权外部联网实时抓取（KlearData 行情、热销商品与公开讨论）",
-  allow_browser_detail: "授权单页浏览器 0 积分遍历全部样本（抓价格、销量、截图与评价）",
-  allow_vision: "授权对抓取到的商品截图自动调用识图分析",
+type PermissionKey = Exclude<keyof RunPermissions, "paid_item_limit" | "force_refresh">;
+
+function costEstimate(platform: string | undefined, permissions: RunPermissions) {
+  const count = permissions.paid_item_limit ?? 2;
+  const detail = permissions.allow_paid_detail;
+  const reviews = permissions.allow_paid_reviews && platform !== "douyin" ? 48 : 0;
+  const known = ["tmall", "taobao", "jd"].includes(platform || "");
+  const price = reviews + (detail ? platform === "jd" ? 96 : 24 : 0);
+  if (platform === "douyin") return (detail ? "抖音详情按实际用量计费。" : "") + "抖音暂不支持官方评论。";
+  if (!known && detail) return "按所选数量，淘宝、天猫约 " + price * count +
+    " 积分，京东约 " + (reviews + 96) * count + " 积分。抖音详情按实际用量计费。";
+  return "预计最多查询 " + count + " 款，合计约 " + price * count + " 积分。";
+}
+
+const permissionLabels: Record<PermissionKey, string> = {
+  allow_live_mcp: "授权外部联网检索行情与热销商品列表（含公开讨论）",
+  allow_paid_detail: "官方实时详情，获取价格与高清主图（每款淘宝、天猫约 24 积分，京东约 96 积分，抖音按实际用量计费）",
+  allow_paid_reviews: "官方买家评论（每款约 48 积分）",
+  allow_vision: "授权自动识别商品主图",
+  allow_browser_detail: "备选：本机浏览器采集（0 积分，可能需要登录或验证）",
   allow_browser_reviews: "授权提取真实买家评价",
 };
 
@@ -754,6 +887,7 @@ interface PlanRun {
   steps: RunStep[];
   expanded: boolean;
   interrupted: boolean;
+  stopped?: boolean;
   // 以模块编号记录等待状态、当前工具文案和已完成的结果。
   progress: Record<string, BlockOutput>;
 }
@@ -862,23 +996,61 @@ export function WorkbenchPage() {
   const [browserAction, setBrowserAction] = React.useState("");
   const [browserMessage, setBrowserMessage] = React.useState("");
 
-  async function updateBrowser(loginUrl?: string) {
-    setBrowserAction(loginUrl || "refresh");
+  const [probe, setProbe] = React.useState<BrowserProbe>();
+  const [probeFailed, setProbeFailed] = React.useState(false);
+
+  function probeTargets(plan: Playbook) {
+    const sources = plan.blocks.filter(block => block.type === "product_list")
+      .map(block => String(block.params?.platform || plan.target.platform || "all"));
+    if (!sources.length) sources.push(plan.target.platform || "all");
+    if (sources.some(source => ["auto", "all"].includes(source))) return ["taobao", "jd"];
+    return [...new Set(sources.map(source => source === "tmall" ? "taobao" : source)
+      .filter(source => source === "taobao" || source === "jd"))];
+  }
+
+  async function refreshBrowserInfo() {
+    try {
+      const status = await workbenchApi.bootstrap();
+      setBoot(prev => prev && {
+        ...prev, platform_logins: status.platform_logins, capture_browser_ready: status.capture_browser_ready,
+        capture_browser_running: status.capture_browser_running,
+        browser_extension_connected: status.browser_extension_connected,
+        browser_connector_running: status.browser_connector_running,
+      });
+    } catch {
+      setBrowserMessage("本机浏览器记录暂时无法更新");
+    }
+  }
+
+  async function checkAccess(platforms?: string[], force = true) {
+    setBrowserAction("probe");
+    setBrowserMessage("");
+    setProbeFailed(false);
+    setProbe(undefined);
+    try {
+      const result = await workbenchApi.probeBrowserAccess(platforms, force);
+      setProbe(result);
+      if (!platforms) void refreshBrowserInfo();
+    } catch {
+      setProbeFailed(true);
+      setBrowserMessage("暂时无法实测登录状态，请稍后重试");
+    } finally {
+      setBrowserAction("");
+    }
+  }
+
+  async function updateBrowser(loginUrl: string) {
+    setBrowserAction(loginUrl);
     setBrowserMessage("");
     try {
-      const opened = loginUrl ? await workbenchApi.openCaptureBrowser(loginUrl) : null;
-      const result = opened ?? await workbenchApi.captureBrowserStatus();
+      const result = await workbenchApi.openCaptureBrowser(loginUrl);
       setBoot(prev => prev && { ...prev, capture_browser_running: result.browser_running,
         platform_logins: result.platform_logins,
         capture_browser_ready: result.playwright_available && result.chrome_found });
-      if (opened) {
-        setBrowserMessage(opened.ok ? "请在采集浏览器中完成登录或验证，再点「刷新状态」。"
-          : opened.message || "打开失败，请稍后重试");
-      } else {
-        setBrowserMessage("登录状态已刷新");
-      }
+      setBrowserMessage(result.ok ? "请完成登录或验证，再点「实测登录状态」。"
+        : result.message || "打开失败，请稍后重试");
     } catch {
-      setBrowserMessage(loginUrl ? "无法打开采集浏览器，请稍后重试" : "暂时无法刷新登录状态，请稍后重试");
+      setBrowserMessage("无法打开采集浏览器，请稍后重试");
     } finally {
       setBrowserAction("");
     }
@@ -889,7 +1061,8 @@ export function WorkbenchPage() {
   const [playbook, setPlaybook] = React.useState<Playbook | null>(null);
   const activePlan = React.useRef<Playbook | null>(null);
   const [runsByPlan, setRunsByPlan] = React.useState<Record<string, PlanRun>>({});
-  const { running: runningAll, steps, expanded, interrupted, progress } = runsByPlan[playbook?.id ?? ""] ?? idleRun;
+  const controllers = React.useRef(new Map<string, AbortController>());
+  const { running: runningAll, steps, expanded, interrupted, stopped, progress } = runsByPlan[playbook?.id ?? ""] ?? idleRun;
   const anyRunning = Object.values(runsByPlan).some(run => run.running);
   const outputs = { ...playbook?.last_outputs, ...progress };
 
@@ -903,6 +1076,7 @@ export function WorkbenchPage() {
   const [live, setLive] = React.useState(false);
 
   const [gate, setGate] = React.useState<Confirmation>();
+  const editingSettings = Boolean(gate && !playbook?.is_new);
   const [hint, setHint] = React.useState("");
   const [typing, setTyping] = React.useState<{ id: string; text: string }>();
   const confirmation = React.useRef<HTMLElement>(null);
@@ -917,7 +1091,7 @@ export function WorkbenchPage() {
     const node = messages.current;
     if (node) node.scrollTop = node.scrollHeight;
   }, [playbook?.id, chat.length, typing, hint, steps.length, runningAll, Boolean(gate)]);
-  const awaitingConfirmation = Boolean(gate);
+  const awaitingConfirmation = Boolean(gate && !editingSettings);
   React.useLayoutEffect(() => {
     if (awaitingConfirmation) highlight(confirmation.current);
   }, [awaitingConfirmation]);
@@ -987,7 +1161,8 @@ export function WorkbenchPage() {
   const [saving, setSaving] = React.useState(false);
   const [notice, setNotice] = React.useState("");
   const switchingBlocked = itemBusy || saving || !!gate || composing;
-  const busy = switchingBlocked || runningAll;
+  const executing = runningAll || Object.values(outputs).some(output => output?.status === "running");
+  const busy = switchingBlocked || executing;
   const saves = React.useRef(Promise.resolve());
   const remember = React.useCallback((plan: Playbook) => {
     setBoot(prev => prev && { ...prev,
@@ -1040,6 +1215,47 @@ export function WorkbenchPage() {
     return () => window.removeEventListener("beforeunload", warnIfUnsaved);
   }, [itemBusy, anyRunning, composing]);
 
+  type Snapshot = Pick<Playbook, "blocks" | "target" | "name">;
+  const undoStacks = React.useRef(new Map<string, Snapshot[]>());
+
+  function retainedOutputs(current: Playbook, blocks: PlaybookBlock[]) {
+    return Object.fromEntries(blocks.flatMap(block => {
+      const old = current.blocks.find(b => b.id === block.id);
+      const output = current.last_outputs?.[block.id];
+      return output && old && old.params === block.params ? [[block.id, output] as const] : [];
+    }));
+  }
+
+  function recordEdit(previous: Playbook, next: Playbook) {
+    const { blocks, target, name } = previous;
+    if (blocks === next.blocks && target === next.target && name === next.name) return;
+    const stack = undoStacks.current.get(next.id) ?? [];
+    stack.push({ blocks, target, name });
+    if (stack.length > 30) stack.shift();
+    undoStacks.current.set(next.id, stack);
+  }
+
+  React.useEffect(() => {
+    function undo(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey ||
+          event.key.toLowerCase() !== "z" || event.isComposing || event.defaultPrevented) return;
+      const focus = document.activeElement;
+      if (focus?.closest("input, textarea, select") || (focus instanceof HTMLElement && focus.isContentEditable)) return;
+      const current = activePlan.current;
+      if (!current || itemBusy || saving || composing || runningAll || drag) return;
+      event.preventDefault();
+      const previous = undoStacks.current.get(current.id)?.pop();
+      if (!previous) return;
+      setGate(undefined);
+      setPendingLiveConfirm(previous.blocks.some(block => block.needs_approval));
+      updateRun(current.id, () => idleRun);
+      const last_outputs = current.target === previous.target ? retainedOutputs(current, previous.blocks) : {};
+      queueSave({ ...current, ...previous, last_outputs });
+    }
+    window.addEventListener("keydown", undo);
+    return () => window.removeEventListener("keydown", undo);
+  });
+
   function persistPlaybook(next: Playbook) {
     if (busy || !playbook) return;
     const plan = ordered(next);
@@ -1047,25 +1263,17 @@ export function WorkbenchPage() {
     if (next.target.keyword !== playbook.target.keyword || next.target.platform !== playbook.target.platform ||
         next.target.metric !== playbook.target.metric) plan.last_outputs = {};
     else if (next.blocks !== playbook.blocks) {
-      plan.last_outputs = Object.fromEntries(next.blocks.flatMap(block => {
-        const old = playbook.blocks.find(b => b.id === block.id);
-        const output = next.last_outputs?.[block.id];
-        return output && old?.params === block.params ? [[block.id, output] as const] : [];
-      }));
+      plan.last_outputs = retainedOutputs(playbook, next.blocks);
     }
+    recordEdit(playbook, { ...next, id: plan.id });
     queueSave(plan);
-  }
-
-  function finishBlock(id: string, result: BlockOutput) {
-    const plan = activePlan.current;
-    if (!plan) return;
-    queueSave({ ...plan, last_outputs: { ...plan.last_outputs, [id]: result } });
   }
 
   function pickUp(e: React.PointerEvent<HTMLButtonElement>, block: PlaybookBlock) {
     const card = e.currentTarget.closest("article");
     if (!card || !rail.current || busy || drag || !e.isPrimary || e.button !== 0) return;
     e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
     rail.current.setPointerCapture(e.pointerId);
     const box = card.getBoundingClientRect();
     point.current = { x: e.clientX, y: e.clientY };
@@ -1128,6 +1336,22 @@ export function WorkbenchPage() {
     };
   }, [pointer]);
 
+  function insertionZone(before: number) {
+    if (!drag) return null;
+    // 半级仅用于拖拽排序，保存前由 compactStages 连续编号。
+    const stage = before - 0.5;
+    const active = drag.slot?.stage === stage;
+    const line = active ? "flex-1 border-t border-[#0F5C43]" : "flex-1 border-t border-dashed border-[#0F5C43]";
+    return (
+      <div data-insert="" data-stage={stage} aria-hidden="true"
+        className={"-mx-2 flex h-8 items-center gap-3 px-2 text-xs text-[#0F5C43]" + (active ? " bg-[#EBF4F0]" : "")}>
+        <span className={line} />
+        松手插入为新阶段
+        <span className={line} />
+      </div>
+    );
+  }
+
   function drop(e: React.PointerEvent<HTMLDivElement>) {
     if (!drag || drag.pointer !== e.pointerId || !playbook) return;
     setDrag(null);
@@ -1135,7 +1359,9 @@ export function WorkbenchPage() {
     if (!slot || busy || !playbook.blocks.includes(drag.block)) return;
     const blocks = playbook.blocks.filter(b => b !== drag.block);
     const index = blocks.filter(b => b.stage < slot.stage).length + slot.index;
-    if (slot.stage === drag.block.stage && playbook.blocks.indexOf(drag.block) === index) return;
+    const samePosition = playbook.blocks.indexOf(drag.block) === index;
+    if (samePosition && (slot.stage === drag.block.stage ||
+        (!Number.isInteger(slot.stage) && !blocks.some(b => b.stage === drag.block.stage)))) return;
     blocks.splice(index, 0, { ...drag.block, stage: slot.stage });
     persistPlaybook({ ...playbook, blocks });
   }
@@ -1166,13 +1392,14 @@ export function WorkbenchPage() {
       const { questions } = await workbenchApi.clarify(plan);
       const terms = [...new Set(questions.flatMap(q => q.options.flatMap(o => o.sub_keywords ?? [])))];
       const focuses = questions[1]?.options.map(o => o.label) ?? [];
-      const connected = Boolean(boot?.capture_browser_ready || boot?.browser_extension_connected);
       const online = Boolean(boot?.mcp_connected);
       setNotice("请在确认卡片中核对采集权限，或选择仅用本地数据运行。");
-      setGate({ terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "", permissions: {
-        allow_live_mcp: online, allow_browser_detail: connected, allow_browser_reviews: connected,
-        allow_vision: connected && plan.blocks.some(b => b.type === "product_design"),
-      } });
+      setProbe(undefined);
+      setProbeFailed(false);
+      setBrowserMessage("");
+      setGate({ terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "",
+        permissions: { ...localOnly, allow_live_mcp: online },
+      });
     } catch {
       setNotice("暂时无法获取细分词，请点击运行方案重试");
     } finally {
@@ -1182,12 +1409,13 @@ export function WorkbenchPage() {
   }
 
   async function runAllBlocks(online: boolean, retry?: PlaybookBlock, single = false, concept = false, mode?: "local" | "confirmed") {
-    if (gate) {
+    if (editingSettings) setGate(undefined);
+    else if (gate) {
       setNotice("请先确认采集权限，或选择仅用本地数据运行。");
       highlight(confirmation.current);
       return;
     }
-    if (!playbook || busy) return;
+    if (!playbook || (busy && !editingSettings)) return;
     if (missingKeyword(playbook)) return;
     if (isWholeStore(playbook)) {
       const plan = { ...playbook, is_new: false, permissions: localOnly };
@@ -1199,7 +1427,7 @@ export function WorkbenchPage() {
       highlight(liveConfirmation.current);
       return;
     }
-    const permissions = concept || mode === "local" ? localOnly : { ...localOnly, ...playbook.permissions, allow_live_mcp: online };
+    const permissions = concept || mode === "local" ? localOnly : { ...localOnly, ...playbook.permissions, allow_live_mcp: online, force_refresh: false };
     const blocks = retry ? playbook.blocks.filter(b => {
       if (b.id === retry.id) return true;
       if (single) return false;
@@ -1224,24 +1452,41 @@ export function WorkbenchPage() {
       return;
     }
     const custom = [...new Set([...gate.custom, ...words.filter(word => !gate.terms.includes(word))])];
-    setGate({ ...gate, custom, selected, draft: "", warning: undefined });
+    updateGate({ ...gate, custom, selected, draft: "", warning: undefined });
+  }
+
+  function configuredTarget(playbook: Playbook, gate: Confirmation, permissions: RunPermissions) {
+    const sampleLimit = gate.selected.length ? 10 : Math.min(10, Math.max(1, ...playbook.blocks.filter(b => b.type === "product_list")
+      .map(b => Number(b.params?.top_k || b.params?.limit) || 10)));
+    return { ...playbook.target,
+      sub_keywords: gate.selected,
+      preferences: editingSettings ? playbook.target.preferences : gate.focus ? [gate.focus] : [],
+      auto_enrich_top: permissions.allow_browser_detail ? sampleLimit : permissions.allow_vision ? 2 : 0,
+    };
+  }
+
+  function updateGate(next: Confirmation) {
+    setGate(next);
+    if (!editingSettings || !playbook || !gate) return;
+    if (next.selected === gate.selected && next.permissions === gate.permissions) return;
+    const permissions = { ...next.permissions, allow_browser_reviews: next.permissions.allow_browser_detail };
+    setLive(permissions.allow_live_mcp);
+    queueSave({ ...playbook, permissions, target: configuredTarget(playbook, next, permissions) });
   }
 
   async function confirmRun(local: boolean) {
     if (!gate || !playbook || saving) return;
     const permissions = local ? localOnly : { ...gate.permissions, allow_browser_reviews: gate.permissions.allow_browser_detail };
-    const sampleLimit = gate.selected.length ? 10 : Math.min(10, Math.max(1, ...playbook.blocks.filter(b => b.type === "product_list")
-      .map(b => Number(b.params?.top_k || b.params?.limit) || 10)));
-    const target: Playbook["target"] = { ...playbook.target,
-      sub_keywords: gate.selected,
-      preferences: gate.focus ? [gate.focus] : [],
-      auto_enrich_top: permissions.allow_browser_detail ? sampleLimit : permissions.allow_vision ? 2 : 0,
-    };
+    const target = configuredTarget(playbook, gate, permissions);
     const name = playbook.name === "新方案" ? (target.keyword?.trim() || target.sku || "商品") + "选品方案" : playbook.name;
     setSaving(true);
     try {
       await saves.current;
-      const saved = await workbenchApi.savePlaybook({ ...playbook, name, target, permissions, is_new: false });
+      const saved = await workbenchApi.savePlaybook({
+        ...playbook, name, target, is_new: false,
+        permissions,
+      });
+      recordEdit(playbook, saved);
       remember(saved);
       activate(saved);
       failedPlans.current.delete(saved.id);
@@ -1258,6 +1503,10 @@ export function WorkbenchPage() {
 
   async function executePlan(plan: Playbook, permissions: RunPermissions, blocks: PlaybookBlock[], concept = false, retryId?: string) {
     const id = plan.id;
+    if (controllers.current.has(id)) return;
+    const controller = new AbortController();
+    controllers.current.set(id, controller);
+    const { signal } = controller;
     updateRun(id, () => ({
       ...idleRun, running: true, expanded: true, retryId,
       progress: Object.fromEntries(blocks.map(b => [b.id, { status: "waiting" } as BlockOutput])),
@@ -1265,12 +1514,30 @@ export function WorkbenchPage() {
     setPendingLiveConfirm(false);
     setNotice("");
     const completed: Record<string, BlockOutput> = {};
+    signal.addEventListener("abort", () => {
+      controllers.current.delete(id);
+      const last_outputs = { ...plan.last_outputs, ...completed };
+      // 未完成的重跑不能把上一次的结果当成本次输出。缺省输出按空闲显示。
+      for (const block of blocks) {
+        if (!completed[block.id]) delete last_outputs[block.id];
+      }
+      const partial = { ...plan, last_outputs };
+      if (activePlan.current?.id === id) activate(partial);
+      remember(partial);
+      writeSnapshot(partial);
+      updateRun(id, run => ({
+        ...idleRun, stopped: true, expanded: true,
+        steps: [...run.steps, { type: "thinking", stage: run.steps.at(-1)?.stage ?? 1,
+          text: "已手动停止运行，保留已完成模块的结果" }],
+      }));
+    }, { once: true });
     try {
       await saves.current;
+      if (signal.aborted) return;
       const results = await workbenchApi.runStream({
         playbook: plan, ...permissions, block_ids: blocks.map(b => b.id), allow_concept_draft: concept,
       }, event => {
-        if (event.type === "done" || event.type === "error") return;
+        if (signal.aborted || event.type === "done" || event.type === "error") return;
         if (event.type === "block_done") {
           completed[event.block_id] = event.output;
           updateRun(id, run => ({ ...run, progress: { ...run.progress, [event.block_id]: event.output } }));
@@ -1283,7 +1550,12 @@ export function WorkbenchPage() {
             ...run.progress, [event.block_id]: { status: "running", message: event.text },
           },
         }));
-      });
+      }, signal);
+      if (signal.aborted) return;
+      if (!results) {
+        controller.abort();
+        return;
+      }
       // 服务端在发送完成事件之前已保存结果。后台完成时只更新对应方案。
       const updated = { ...plan, last_outputs: results };
       if (activePlan.current?.id === id) activate(updated);
@@ -1292,12 +1564,15 @@ export function WorkbenchPage() {
       setUnsaved(prev => prev.filter(p => p.id !== id));
       updateRun(id, run => ({ ...run, running: false, expanded: false, progress: {} }));
     } catch {
+      if (signal.aborted) return;
       const partial = { ...plan, last_outputs: { ...plan.last_outputs, ...completed } };
       if (activePlan.current?.id === id) activate(partial);
       remember(partial);
       failedPlans.current.add(id);
       setUnsaved(prev => [...prev.filter(p => p.id !== id), partial]);
       updateRun(id, run => ({ ...run, running: false, interrupted: true, progress: {} }));
+    } finally {
+      if (controllers.current.get(id) === controller) controllers.current.delete(id);
     }
   }
 
@@ -1327,6 +1602,7 @@ export function WorkbenchPage() {
     try {
       await saves.current;
       await workbenchApi.deletePlaybook(plan.id);
+      undoStacks.current.delete(plan.id);
       setBoot(prev => prev && { ...prev, saved_playbooks: prev.saved_playbooks.filter(p => p.id !== plan.id) });
       setRunsByPlan(prev => { const next = { ...prev }; delete next[plan.id]; return next; });
       failedPlans.current.delete(plan.id);
@@ -1384,6 +1660,7 @@ export function WorkbenchPage() {
       if (next.id !== playbook.id) {
         queueSave({ ...playbook, chat_history: next.chat_history });
       }
+      recordEdit(playbook, next);
       await showReply(next);
       if (next.is_new) await prepareGate(next);
       else setPendingLiveConfirm(res.needs_approval);
@@ -1515,7 +1792,138 @@ export function WorkbenchPage() {
     );
   }
 
+  const targets = probeTargets(playbook);
+  const markets = new Set(playbook.blocks.filter(b => b.type === "product_list")
+    .map(b => String(b.params?.platform || playbook.target.platform || "all")));
+  const estimatePlatform = markets.size > 1 ? "all" : [...markets][0] || playbook.target.platform;
+  const checks = probe?.platforms.filter(row => targets.includes(row.platform)) ?? [];
+  const hasWarning = gate?.permissions.allow_browser_detail && targets.length > 0 &&
+    (probeFailed || checks.some(row => row.status !== "ok"));
   const canCollect = boot.capture_browser_ready || boot.mcp_connected || boot.browser_extension_connected;
+  const paid = playbook.permissions?.allow_paid_detail || playbook.permissions?.allow_paid_reviews;
+  const panelTitle = editingSettings ? "方案设置" : "新方案确认与权限设置";
+  const panel = gate && <section ref={confirmation} tabIndex={-1} aria-label={panelTitle}
+    className="space-y-3 rounded-lg border border-[#E6E4DD] bg-white p-4 text-[13px] leading-[1.65]">
+    <h2 className="font-semibold leading-[1.35]">{panelTitle}</h2>
+    <fieldset disabled={saving} className="space-y-1">
+      <legend className="font-medium">细分词范围</legend>
+      <p className="text-xs leading-[1.65] text-[#5C5B56]">未选细分词时只查主词「{playbook.target.keyword || playbook.target.sku}」。联网时会额外消耗采集额度。</p>
+      {[...gate.terms, ...gate.custom].map(term => (
+        <div key={term} className="flex items-center gap-2">
+          <label className="flex min-w-0 items-center gap-2">
+            <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
+              disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
+              onChange={e => updateGate({ ...gate, warning: undefined, selected: e.target.checked
+                ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
+            <span className="min-w-0 break-words">{term}</span>
+          </label>
+          {gate.custom.includes(term) && (
+            <button type="button" aria-label={"删除细分词" + term}
+              className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
+              onClick={() => updateGate({ ...gate, warning: undefined,
+                custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
+              删除
+            </button>
+          )}
+        </div>
+      ))}
+      <div className="flex items-center gap-2 pt-2">
+        <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
+          className="min-w-0 flex-1 rounded border border-[#E6E4DD] px-2 py-1 focus:border-[#D5D2C9]"
+          value={gate.draft} onChange={e => updateGate({ ...gate, draft: e.target.value, warning: undefined })}
+          onKeyDown={e => {
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              addKeywords();
+            }
+          }} />
+        <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
+          className="rounded border border-[#D5D2C9] px-3 py-1 disabled:opacity-50">添加</button>
+      </div>
+      <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
+      {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
+    </fieldset>
+    {gate.focuses.length > 0 && <label className="block">分析重点
+      <select disabled={saving} value={gate.focus} className="ml-2 max-w-full rounded border border-[#E6E4DD] p-1"
+        onChange={e => updateGate({ ...gate, focus: e.target.value })}>
+        {gate.focuses.map(f => <option key={f}>{f}</option>)}
+      </select>
+    </label>}
+    <fieldset disabled={saving} className="space-y-2">
+      <legend className="font-medium">权限确认清单</legend>
+      {(Object.keys(permissionLabels) as PermissionKey[]).filter(key => key !== "allow_browser_reviews").map(key => (
+        <label key={key} className="flex items-start gap-2">
+          <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key]}
+            onChange={e => {
+              updateGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } });
+              if (!editingSettings && key === "allow_browser_detail" && e.target.checked && targets.length && !browserAction)
+                void checkAccess(targets, false);
+            }} />
+          {permissionLabels[key]}
+        </label>
+      ))}
+      <p className="text-xs leading-[1.65] text-[#5C5B56]">
+        官方详情和评论按方案保存，重跑时也可能扣费。勾选官方详情后优先使用官方接口。
+        识图会把主图或本机采集的截图发给模型，可能消耗额度。
+      </p>
+      {(editingSettings || gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && (
+        <div className="space-y-2 border-y border-[#E6E4DD] py-3">
+          <div className="flex flex-wrap items-center gap-2">
+            核心单品数
+            {([1, 2] as const).map(n => (
+              <button type="button" key={n} aria-pressed={(gate.permissions.paid_item_limit ?? 2) === n}
+                onClick={() => updateGate({ ...gate, permissions: { ...gate.permissions, paid_item_limit: n } })}
+                className="rounded border border-[#D5D2C9] px-3 py-1 aria-pressed:bg-[#161614] aria-pressed:text-white">
+                {n} 款
+              </button>
+            ))}
+          </div>
+          <p className="text-xs leading-[1.65] text-[#5C5B56]">
+            {(gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && costEstimate(estimatePlatform, gate.permissions)}
+            命中本地缓存不扣积分。估算仅含所选详情与评论，列表检索和识图另计。
+          </p>
+        </div>
+      )}
+      {gate.permissions.allow_browser_detail && !boot.capture_browser_ready && <p className="text-xs text-[#5C5B56]">
+        {boot.browser_extension_connected ? "插件仅支持读取详情与评价，识图使用主图" : "请先在数据源与设置中检查采集浏览器"}
+      </p>}
+    </fieldset>
+    {!editingSettings && gate.permissions.allow_browser_detail && (
+      <div className="space-y-2 border-t border-[#E6E4DD] pt-3 text-xs leading-[1.65]">
+        {targets.length ? <>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" disabled={saving || Boolean(browserAction)}
+              onClick={() => void checkAccess(targets)}
+              className="rounded border border-[#D5D2C9] px-2 py-1 hover:bg-[#F2F0EB] disabled:opacity-50">
+              {browserAction === "probe" ? "正在实测……" : "实测登录状态"}
+            </button>
+            <span className="text-[#5C5B56]">每个平台只读一件样例商品，消耗 0 积分</span>
+          </div>
+          <div role="status">
+            {checks.map(row => <p key={row.platform} className={row.status === "ok" ? "text-[#0F5C43]" : "text-[#B83B2A]"}>
+              {row.label}：{row.message}
+            </p>)}
+            {browserMessage && <p>{browserMessage}</p>}
+          </div>
+          {checks.some(row => row.platform === "taobao" && ["needs_login", "needs_verify"].includes(row.status)) &&
+            <button type="button" disabled={saving || Boolean(browserAction)}
+              onClick={() => void updateBrowser("https://www.taobao.com")}
+              className="rounded border border-[#D5D2C9] px-2 py-1 hover:bg-[#F2F0EB]">打开淘宝登录窗</button>}
+          {hasWarning && <p className="text-[#B83B2A]">继续运行可能缺少部分商品详情和评价。</p>}
+        </> : <p>当前平台暂不支持实测登录状态。</p>}
+      </div>
+    )}
+    {editingSettings ? <p role="status" className="text-xs text-[#5C5B56]">
+      {writing === playbook.id ? "正在保存……" : unsaved.some(p => p.id === playbook.id) ? <>保存失败
+        <button type="button" className="ml-2 underline" onClick={() => retrySave(playbook.id)}>重试保存</button>
+      </> : "修改后自动保存，下次运行生效"}
+    </p> : <div className="flex flex-wrap items-center gap-3">
+      <button disabled={saving || Boolean(gate.permissions.allow_browser_detail && browserAction)} onClick={() => confirmRun(false)}
+        className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存并启动……" : hasWarning ? "仍继续运行" : "确认权限并开始运行"}</button>
+      <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据运行</button>
+      <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
+    </div>}
+  </section>;
   const customPlans = boot.saved_playbooks.filter(p => !boot.presets.some(preset => preset.id === p.id));
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
@@ -1552,12 +1960,7 @@ export function WorkbenchPage() {
           type="button"
           onClick={() => {
             setDrawerOpen(true);
-            void workbenchApi.bootstrap().then(status => setBoot(prev => prev && {
-              ...prev, platform_logins: status.platform_logins, capture_browser_ready: status.capture_browser_ready,
-              capture_browser_running: status.capture_browser_running,
-              browser_extension_connected: status.browser_extension_connected,
-              browser_connector_running: status.browser_connector_running,
-            })).catch(() => setBrowserMessage("暂时无法刷新浏览器状态"));
+            void refreshBrowserInfo();
           }}
           className="text-xs px-2.5 py-1.5 rounded-md text-[#5C5B56] hover:text-[#161614] hover:bg-[#F2F0EB] cursor-pointer transition-colors flex items-center gap-1.5 shrink-0"
         >
@@ -1617,7 +2020,7 @@ export function WorkbenchPage() {
               <section className="rounded-lg border border-[#E6E4DD] bg-white p-3 text-[13px] leading-[1.65]">
                 <button disabled={runningAll} aria-expanded={expanded} className="text-left font-medium"
                   onClick={() => updateRun(playbook.id, run => ({ ...run, expanded: !run.expanded }))}>
-                  {runningAll ? "执行过程" : (interrupted ? "执行中断" : "已完成 " + steps.length + " 步分析与工具调用") +
+                  {runningAll ? "执行过程" : (stopped ? "已停止" : interrupted ? "执行中断" : "已完成 " + steps.length + " 步分析与工具调用") +
                     (expanded ? "　收起过程" : "　展开查看过程")}
                 </button>
                 {expanded && <ol className="ml-1 mt-2 space-y-2 border-l border-[#E6E4DD] pl-3 text-[#5C5B56]">
@@ -1629,74 +2032,7 @@ export function WorkbenchPage() {
                 </ol>}
               </section>
             )}
-            {gate && <section ref={confirmation} tabIndex={-1} aria-label="新方案确认与权限设置"
-              className="space-y-3 rounded-lg border border-[#E6E4DD] bg-white p-4 text-[13px] leading-[1.65]">
-              <h2 className="font-semibold leading-[1.35]">新方案确认与权限设置</h2>
-              <fieldset disabled={saving} className="space-y-1">
-                <legend className="font-medium">细分词范围</legend>
-                <p className="text-xs leading-[1.65] text-[#5C5B56]">默认只查主词「{playbook.target.keyword || playbook.target.sku}」。可多选推荐词，联网时会额外消耗采集额度。</p>
-                {[...gate.terms, ...gate.custom].map(term => (
-                  <div key={term} className="flex items-center gap-2">
-                    <label className="flex min-w-0 items-center gap-2">
-                      <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
-                        disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
-                        onChange={e => setGate({ ...gate, warning: undefined, selected: e.target.checked
-                          ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
-                      <span className="min-w-0 break-words">{term}</span>
-                    </label>
-                    {gate.custom.includes(term) && (
-                      <button type="button" aria-label={"删除细分词" + term}
-                        className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
-                        onClick={() => setGate({ ...gate, warning: undefined,
-                          custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
-                        删除
-                      </button>
-                    )}
-                  </div>
-                ))}
-                <div className="flex items-center gap-2 pt-2">
-                  <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
-                    className="min-w-0 flex-1 rounded border border-[#E6E4DD] px-2 py-1 focus:border-[#D5D2C9]"
-                    value={gate.draft} onChange={e => setGate({ ...gate, draft: e.target.value, warning: undefined })}
-                    onKeyDown={e => {
-                      if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                        e.preventDefault();
-                        addKeywords();
-                      }
-                    }} />
-                  <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
-                    className="rounded border border-[#D5D2C9] px-3 py-1 disabled:opacity-50">添加</button>
-                </div>
-                <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
-                {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
-              </fieldset>
-              {gate.focuses.length > 0 && <label className="block">分析重点
-                <select disabled={saving} value={gate.focus} className="ml-2 max-w-full rounded border border-[#E6E4DD] p-1"
-                  onChange={e => setGate({ ...gate, focus: e.target.value })}>
-                  {gate.focuses.map(f => <option key={f}>{f}</option>)}
-                </select>
-              </label>}
-              <fieldset disabled={saving} className="space-y-2">
-                <legend className="font-medium">权限确认清单</legend>
-                {(Object.keys(permissionLabels) as (keyof RunPermissions)[]).filter(key => key !== "allow_browser_reviews").map(key => (
-                  <label key={key} className="flex items-start gap-2">
-                    <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key]}
-                      onChange={e => setGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } })} />
-                    {permissionLabels[key]}
-                  </label>
-                ))}
-                <p className="text-xs text-[#5C5B56]">最多遍历 10 款。识图会将首屏截图或主图发给模型。未读到评价时，还会发送评价区截图，可能消耗额度。</p>
-                {!boot.capture_browser_ready && <p className="text-xs text-[#5C5B56]">
-                  {boot.browser_extension_connected ? "插件仅支持读取详情与评价，识图使用主图" : "请先在数据源与设置中检查采集浏览器"}
-                </p>}
-              </fieldset>
-              <div className="flex flex-wrap items-center gap-3">
-                <button disabled={saving} onClick={() => confirmRun(false)}
-                  className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存并启动……" : "确认权限并开始运行"}</button>
-                <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据运行</button>
-                <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
-              </div>
-            </section>}
+            {!editingSettings && panel}
             {pendingLiveConfirm && !isWholeStore(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
               <div ref={liveConfirmation} tabIndex={-1} className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
                 <div>
@@ -1925,20 +2261,35 @@ export function WorkbenchPage() {
                   外部行情联网抓取
                 </label>
                 {!canCollect && !isWholeStore(playbook) && <span className="text-xs text-[#5C5B56]">请先检查采集浏览器或配置外部数据源</span>}
-                <button
-                  type="button"
-                  disabled={busy && !gate}
-                  onClick={() => runAllBlocks(live)}
-                  className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5"
-                >
-                  <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  {(saving && (gate || hint)) || (runningAll && !steps.length) ? "正在启动……" : gate ? "查看权限确认" : runningAll ? "运行中……" : Object.keys(outputs).length ? "重跑方案" : "运行方案"}
-                </button>
+                {!playbook.is_new && !isWholeStore(playbook) && (
+                  <button type="button" aria-expanded={editingSettings} disabled={busy && !editingSettings}
+                    className="rounded-md border border-[#D5D2C9] px-3 py-2 text-xs hover:bg-[#F2F0EB] disabled:opacity-50"
+                    onClick={() => {
+                      if (editingSettings) return setGate(undefined);
+                      const selected = playbook.target.sub_keywords ?? [];
+                      setGate({ terms: [], custom: selected, selected, draft: "", focus: "", focuses: [],
+                        permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false } });
+                    }}>方案设置</button>
+                )}
+                {runningAll ? (
+                  <button type="button" onClick={() => controllers.current.get(playbook.id)?.abort()}
+                    className="rounded-md border border-[#161614] bg-white px-4 py-2 text-xs font-medium text-[#161614] transition-colors hover:bg-[#F2F0EB]">
+                    停止运行
+                  </button>
+                ) : (
+                  <button type="button" disabled={busy && !gate} onClick={() => runAllBlocks(live)}
+                    className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5">
+                    <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    {saving && (gate || hint) ? "正在启动……" : awaitingConfirmation ? "查看权限确认" : Object.keys(outputs).length ? "重跑方案" : "运行方案"}
+                  </button>
+                )}
               </div>
             </div>
 
-            {Boolean(playbook.target.auto_enrich_top) && <p className="mb-3 text-xs text-[#5C5B56]">
-              按已确认权限处理最多 {playbook.permissions?.allow_browser_detail ? 10 : playbook.target.auto_enrich_top} 款商品，识图可能消耗额度
+            {editingSettings && <div className="mb-3">{panel}</div>}
+            {!editingSettings && (paid || Boolean(playbook.target.auto_enrich_top)) && <p className="mb-3 text-xs text-[#5C5B56]">
+              {paid && playbook.permissions ? "已开启官方查询，" + costEstimate(estimatePlatform, playbook.permissions)
+                : "按已确认权限处理最多 " + playbook.target.auto_enrich_top + " 款商品，识图可能消耗额度"}
               <button disabled={busy} className="ml-2 underline" onClick={() =>
                 persistPlaybook({ ...playbook, target: { ...playbook.target, auto_enrich_top: 0 },
                   permissions: { ...localOnly, allow_live_mcp: playbook.permissions?.allow_live_mcp ?? live } })
@@ -1952,7 +2303,7 @@ export function WorkbenchPage() {
             {!!playbook.target.preferences?.length && <p className="mb-3 text-xs text-[#5C5B56]">
               分析重点　{playbook.target.preferences.join("、")}
             </p>}
-            <div key={playbook.id} ref={rail} className="space-y-4"
+            <div key={playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;
                 point.current = { x: e.clientX, y: e.clientY };
@@ -1977,7 +2328,9 @@ export function WorkbenchPage() {
                   cells.splice(slot.index, 0, source >= 0 ? drag.block : null);
                 }
                 return (
-                  <section key={stage} data-stage={stage}
+                  <React.Fragment key={stage}>
+                  {insertionZone(stage)}
+                  <section data-stage={stage}
                     className={`-mx-2 rounded-lg border p-2 transition-colors ${slot ? "border-[#0F5C43]" : "border-transparent"}`}>
                     <h2 className={`mb-3 rounded px-2 py-1 text-xs font-medium tabular-nums ${slot ? "bg-[#EBF4F0] text-[#0F5C43]" : "text-[#5C5B56]"}`}>
                       {slot ? (
@@ -2033,6 +2386,7 @@ export function WorkbenchPage() {
                                 className={`flex-1 rounded-lg border border-dashed ${slot ? "border-[#0F5C43] bg-[#EBF4F0]" : "border-[#8A8882]"}`} />
                             )}
                             <article
+                              inert={executing}
                               data-floating={isDragging || undefined}
                               style={isDragging && drag ? {
                                 position: "fixed", left: drag.box.left, top: drag.box.top,
@@ -2042,13 +2396,14 @@ export function WorkbenchPage() {
                                 boxShadow: "0 6px 18px rgba(22,22,20,0.10)",
                               } : undefined}
                               className={`min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
-                                isDragging || isRunning ? "border-[#161614]" : "border-[#E6E4DD]"
+                                isDragging || isRunning ? "border-[#161614]" : executing
+                                  ? "border-[#E6E4DD] opacity-45 pointer-events-none select-none" : "border-[#E6E4DD]"
                               }`}
                             >
                               {folded && <div className="flex items-center gap-3">
                                 <span className="max-w-[55%] truncate text-sm font-semibold">{blk.title}</span>
                                 <span className="min-w-0 flex-1 truncate text-xs text-[#5C5B56]">
-                                  {isRunning ? "运行中……" : out?.meta || out?.message ||
+                                  {isRunning ? "运行中……" : out?.meta?.replace("KlearData ", "") || out?.message ||
                                     boot.registry.find(r => r.type === blk.type)?.description || "自定义模块"}
                                 </span>
                                 {foldButton}
@@ -2061,7 +2416,7 @@ export function WorkbenchPage() {
                                     disabled={busy}
                                     onPointerDown={e => pickUp(e, blk)}
                                     className="mt-0.5 p-0.5 rounded text-[#8A8882] hover:text-[#161614] cursor-grab active:cursor-grabbing shrink-0 touch-none"
-                                    title="拖动调整顺序或移入其他阶段"
+                                    title="拖到阶段之间新建阶段，拖入阶段并行执行"
                                   >
                                     <GripVertical className="h-4 w-4" strokeWidth={1.6} />
                                   </button>
@@ -2073,7 +2428,7 @@ export function WorkbenchPage() {
                                       {blk.title}
                                     </div>
                                     <div className="text-xs text-[#8A8882] mt-0.5">
-                                      {out?.meta ||
+                                      {out?.meta?.replace("KlearData ", "") ||
                                         boot.registry.find((r) => r.type === blk.type)?.description ||
                                         "自定义模块"}
                                     </div>
@@ -2227,9 +2582,23 @@ export function WorkbenchPage() {
                                   const result = activePlan.current?.last_outputs?.[blk.id];
                                   const items = result?.data?.items as WorkbenchItem[] | undefined;
                                   if (!result || !items?.includes(item)) return;
-                                  finishBlock(blk.id, { ...result, data: {
-                                    ...result.data, items: items.map(row => row === item ? { ...row, ...patch } : row),
-                                  } });
+                                  const plan = activePlan.current;
+                                  if (!plan) return;
+                                  const outputs = { ...plan.last_outputs };
+                                  for (const [id, output] of Object.entries(outputs)) {
+                                    if (id !== blk.id && !(patch.reviews && item.product_id &&
+                                        ["review_card", "product_list"].includes(output.card_type || ""))) continue;
+                                    if (!Array.isArray(output.data?.items)) continue;
+                                    const rows = (output.data.items as WorkbenchItem[]).map(row => {
+                                      if (row === item) return { ...row, ...patch };
+                                      if (!patch.reviews || !item.product_id || row.platform !== item.platform ||
+                                          row.product_id !== item.product_id) return row;
+                                      return { ...row, reviews: patch.reviews, review_source: patch.review_source,
+                                        review_cache: patch.review_cache, review_credits: patch.review_credits };
+                                    });
+                                    outputs[id] = { ...output, data: { ...output.data, items: rows } };
+                                  }
+                                  queueSave({ ...plan, last_outputs: outputs });
                                 } }} />}
                               </div>
                             </article>
@@ -2238,16 +2607,10 @@ export function WorkbenchPage() {
                       })}
                     </div>
                   </section>
+                  </React.Fragment>
                 );
               })}
-              {drag && (
-                <div data-stage={nextStage}
-                  className={`rounded-lg border border-dashed py-6 text-center text-sm tabular-nums transition-colors ${
-                    drag.slot?.stage === nextStage ? "border-[#0F5C43] bg-[#EBF4F0] text-[#0F5C43]" : "border-[#8A8882] text-[#5C5B56]"
-                  }`}>
-                  + 松手新建阶段 {stageLabel(nextStage)}
-                </div>
-              )}
+              {insertionZone(nextStage)}
             </div>
           </div>
 
@@ -2493,10 +2856,10 @@ export function WorkbenchPage() {
                 </div>
                 <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-medium text-[#161614]">单页采集浏览器（Chrome）</div>
-                    <button type="button" disabled={Boolean(browserAction)} onClick={() => updateBrowser()}
+                    <div className="font-medium text-[#161614]">单页采集浏览器</div>
+                    <button type="button" disabled={Boolean(browserAction) || runningAll || itemBusy} onClick={() => void checkAccess(undefined, true)}
                       className="rounded border border-[#D5D2C9] bg-white px-2 py-1 text-xs hover:bg-[#F2F0EB] disabled:opacity-50">
-                      {browserAction === "refresh" ? "正在刷新……" : "刷新状态"}
+                      {browserAction === "probe" ? "正在实测……" : "实测登录状态"}
                     </button>
                   </div>
                   <p className="mt-1 leading-[1.65] text-[#5C5B56]">
@@ -2505,24 +2868,27 @@ export function WorkbenchPage() {
                   <h3 className="mt-3 font-medium">各平台账号登录状态</h3>
                   <ul aria-label="各平台账号登录状态" tabIndex={0}
                     className="mt-1 max-h-48 overflow-y-auto divide-y divide-[#E6E4DD]">
-                    {boot.platform_logins.map(account => (
+                    {boot.platform_logins.map(account => {
+                      const measured = probe?.platforms.find(row => row.platform === account.platform);
+                      return (
                       <li key={account.platform} className="flex items-center justify-between gap-2 py-2">
                         <div className="flex flex-wrap items-baseline gap-x-2">
                           <span>{account.label}</span>
-                          <span className={account.logged_in ? "text-[#0F5C43]" : "text-[#8A8882]"}>
-                            {account.logged_in ? "已登录" : "未登录"}
+                          <span className={measured ? measured.status === "ok" ? "text-[#0F5C43]" : "text-[#B83B2A]" : "text-[#5C5B56]"}>
+                            {measured?.message ?? (account.logged_in ? "有本机登录记录" : "无本机登录记录")}
                           </span>
                         </div>
                         <button type="button" disabled={busy || Boolean(browserAction) || !boot.capture_browser_ready}
-                          aria-label={account.label + (account.logged_in ? "重新登录" : "去登录")}
+                          aria-label={account.label + (account.platform === "jd" ? "在内置浏览器登录" : account.logged_in ? "重新登录" : "去登录")}
                           onClick={() => updateBrowser(account.login_url)}
                           className="shrink-0 rounded border border-[#D5D2C9] bg-white px-2 py-1 text-xs hover:bg-[#F2F0EB] disabled:opacity-50">
-                          {browserAction === account.login_url ? "正在打开……" : account.logged_in ? "重新登录" : "去登录"}
+                          {browserAction === account.login_url ? "正在打开……" : account.platform === "jd" ? "内置浏览器登录" : account.logged_in ? "重新登录" : "去登录"}
                         </button>
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
-                  <p role="status" className="mt-2 leading-[1.65] text-[#5C5B56]">{browserMessage || "状态根据本机登录记录判断，以平台页面为准。"}</p>
+                  <p role="status" className="mt-2 leading-[1.65] text-[#5C5B56]">{browserMessage || "京东请在插件所在的浏览器中登录。其他未实测的平台仅显示本机记录。"}</p>
                 </div>
                 <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
                   <div className="font-medium text-[#161614]">本机浏览器采集插件</div>

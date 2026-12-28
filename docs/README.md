@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[2026-12-25 · 阶段 7 首场已开放](handoff/2026-12-25/07-first01-live.md)
+**当前交接**　[第 25 轮 · 工作台查询容灾与方案设置](handoff/2026-12-28/25-workbench-mcp.md)
 
 [主持人匿名状态监控](verification/2026-12-25/jd-monitoring.md)
 

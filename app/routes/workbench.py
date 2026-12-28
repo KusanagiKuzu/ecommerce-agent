@@ -29,6 +29,16 @@ class BrowserOpenRequest(BaseModel):
     url: str = Field(default="https://www.taobao.com", max_length=4096)
 
 
+class BrowserProbeRequest(BaseModel):
+    platforms: list[str] | None = Field(default=None, max_length=20)
+    force: bool = False
+
+
+@router.post("/browser/probe")
+def probe_browser(payload: BrowserProbeRequest = BrowserProbeRequest()):
+    return svc.probe_platform_access(payload.platforms, payload.force)
+
+
 @router.get("/browser/status")
 def browser_status():
     return {**browser_capture.capture_browser_status(), "platform_logins": browser_capture.platform_login_status()}
@@ -54,8 +64,12 @@ class ComposeRequest(BaseModel):
 
 
 class RunOptions(BaseModel):
+    paid_item_limit: int = Field(default=2, ge=1, le=2, strict=True)
+    force_refresh: bool = Field(default=False, strict=True)
     allow_live_mcp: bool = False
     allow_concept_draft: bool = False
+    allow_paid_detail: bool = Field(default=False, strict=True)
+    allow_paid_reviews: bool = Field(default=False, strict=True)
     allow_browser_detail: bool = True
     allow_vision: bool = True
     allow_browser_reviews: bool = True
@@ -134,7 +148,14 @@ def post_clarify(payload: SavePlaybookRequest, request: Request):
     return svc.clarify(request.app.state.llm, payload.playbook)
 
 
-class VisionRequest(BaseModel):
+class CacheRequest(BaseModel):
+    force_refresh: bool = Field(default=False, strict=True)
+    list_title: str | None = None
+    list_price: float | None = None
+
+
+class VisionRequest(CacheRequest):
+    product_id: str = Field(default="", max_length=128)
     name: str = Field(default="", max_length=1000)
     image_url: str | None = Field(default=None, max_length=4096)
     platform: str = ""
@@ -142,13 +163,33 @@ class VisionRequest(BaseModel):
 
 
 @router.post("/vision-analyze")
-async def post_vision(payload: VisionRequest, request: Request):
+async def post_vision(payload: VisionRequest, request: Request, db: Session = Depends(get_db)):
     return await svc.vision_analyze(
-        request.app.state.settings, payload.name, payload.image_url, payload.platform, payload.price
+        request.app.state.settings, payload.name, payload.image_url, payload.platform, payload.price,
+        db=db, product_id=payload.product_id, force_refresh=payload.force_refresh,
     )
 
 
-class ItemDetailRequest(BaseModel):
+class ItemReviewsRequest(CacheRequest):
+    platform: str
+    product_id: str = Field(min_length=1, max_length=100)
+    title: str = Field(default="", max_length=1000)
+
+
+@router.post("/item-reviews", summary="按次查询官方商品评论")
+async def post_item_reviews(payload: ItemReviewsRequest, user: UserInfo = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    result = await svc.fetch_official_reviews(db, payload.platform, payload.product_id.strip(),
+                                              force_refresh=payload.force_refresh)
+    return {"status": "done" if result["ok"] else "error", "reviews": result["reviews"],
+            "credits_used": result.get("credits_used"), "message": result["message"],
+            **{k: result[k] for k in svc.CACHE_FIELDS if k in result}}
+
+
+class ItemDetailRequest(CacheRequest):
+    prefer_official: bool = Field(default=False, strict=True)
+    include_reviews: bool = True
+    browser_only: bool = False
     pending_task: str | None = Field(default=None, max_length=64)
     platform: str
     product_id: str | int | None = None
@@ -165,6 +206,9 @@ async def post_item_detail(payload: ItemDetailRequest, request: Request,
     try:
         return await svc.item_detail(
             db, payload.platform, str(payload.product_id or ""), payload.url, payload.name,
+            prefer_official=payload.prefer_official, force_refresh=payload.force_refresh,
+            list_title=payload.list_title, list_price=payload.list_price,
+            include_reviews=payload.include_reviews, browser_only=payload.browser_only,
             pending_task=payload.pending_task, tasks=state.workbench_tasks, owner=user.username,
         )
     except ValueError as exc:
@@ -191,6 +235,8 @@ async def post_run_block(
         allow_live_mcp=payload.allow_live_mcp,
         allow_concept_draft=payload.allow_concept_draft,
         context_outputs=payload.context_outputs,
+        paid_item_limit=payload.paid_item_limit, force_refresh=payload.force_refresh,
+        allow_paid_detail=payload.allow_paid_detail, allow_paid_reviews=payload.allow_paid_reviews,
         allow_browser_detail=payload.allow_browser_detail,
         allow_browser_reviews=payload.allow_browser_reviews,
         allow_vision=payload.allow_vision,
@@ -258,7 +304,13 @@ async def post_run_stream(payload: WorkbenchRunRequest, request: Request,
     async def stream():
         task = asyncio.create_task(produce())
         try:
-            while (event := await queue.get()) is not None:
+            while not await request.is_disconnected():
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    continue
+                if event is None:
+                    break
                 yield "data: " + json.dumps(event, ensure_ascii=False) + "\n\n"
         finally:
             task.cancel()

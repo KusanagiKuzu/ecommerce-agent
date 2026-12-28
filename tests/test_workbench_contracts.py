@@ -7,7 +7,7 @@ import asyncio
 import os
 import unittest
 from datetime import date, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
 os.environ.setdefault("SCHEDULER_ENABLED", "0")
@@ -21,7 +21,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.db.models import Base, StoreDaily
+from app.db.models import Base, CopyDraft, StoreDaily, Watch, WatchSnapshot, utc_now
 from app.main import create_app
 from app.services import workbench
 
@@ -36,7 +36,7 @@ def _make_memory_db() -> Session:
 class WorkbenchContractValidationTests(unittest.TestCase):
     """Verify declarative I/O contracts and pre-run composition validation."""
 
-    def test_all_nine_standard_modules_declare_io_contracts(self):
+    def test_all_ten_standard_modules_declare_io_contracts(self):
         expected = {
             "market_trend": (["market"], [], []),
             "fetch": (["snapshot"], [], []),
@@ -47,6 +47,7 @@ class WorkbenchContractValidationTests(unittest.TestCase):
             "market_insight": (["insight"], ["market"], []),
             "product_design": (["design"], ["market", "products"], ["feedback", "insight", "comparison"]),
             "advice": (["advice"], [], ["store_series", "market", "products", "comparison", "feedback"]),
+            "watch_monitor": (["watch_history", "snapshot"], [], ["products"]),
         }
         self.assertEqual(set(workbench.REGISTRY_MAP.keys()), set(expected.keys()))
         for mod_type, (produces, requires_any, enhances_with) in expected.items():
@@ -140,7 +141,7 @@ class WorkbenchContractValidationTests(unittest.TestCase):
             self.assertEqual(boot.status_code, 200)
             body = boot.json()
             self.assertIn("modules", body)
-            self.assertEqual(len(body["modules"]), 9)
+            self.assertEqual(len(body["modules"]), 10)
             self.assertIn("produces", body["modules"][0])
 
             bad = client.post(
@@ -339,6 +340,156 @@ class WorkbenchCouplingRuntimeTests(unittest.TestCase):
         self.assertEqual(res["status"], "done")
         self.assertTrue(res["has_data"])
         self.assertAlmostEqual(res["data"]["margin_pct"], 40.0, places=1)
+
+
+class WorkbenchPhase2IntegrationTests(unittest.TestCase):
+    """Independent QA tests for Phase 2: Watch reuse, Copy reuse, and XHS deep params."""
+
+    def _authed_client(self):
+        app = create_app()
+        client = TestClient(app)
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        return client, headers
+
+    def test_add_watch_idempotent_by_product_id_and_url(self):
+        client, headers = self._authed_client()
+        with client:
+            payload = {
+                "name": "联想ThinkPad双肩包",
+                "platform": "jd",
+                "product_id": "100008770668",
+                "url": "https://item.jd.com/100008770668.html",
+                "product_type": "笔记本配件",
+            }
+            r1 = client.post("/api/workbench/watches", headers=headers, json=payload)
+            self.assertEqual(r1.status_code, 200, r1.text)
+            body1 = r1.json()
+            self.assertFalse(body1["already_watched"])
+            wid = body1["watch_id"]
+
+            # Second call with same platform + product_id must be idempotent
+            r2 = client.post("/api/workbench/watches", headers=headers, json=payload)
+            self.assertEqual(r2.status_code, 200, r2.text)
+            body2 = r2.json()
+            self.assertTrue(body2["already_watched"])
+            self.assertEqual(body2["watch_id"], wid)
+
+            # Verify only 1 Watch row exists in old Watch table
+            with client.app.state.sessions() as db:
+                count = db.query(Watch).filter_by(platform="jd", product_id="100008770668").count()
+                self.assertEqual(count, 1)
+
+    def test_watch_monitor_returns_latest_10_snapshots_and_fallback(self):
+        db = _make_memory_db()
+        try:
+            watch = Watch(
+                name="振牛护眼台灯",
+                platform="tmall",
+                product_id="1016180378820",
+                url="https://detail.tmall.com/item.htm?id=1016180378820",
+                product_type="照明",
+                active=True,
+            )
+            db.add(watch)
+            db.flush()
+            base_time = utc_now()
+            for i in range(12):
+                db.add(
+                    WatchSnapshot(
+                        watch_id=watch.id,
+                        captured_at=base_time - timedelta(hours=12 - i),
+                        source="kleardata",
+                        source_ref=f"snap-{i}",
+                        data={"price": 30.0 + i, "promo": f"活动{i}", "shop_name": "振牛照明旗舰店"},
+                    )
+                )
+            db.commit()
+
+            block = {"id": "b1", "type": "watch_monitor", "stage": 1, "title": "单品监控与变动报告", "params": {"limit": 10}}
+            res = asyncio.run(
+                workbench.execute_block(db, None, block, {"keyword": "护眼台灯", "platform": "all"})
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertEqual(res["card_type"], "watch_monitor")
+            self.assertTrue(res["has_data"])
+            items = res["data"]["items"]
+            self.assertEqual(len(items), 1)
+            self.assertEqual(len(items[0]["history"]), 10)
+            self.assertEqual(res["data"]["note"], "")
+
+            # Unmatched keyword falls back to recent watches with explanatory note
+            res_fb = asyncio.run(
+                workbench.execute_block(db, None, block, {"keyword": "完全不匹配的词", "platform": "all"})
+            )
+            self.assertEqual(len(res_fb["data"]["items"]), 1)
+            self.assertIn("最近关注", res_fb["data"]["note"])
+        finally:
+            db.close()
+
+    def test_collect_and_report_delegate_to_old_competitors_service(self):
+        client, headers = self._authed_client()
+        with client:
+            w = client.post(
+                "/api/workbench/watches",
+                headers=headers,
+                json={"name": "测试台灯", "platform": "jd", "product_id": "99887766", "product_type": "照明"},
+            ).json()
+            wid = w["watch_id"]
+
+            with patch("app.routes.competitors.collect_watch_now", new=AsyncMock(return_value={"status": "completed", "watch_id": wid})) as mock_collect:
+                rc = client.post(f"/api/workbench/watches/{wid}/collect", headers=headers)
+                self.assertEqual(rc.status_code, 200, rc.text)
+                self.assertEqual(rc.json()["status"], "completed")
+                self.assertIn("history", rc.json())
+                mock_collect.assert_awaited_once()
+
+            with patch("app.routes.competitors.watch_report", return_value={"watch_id": wid, "report": "单品价格稳定"}) as mock_report:
+                rr = client.post(f"/api/workbench/watches/{wid}/report", headers=headers)
+                self.assertEqual(rr.status_code, 200, rr.text)
+                self.assertEqual(rr.json()["report"], "单品价格稳定")
+                mock_report.assert_called_once()
+
+    def test_generate_copy_delegates_to_old_copy_service_and_persists_draft(self):
+        client, headers = self._authed_client()
+        with client:
+            fake_result = {"id": 1, "titles": ["护眼台灯磁吸充插两用"], "bullets": ["无频闪护眼"], "detail": "详情文案"}
+            with patch("app.routes.chat.generate_copy", return_value=fake_result) as mock_copy:
+                r = client.post(
+                    "/api/workbench/generate-copy",
+                    headers=headers,
+                    json={
+                        "product_name": "桌面护眼氛围台灯",
+                        "platform": "tmall",
+                        "highlights": ["无频闪", "磁吸安装"],
+                        "target_audience": "学生宿舍",
+                    },
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json()["titles"], ["护眼台灯磁吸充插两用"])
+                mock_copy.assert_called_once()
+                call_payload = mock_copy.call_args.args[0]
+                self.assertEqual(call_payload.platform, "天猫")
+                self.assertIn("桌面护眼氛围台灯", call_payload.product)
+
+    def test_review_xhs_include_details_passes_extra_run_args_only_when_opted_in(self):
+        db = _make_memory_db()
+        try:
+            with patch.object(workbench, "market_providers", return_value=[object()]), patch.object(
+                workbench, "run_with_failover", new=AsyncMock(return_value=(None, {"results": []}))
+            ) as mock_run:
+                asyncio.run(workbench._discussion(db, "护眼台灯", include_details=False))
+                self.assertIsNone(mock_run.await_args.kwargs.get("extra_run_args"))
+
+                asyncio.run(workbench._discussion(db, "护眼台灯", include_details=True))
+                extra = mock_run.await_args.kwargs.get("extra_run_args")
+                self.assertIsInstance(extra, dict)
+                self.assertTrue(extra.get("include_details"))
+                self.assertTrue(extra.get("include_comments"))
+                self.assertEqual(extra.get("max_comment_items"), 5)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

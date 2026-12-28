@@ -16,6 +16,7 @@ from app.auth.dependencies import get_current_user
 from app.auth.schemas import UserInfo
 from app.deps import get_db
 from app.integrations import browser_capture
+from app.routes import chat, competitors
 from app.services import workbench as svc
 
 router = APIRouter(
@@ -122,6 +123,61 @@ def get_bootstrap(
     db: Session = Depends(get_db),
 ):
     return svc.bootstrap_data(db, user.username)
+
+
+class WatchRequest(competitors.WatchCreate):
+    platform: str = Field(default="", max_length=20)
+    product_id: str = Field(default="", max_length=120)
+    url: str = Field(default="", max_length=1000)
+    product_type: str = Field(default="未分类", min_length=1, max_length=120)
+
+
+@router.post("/watches")
+def post_watch(body: WatchRequest, db: Session = Depends(get_db)):
+    try:
+        return svc.add_watch(db, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/watches/{watch_id}/collect")
+async def collect_watch(watch_id: int, db: Session = Depends(get_db)):
+    result = await competitors.collect_watch_now(watch_id, db)
+    if isinstance(result, dict) and result.get("status") == "completed":
+        result["history"] = svc.watch_snapshots(db, watch_id)
+    return result
+
+
+@router.post("/watches/{watch_id}/report")
+def report_watch(watch_id: int, request: Request, db: Session = Depends(get_db)):
+    return competitors.watch_report(watch_id, request, db)
+
+
+class ProductCopyRequest(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    product_name: str = Field(min_length=1, max_length=1500)
+    platform: str = Field(default="通用", max_length=30)
+    highlights: str | list[str] = Field(default="", max_length=8000)
+    target_audience: str = Field(default="", max_length=1000)
+    tone: str = Field(default="", max_length=300)
+
+
+@router.post("/generate-copy")
+def generate_product_copy(body: ProductCopyRequest, request: Request,
+                          user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    platform = svc.PLATFORM_NAMES.get(body.platform, body.platform)
+    highlights = body.highlights if isinstance(body.highlights, str) else "、".join(body.highlights)
+    product = "\n".join(f"{label}：{value}" for label, value in (
+        ("商品", body.product_name), ("平台", platform), ("卖点", highlights),
+        ("目标人群", body.target_audience), ("语气", body.tone),
+    ) if value)
+    if len(product) > 12000:
+        raise HTTPException(422, "商品资料过长，请精简卖点")
+    payload = chat.CopyRequest(
+        product=product, keywords=body.product_name,
+        platform=platform if platform in ("天猫", "京东", "抖音", "小红书") else "通用",
+    )
+    return chat.generate_copy(payload, request, user, db)
 
 
 @router.post("/validate")

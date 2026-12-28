@@ -1795,7 +1795,7 @@ class WorkbenchApiTests(unittest.TestCase):
         self.assertEqual(boot.status_code, 200, boot.text)
         body = boot.json()
         self.assertEqual(len(body["presets"]), 3)
-        self.assertEqual(len(body["registry"]), 9)
+        self.assertEqual(len(body["registry"]), 10)
 
         # 1. 模拟用户原话：新中式女装 + 搜索量 + 不限市场 -> 解析 -> 商品列表 -> 新品开发
         pb = body["presets"][0]

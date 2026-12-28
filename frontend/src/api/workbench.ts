@@ -2,6 +2,7 @@ import { apiFetch, getToken } from "./client";
 
 export type ModuleType =
   | "market_trend"
+  | "watch_monitor"
   | "fetch"
   | "product_list"
   | "trend"
@@ -157,6 +158,7 @@ export interface BootstrapResponse {
   custom_modules: CustomModuleDef[];
   stores: StoreOption[];
   watches: Array<{
+    product_id?: string;
     id: number;
     name: string;
     platform: string;
@@ -307,7 +309,38 @@ export function validateWorkbenchPlaybook(playbook: Playbook) {
   });
 }
 
+export interface WatchSnapshot {
+  id: number;
+  captured_at: string;
+  fields: Record<string, string | number | undefined>;
+}
+
+export interface MonitorItem {
+  watch_id: number;
+  name: string;
+  platform: string;
+  active: boolean;
+  history: WatchSnapshot[];
+}
+
+export interface ProductCopy {
+  title: string;
+  bullets: string[];
+  description: string;
+}
+
 export const workbenchApi = {
+  addWatch: (payload: { name: string; platform: string; product_id: string; url: string; product_type: string }) =>
+    apiFetch<{ watch_id: number; already_watched: boolean }>("/api/workbench/watches", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  collectWatch: (id: number) =>
+    apiFetch<{ status: string; detail: string; history?: WatchSnapshot[] }>(
+      "/api/workbench/watches/" + id + "/collect", { method: "POST" }),
+  watchReport: (id: number) =>
+    apiFetch<{ report: string }>("/api/workbench/watches/" + id + "/report", { method: "POST" }),
+  generateCopy: (payload: { product_name: string; platform: string; highlights: string[]; target_audience: string; tone: string }) =>
+    apiFetch<ProductCopy>("/api/workbench/generate-copy", { method: "POST", body: JSON.stringify(payload) }),
   validateWorkbenchPlaybook,
   listStores: () => apiFetch<ImportedStore[]>("/api/workbench/stores"),
   deleteStore: (storeName: string) =>

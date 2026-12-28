@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
+from app.db.session import dialect_insert
 from app.db.models import Watch, WatchSnapshot, utc_now
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -60,6 +61,16 @@ WATCH_PRODUCT_URLS = {
     "taobao": "https://item.taobao.com/item.htm?id={}",
     "douyin": "https://haohuo.jinritemai.com/views/product/item2?id={}",
 }
+
+
+def save_watch(db, *, platform, product_id, **fields):
+    statement = dialect_insert(db, Watch).values(
+        **fields, platform=platform, product_id=product_id, active=True
+    )
+    result = db.execute(statement.on_conflict_do_nothing(index_elements=["platform", "product_id"]))
+    row = db.scalar(select(Watch).filter_by(platform=platform, product_id=product_id))
+    db.commit()
+    return row, result.rowcount == 0
 
 
 def watch_search_items(platform, payload):

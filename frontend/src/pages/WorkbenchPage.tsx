@@ -24,6 +24,8 @@ import {
 } from "lucide-react";
 import { clearAuth, getStoredUser } from "@/api/client";
 import {
+  type MonitorItem,
+  type ProductCopy,
   type ImportedStore,
   type RunPermissions,
   type CacheMeta,
@@ -81,7 +83,7 @@ const PARAM_LABELS: Record<string, string> = {
 function ModuleIcon({ type }: { type: ModuleType }) {
   const cls = "h-4 w-4 text-[#5C5B56] shrink-0";
   if (type === "market_trend") return <BarChart2 className={cls} strokeWidth={1.6} />;
-  if (type === "fetch") return <Activity className={cls} strokeWidth={1.6} />;
+  if (type === "fetch" || type === "watch_monitor") return <Activity className={cls} strokeWidth={1.6} />;
   if (type === "product_list") return <Package className={cls} strokeWidth={1.6} />;
   if (type === "trend") return <TrendingUp className={cls} strokeWidth={1.6} />;
   if (type === "market_insight") return <Compass className={cls} strokeWidth={1.6} />;
@@ -154,6 +156,10 @@ const visionLabels: Record<keyof Vision, string> = {
 };
 
 interface ItemActions {
+  target: Playbook["target"];
+  watches: BootstrapResponse["watches"];
+  updateHistory: (watchId: number, history: MonitorItem["history"]) => void;
+  rememberWatch: (row: BootstrapResponse["watches"][number]) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
   update: (item: WorkbenchItem, patch: Partial<WorkbenchItem & { detail_note?: string }>) => void;
@@ -258,6 +264,22 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
   const price = item.price;
   const image = item.image_url || item.image;
   const url = item.url;
+  const watched = actions.watches.some(row => (url && row.url === url) ||
+    (item.product_id && row.product_id === item.product_id && row.platform === item.platform));
+  async function addWatch() {
+    actions.setBusy(true);
+    setMessage("");
+    try {
+      const payload = { name: item.name.slice(0, 180), platform: item.platform, url: url || "",
+        product_id: item.product_id || "", product_type: actions.target.keyword?.trim().slice(0, 120) || "未分类" };
+      const result = await workbenchApi.addWatch(payload);
+      actions.rememberWatch({ ...payload, id: result.watch_id, active: true });
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "加入监控失败，请稍后重试");
+    } finally {
+      actions.setBusy(false);
+    }
+  }
   const monthly = item.monthly_sales;
   const volume = item.sales_volume;
   const priceText = price == null ? "未标价" : "¥" + price.toFixed(2);
@@ -350,6 +372,10 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
               className="block rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">
               {loading ? "正在查询……" : pending ? "继续查询" : "拉取官方详情（含主图）"}
             </button>
+            <button type="button" disabled={actions.busy || watched || (!item.product_id && !url)}
+              onClick={addWatch} className="block py-1 text-[#0F5C43] disabled:text-[#5C5B56]">
+              {watched ? "已加入监控" : "加入监控"}
+            </button>
             <CacheNote meta={item} />
             {!pending && <div className="flex flex-wrap items-center gap-2 py-1">
               <button type="button" disabled={actions.busy || loading || (!item.product_id && !url)}
@@ -401,6 +427,106 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
       )}
     </div>
   );
+}
+
+const smallAction = "rounded border border-[#D5D2C9] px-3 py-1.5 text-xs hover:bg-[#F8F7F4] disabled:opacity-50";
+
+function WatchHistory({ item, actions }: { item: MonitorItem; actions: ItemActions }) {
+  const history = item.history;
+  const [report, setReport] = React.useState("");
+  const [notice, setNotice] = React.useState("");
+  async function run(action: "collect" | "report") {
+    actions.setBusy(true);
+    setNotice(action === "collect" ? "正在采集…" : "正在生成报告…");
+    try {
+      if (action === "collect") {
+        const result = await workbenchApi.collectWatch(item.watch_id);
+        if (result.history) {
+          actions.updateHistory(item.watch_id, result.history);
+          setReport("");
+        }
+        setNotice(result.detail);
+      } else {
+        const result = await workbenchApi.watchReport(item.watch_id);
+        setReport(result.report);
+        setNotice("");
+      }
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "请求失败，请稍后重试");
+    } finally {
+      actions.setBusy(false);
+    }
+  }
+  return (
+    <section className="min-w-0 space-y-3 border-b border-[#E6E4DD] py-4 text-xs leading-relaxed">
+      <p className="text-[#5C5B56]">{PLATFORM_LABELS[item.platform] || "其他平台"}{!item.active && " · 已暂停巡检"}</p>
+      <h4 className="break-words text-sm font-medium">{item.name}</h4>
+      {history.length ? <div className="overflow-x-auto">
+        <table className="w-full text-left tabular-nums">
+          <thead className="border-y border-[#D5D2C9] text-[#5C5B56]"><tr>
+            {["采集时间", "价格", "店铺", "已售", "款式", "库存", "促销"].map(label =>
+              <th key={label} className="whitespace-nowrap py-2 pr-4 font-medium">{label}</th>)}
+          </tr></thead>
+          <tbody>{history.map(({ id, captured_at, fields }) => (
+            <tr key={id} className="border-b border-[#E6E4DD]">
+              <td className="whitespace-nowrap py-2 pr-4">{new Date(captured_at).toLocaleString("zh-CN", { hour12: false })}</td>
+              {[fields.price == null ? null : "¥" + fields.price, fields.shop_name, fields.sales,
+                fields.sku_summary, fields.stock, fields.promotion].map((value, i) =>
+                <td key={i} className="min-w-16 py-2 pr-4">{value ?? "—"}</td>)}
+            </tr>
+          ))}</tbody>
+        </table>
+      </div> : <p>暂无快照，可立即采集或等待定时巡检。</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className={smallAction} disabled={actions.busy} onClick={() => run("collect")}>立即采集</button>
+        <button type="button" className={smallAction} disabled={actions.busy || !history.length} onClick={() => run("report")}>生成变动报告</button>
+      </div>
+      {notice && <p role="status">{notice}</p>}
+      {report && <p className="whitespace-pre-wrap break-words text-[13px]">{report}</p>}
+    </section>
+  );
+}
+
+function CopyPanel({ data, actions }: { data: Record<string, unknown>; actions: ItemActions }) {
+  const [draft, setDraft] = React.useState<ProductCopy>();
+  const [notice, setNotice] = React.useState("");
+  const product = String(data.product_concept || actions.target.keyword || "");
+  async function generate() {
+    actions.setBusy(true);
+    setNotice("正在生成文案…");
+    try {
+      setDraft(await workbenchApi.generateCopy({
+        product_name: product, platform: actions.target.platform || "通用",
+        highlights: [data.design_elements, ...(Array.isArray(data.differentiators) ? data.differentiators : [])]
+          .filter(Boolean).map(String),
+        target_audience: String(data.target_audience || ""), tone: "简洁自然，只写有依据的卖点",
+      }));
+      setNotice("");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "文案生成失败，请稍后重试");
+    } finally {
+      actions.setBusy(false);
+    }
+  }
+  async function copy() {
+    if (!draft) return;
+    try {
+      await navigator.clipboard.writeText([draft.title, ...draft.bullets, draft.description].join("\n"));
+      setNotice("已复制");
+    } catch {
+      setNotice("浏览器未允许复制，请选中文案后手动复制。");
+    }
+  }
+  return <div className="space-y-3 border-t border-[#E6E4DD] pt-3 text-[13px] leading-relaxed">
+    <button type="button" className={smallAction} disabled={!product || actions.busy} onClick={generate}>一键生成商品文案</button>
+    {draft && <div className="space-y-2 whitespace-pre-wrap break-words">
+      <h4 className="font-medium">商品标题</h4><p>{draft.title}</p>
+      <h4 className="font-medium">核心卖点</h4><ul>{draft.bullets.map((b, i) => <li key={i}>{b}</li>)}</ul>
+      <h4 className="font-medium">详情文案</h4><p>{draft.description}</p>
+      <button type="button" className={smallAction} onClick={copy}>一键复制</button>
+    </div>}
+    {notice && <p role="status">{notice}</p>}
+  </div>;
 }
 
 function OutputBody({ output, block, actions }: {
@@ -515,6 +641,11 @@ function OutputBody({ output, block, actions }: {
       )}
 
       {/* 3. 热销商品列表 */}
+      {cardType === "watch_monitor" && (
+        Array.isArray(data.items) && data.items.length
+          ? (data.items as MonitorItem[]).map(item => <WatchHistory key={item.watch_id} item={item} actions={actions} />)
+          : <p className="text-[13px]">暂无关注商品，请在热销商品列表展开商品，点击「加入监控」。</p>
+      )}
       {cardType === "product_list" && (
         <div>
           {Array.isArray(data.items) && data.items.length > 0 ? (
@@ -584,6 +715,7 @@ function OutputBody({ output, block, actions }: {
               打样验收：{data.sampling_checklist}
             </div>
           )}
+          <CopyPanel data={data} actions={actions} />
         </div>
       )}
 
@@ -827,7 +959,7 @@ function locateSlot(rail: HTMLElement, x: number, y: number): DropSlot | null {
   return null;
 }
 
-const sources: ModuleType[] = ["market_trend", "product_list", "fetch", "trend"];
+const sources: ModuleType[] = ["market_trend", "product_list", "fetch", "trend", "watch_monitor"];
 
 function standardBlock(def: ModuleDef, stage: number): PlaybookBlock {
   return {
@@ -865,6 +997,18 @@ function compactStages(blocks: PlaybookBlock[]) {
   const stages = [...new Set(blocks.map(b => b.stage))].sort((a, b) => a - b);
   return blocks.map(b => ({ ...b, stage: stages.indexOf(b.stage) + 1 }))
     .sort((a, b) => a.stage - b.stage);
+}
+
+function newPlan(boot: BootstrapResponse): Playbook {
+  return ordered({
+    ...boot.presets[0], id: crypto.randomUUID(), is_new: true, name: "新方案",
+    chat_history: [], last_outputs: {}, target: { keyword: "", platform: "all", metric: "销量" },
+  });
+}
+
+function emptyWorkspace(): Playbook {
+  return { id: "", name: "", blocks: [], target: {}, is_new: false,
+    schedule: { enabled: false, interval_minutes: 1440 } };
 }
 
 function ordered(plan: Playbook): Playbook {
@@ -1178,8 +1322,7 @@ export function WorkbenchPage() {
         setBoot(res);
         let selected: string | null = null;
         try { selected = sessionStorage.getItem(selectionKey); } catch { /* 默认打开最近保存的方案 */ }
-        const first = [...res.saved_playbooks, ...res.presets].find(p => p.id === selected)
-          ?? res.saved_playbooks[0] ?? res.presets[0];
+        const first = res.saved_playbooks.find(p => p.id === selected) ?? res.saved_playbooks[0] ?? emptyWorkspace();
         setLive(first.permissions?.allow_live_mcp ?? res.mcp_connected);
         activate(ordered(first));
         setPendingLiveConfirm(!Object.keys(first.last_outputs ?? {}).length && first.blocks.some((b) => b.needs_approval));
@@ -1623,8 +1766,7 @@ export function WorkbenchPage() {
 
   function createPlan() {
     if (!boot || switchingBlocked) return;
-    const next = { ...boot.presets[0], id: crypto.randomUUID(), is_new: true, name: "新方案",
-      target: { keyword: "", platform: "all", metric: "销量" } };
+    const next = newPlan(boot);
     handleSelectPreset(next);
     setCreating(next.id);
     queueSave(next);
@@ -1641,7 +1783,11 @@ export function WorkbenchPage() {
       setRunsByPlan(prev => { const next = { ...prev }; delete next[plan.id]; return next; });
       failedPlans.current.delete(plan.id);
       setUnsaved(prev => prev.filter(p => p.id !== plan.id));
-      if (playbook?.id === plan.id) handleSelectPreset(boot.presets[0]);
+      if (playbook?.id === plan.id) {
+        setInput("");
+        setAddMenuOpen(false);
+        handleSelectPreset(boot.saved_playbooks.find(p => p.id !== plan.id) ?? emptyWorkspace());
+      }
       setNotice("");
     } catch {
       setNotice("删除失败，请稍后重试");
@@ -1651,13 +1797,17 @@ export function WorkbenchPage() {
   }
 
   const handleSend = async (customText?: string) => {
+    const current = activePlan.current;
+    if (!current || !boot) return;
+    const playbook = current.id ? current : newPlan(boot);
     const text = (customText ?? input).trim();
-    if (!text || !playbook || busy) return;
+    if (!text || busy) return;
     setInput("");
     setComposing(true);
     setHint("正在整理回复……");
     const history: ChatItem[] = [...chat, { id: crypto.randomUUID(), role: "user", text }];
-    queueSave({ ...playbook, chat_history: history });
+    if (current.id) queueSave({ ...playbook, chat_history: history });
+    else activate({ ...playbook, chat_history: history });
     try {
       const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
         mode?: "chat" | "plan";
@@ -1691,7 +1841,7 @@ export function WorkbenchPage() {
       next.last_outputs = samePlan && next.target.keyword === playbook.target.keyword &&
         next.target.platform === playbook.target.platform && next.target.store === playbook.target.store &&
         next.target.sku === playbook.target.sku ? playbook.last_outputs : {};
-      if (next.id !== playbook.id) {
+      if (current.id && next.id !== playbook.id) {
         queueSave({ ...playbook, chat_history: next.chat_history });
       }
       recordEdit(playbook, next);
@@ -1798,7 +1948,7 @@ export function WorkbenchPage() {
     }
   };
 
-  const handleUpdateBlockParam = (blockId: string, key: string, value: string | number) => {
+  const handleUpdateBlockParam = (blockId: string, key: string, value: string | number | boolean) => {
     if (!playbook) return;
     const nextBlocks = playbook.blocks.map((b) => {
       if (b.id !== blockId) return b;
@@ -1963,7 +2113,7 @@ export function WorkbenchPage() {
       <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
     </div>}
   </section>;
-  const customPlans = boot.saved_playbooks.filter(p => !boot.presets.some(preset => preset.id === p.id));
+  const customPlans = boot.saved_playbooks;
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
       {/* 顶部极简导航：52px */}
@@ -1972,28 +2122,6 @@ export function WorkbenchPage() {
           <span className="text-[16px] font-semibold tracking-tight text-[#161614]">AURA</span>
           <span className="text-xs text-[#8A8882] hidden sm:inline">商品动向工作台</span>
         </div>
-
-        <nav className="flex items-center gap-6 h-full overflow-x-auto whitespace-nowrap">
-          {boot.presets.map((preset) => {
-            const active = playbook.id === preset.id;
-            return (
-              <button
-                key={preset.id}
-                type="button"
-                disabled={switchingBlocked}
-                onClick={() => handleSelectPreset({ ...preset, is_new: false })}
-                className={`h-full text-[13px] font-medium cursor-pointer border-b-2 transition-colors ${
-                  active
-                    ? "text-[#161614] border-[#161614]"
-                    : "text-[#8A8882] border-transparent hover:text-[#161614]"
-                }`}
-              >
-                {preset.name}
-                {runsByPlan[preset.id]?.running && <span className="ml-2 text-xs text-[#0F5C43]">运行中</span>}
-              </button>
-            );
-          })}
-        </nav>
 
         <button
           type="button"
@@ -2039,7 +2167,7 @@ export function WorkbenchPage() {
           </div>
           <div ref={messages} className="min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
             {!chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
-              选择顶部预设方案，或输入你想研究的品类和目标。
+              输入你想研究的品类和目标。
             </p>}
             {chat.map((item) => (
               <div
@@ -2105,7 +2233,7 @@ export function WorkbenchPage() {
           </div>
 
           <div className="shrink-0 pt-4 border-t border-[#E6E4DD] space-y-2.5">
-            <div className="flex flex-wrap gap-2">
+            {playbook.id && <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() =>
@@ -2124,7 +2252,7 @@ export function WorkbenchPage() {
               >
                 + 加消费者偏好分析
               </button>
-            </div>
+            </div>}
 
             {unsaved.map(plan => <p key={plan.id} role="alert" className="text-xs text-[#B83B2A]">
               「{plan.name}」未保存
@@ -2160,6 +2288,16 @@ export function WorkbenchPage() {
 
         {/* 右侧：模块化积木方案轨道 */}
         <section ref={canvas} className="min-w-0 lg:h-full lg:overflow-y-auto lg:col-span-7 xl:col-span-8 px-5 sm:px-9 py-6 flex flex-col justify-between">
+          {!playbook.id ? (
+            <div className="m-auto max-w-sm py-14 text-center text-[13px] leading-relaxed text-[#5C5B56]">
+              <h1 className="mb-2 text-base font-medium text-[#161614]">还没有保存的方案</h1>
+              <p>点击左上角「新建方案」，或在左侧输入需求开始搭建。</p>
+              <button type="button" disabled={switchingBlocked} onClick={createPlan}
+                className="mt-4 rounded border border-[#D5D2C9] px-3 py-2 text-[#161614] hover:bg-white">
+                使用选品模板新建
+              </button>
+            </div>
+          ) : <>
           <div>
             {/* 方案标题与目标参数快速编辑 */}
             <div className="pb-5 mb-5 border-b border-[#E6E4DD] flex flex-wrap items-end justify-between gap-4">
@@ -2399,7 +2537,8 @@ export function WorkbenchPage() {
                         const idx = playbook.blocks.indexOf(blk);
                         const fields = blk.type === "market_trend"
                           ? { keyword: "", platform: "", metric: "", ...blk.params }
-                          : blk.type === "product_list" ? { keyword: "", platform: "", ...blk.params } : blk.params;
+                          : blk.type === "product_list" ? { keyword: "", platform: "", ...blk.params }
+                          : blk.type === "review" ? { xhs_include_details: false, ...blk.params } : blk.params;
                         const out = outputs[blk.id];
                         const num = String(idx + 1).padStart(2, "0");
                         const isLast = idx === playbook.blocks.length - 1;
@@ -2548,7 +2687,13 @@ export function WorkbenchPage() {
                               {paramOpen && (
                                 <div className="mt-3 p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                                   {Object.entries(fields || {}).length > 0 ? (
-                                    Object.entries(fields).map(([k, v]) => (
+                                    Object.entries(fields).map(([k, v]) => blk.type === "review" && k === "xhs_include_details" ? (
+                                      <label key={k} className="flex items-center gap-2 leading-relaxed sm:col-span-2">
+                                        <input type="checkbox" checked={v === true} className="accent-[#0F5C43]"
+                                          onChange={e => handleUpdateBlockParam(blk.id, k, e.target.checked)} />
+                                        小红书同时抓帖子正文与首层评论（耗积分更多）
+                                      </label>
+                                    ) : (
                                       <label key={k} className="space-y-1 block">
                                         <span className="text-[#5C5B56] block">
                                           {blk.param_labels?.[k] || boot.custom_modules.find(mod => mod.id === blk.custom_module_id)
@@ -2625,8 +2770,19 @@ export function WorkbenchPage() {
                                     </button>
                                   </div>
                                 </div>
-                              ) : <OutputBody output={out} block={blk}
-                                actions={{ busy, setBusy: setItemBusy, update(item, patch) {
+                              ) : <OutputBody key={playbook.id} output={out} block={blk}
+                                actions={{ busy, setBusy: setItemBusy, target: playbook.target, watches: boot.watches ?? [],
+                                  rememberWatch: row => setBoot(prev => prev && { ...prev, watches: [row, ...(prev.watches ?? [])] }),
+                                  updateHistory(watchId, history) {
+                                    const plan = activePlan.current;
+                                    const result = plan?.last_outputs?.[blk.id];
+                                    if (!plan || !result || !Array.isArray(result.data?.items)) return;
+                                    const items = (result.data.items as MonitorItem[]).map(row =>
+                                      row.watch_id === watchId ? { ...row, history } : row);
+                                    const updated = { ...result, has_data: true, data: { ...result.data, items } };
+                                    queueSave({ ...plan, last_outputs: { ...plan.last_outputs, [blk.id]: updated } });
+                                  },
+                                  update(item, patch) {
                                   const result = activePlan.current?.last_outputs?.[blk.id];
                                   const items = result?.data?.items as WorkbenchItem[] | undefined;
                                   if (!result || !items?.includes(item)) return;
@@ -2708,6 +2864,7 @@ export function WorkbenchPage() {
                 : "已暂停自动巡检，仅在你点运行时更新"}
             </span>
           </div>
+          </>}
         </section>
       </main>
 

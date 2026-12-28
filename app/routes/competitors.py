@@ -37,6 +37,7 @@ from app.services.competitors import (
     group_changes,
     history_items,
     product_identity,
+    save_watch,
     watch_search_items,
 )
 
@@ -340,14 +341,7 @@ def competitor_analysis_report(
 @router.post("")
 def create_watch(body: WatchCreate, db=Depends(get_db)):
     platform, product_id = _identity(body.url)
-    statement = dialect_insert(db, Watch).values(
-        **body.model_dump(), platform=platform, product_id=product_id, active=True
-    )
-    db.execute(statement.on_conflict_do_nothing(index_elements=["platform", "product_id"]))
-    row = db.scalar(
-        select(Watch).where(Watch.platform == platform, Watch.product_id == product_id)
-    )
-    db.commit()
+    row, _ = save_watch(db, **body.model_dump(), platform=platform, product_id=product_id)
     return watch_payload(row)
 
 

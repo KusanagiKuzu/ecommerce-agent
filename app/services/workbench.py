@@ -35,6 +35,7 @@ from app.db.models import (
     WatchSnapshot,
     utc_now,
 )
+from app.services.competitors import WATCH_PRODUCT_URLS, history_items, product_identity, save_watch
 from app.analysis.research import native_detail, social_posts
 from app.integrations import browser_capture, local_browser
 from app.integrations.kleardata import (
@@ -213,7 +214,7 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
         "description": "提炼高频差评痛点与买家真正看重的商品要素",
         "card_type": "review_card",
         "needs_approval": True,
-        "default_params": {"limit": 30},
+        "default_params": {"limit": 30, "xhs_include_details": False},
     },
     # 三、产出与决策类（手脚）
     {
@@ -241,6 +242,19 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
         "card_type": "advice_card",
         "needs_approval": False,
         "default_params": {},
+    },
+    {
+        "type": "watch_monitor",
+        "category": "data",
+        "category_label": "取数",
+        "title": "单品监控与变动报告",
+        "description": "查看已关注商品的历史采集快照（价格、销量、款式库存、促销），支持立即采集并生成单品变动报告",
+        "card_type": "watch_monitor",
+        "produces": ["watch_history", "snapshot"],
+        "requires_any": [],
+        "enhances_with": ["products"],
+        "needs_approval": False,
+        "default_params": {"limit": 10},
     },
 ]
 
@@ -307,7 +321,7 @@ PRESET_PLAYBOOKS: list[dict[str, Any]] = [
     },
 ]
 
-DATA_TYPES = {"market_trend", "fetch", "trend", "product_list"}
+DATA_TYPES = {m["type"] for m in MODULE_REGISTRY if m["category"] == "data"}
 GENERATION_TYPES = {"market_insight", "product_design", "advice", "review"}
 
 
@@ -329,7 +343,7 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 params.pop("platform")
         stage = block.get("stage")
         if type(stage) is not int or stage < 1:
-            if kind in ("market_trend", "fetch", "trend"):
+            if kind in ("market_trend", "fetch", "trend", "watch_monitor"):
                 block["stage"] = 1
             elif kind in ("product_design", "advice"):
                 block["stage"] = 3
@@ -767,6 +781,7 @@ def bootstrap_data(db: Session, owner: str) -> dict[str, Any]:
             "platform": w.platform,
             "product_type": w.product_type,
             "url": w.url,
+            "product_id": w.product_id,
             "active": w.active,
         }
         for w in db.scalars(select(Watch).order_by(Watch.id.desc()).limit(30)).all()
@@ -921,6 +936,14 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
         plan["id"] = uuid4().hex
     else:
         plan["id"] = current_playbook["id"]
+    # 深度采集只能沿用同一模块上由用户勾选的选项。
+    approved_reviews = {
+        b["id"] for b in current_playbook.get("blocks", [])
+        if b.get("type") == "review" and b.get("id") and (b.get("params") or {}).get("xhs_include_details") is True
+    }
+    for block in plan.get("blocks", []):
+        if block.get("type") == "review":
+            block.setdefault("params", {})["xhs_include_details"] = not create and block.get("id") in approved_reviews
     # 模型不能自行扩大检索范围。
     for key in ("sub_keywords", "preferences", "auto_enrich_top"):
         target.pop(key, None)
@@ -971,7 +994,7 @@ def _compose(
         "你必须严格遵守系统真实能力清单（CAPABILITY_MATRIX）：\n"
         "- 若用户要求“查关键词搜索量”，需坦诚说明当前用多平台销量与社媒讨论热度替代；\n"
         "- 若用户要求系统不支持的写操作（如下单采购、改真实店铺标价），在 assistant_reply 里直接说明限制并改用可行的分析/方案积木。\n"
-        "可用标准模块类型（9 种）：market_trend（跨市场热度与搜索量）、fetch（实时商品动向）、product_list（热销商品列表分析）、"
+        "可用标准模块类型（10 种）：watch_monitor（已关注单品历史快照与变动报告）、market_trend（跨市场热度与搜索量）、fetch（实时商品动向）、product_list（热销商品列表分析）、"
         "trend（店内销量与转化走势）、market_insight（市场解析与评价）、compare（竞品横向对比）、review（差评与消费者偏好提取）、"
         "product_design（新品设计与开发方案）、advice（应对建议与毛利测算）；也可使用 custom 类型（需带 custom_module_id）。\n"
         "单品详情抓取和主图识图由 product_list 自带，禁止为此另建 price_trend 或自定义模块。price_trend 仅用于自有店铺或已关注竞品的历史价格曲线。\n"
@@ -1734,7 +1757,7 @@ async def _kleardata_search_products(
         return []
 
 
-async def _market_read(db, operation, inputs, kind):
+async def _market_read(db, operation, inputs, kind, *, extra_run_args=None):
     try:
         providers = market_providers(db)
         if not providers:
@@ -1743,6 +1766,7 @@ async def _market_read(db, operation, inputs, kind):
             _, payload = await run_with_failover(
                 providers, operation, inputs, key=f"wb-{kind}-{uuid4().hex}",
                 credits=credit_limit_for(kind), pages=1 if kind == "social" else None,
+                **({"extra_run_args": extra_run_args} if extra_run_args else {}),
             )
         problem = _problem(payload)
         return ({}, problem) if problem else (payload, "")
@@ -1773,8 +1797,14 @@ async def _monthly(db, platform, keyword, items):
     return {}, problem or f"{scope}无月度数据"
 
 
-async def _discussion(db, subject):
-    payload, problem = await _market_read(db, "social.xhs.note.search", {"query": subject}, "social")
+async def _discussion(db, subject, *, include_details=False):
+    options = {}
+    if include_details:
+        options["extra_run_args"] = {
+            "include_details": True, "max_detail_items": 5,
+            "include_comments": True, "max_comment_items": 5,
+        }
+    payload, problem = await _market_read(db, "social.xhs.note.search", {"query": subject}, "social", **options)
     if problem in ("额度不足", "待审批"):
         return [], problem
     texts = []
@@ -1783,6 +1813,11 @@ async def _discussion(db, subject):
                       if isinstance(post.get(k), str) and post[k].strip()), "")
         if value and value not in texts:
             texts.append(value[:500])
+        if include_details:
+            for comment in (post.get("comment_items") or [])[:5]:
+                text = comment.get("text")
+                if text and text not in texts:
+                    texts.append(text[:500])
     return (texts[:10], "小红书公开讨论") if texts else ([], "未获取公开讨论")
 
 
@@ -1871,6 +1906,57 @@ def _query_store_series(db: Session, target: dict[str, Any], days: int) -> list[
         item["cvr"] = round(item["orders"] / item["visitors"] * 100, 2) if item["visitors"] > 0 else None
         item["sales"] = round(item["sales"], 2)
     return series
+
+
+def add_watch(db: Session, *, name, platform, url, product_id, product_type):
+    if platform and product_id:
+        existing = db.scalar(select(Watch).filter_by(platform=platform, product_id=product_id))
+        if existing:
+            return {"watch_id": existing.id, "already_watched": True}
+    if url:
+        existing = db.scalar(select(Watch).filter_by(url=url))
+        if existing:
+            return {"watch_id": existing.id, "already_watched": True}
+    elif platform in WATCH_PRODUCT_URLS:
+        url = WATCH_PRODUCT_URLS[platform].format(product_id)
+    try:
+        source, pid = product_identity(url)
+    except ValueError:
+        if platform not in WATCH_PRODUCT_URLS or not re.fullmatch(r"[0-9]{1,100}", product_id):
+            raise
+        url = WATCH_PRODUCT_URLS[platform].format(product_id)
+        source, pid = product_identity(url)
+    if product_id and product_id != pid:
+        raise ValueError("商品编号与链接不一致，请核对后再加入监控")
+    row, duplicate = save_watch(
+        db, name=name, platform=source, product_id=pid, url=url, product_type=product_type
+    )
+    return {"watch_id": row.id, "already_watched": duplicate}
+
+
+def watch_snapshots(db, watch_id):
+    history = history_items(db, watch_id, limit=10)
+    for entry in history:
+        entry["captured_at"] = entry["captured_at"].isoformat() + "Z"
+    return history
+
+
+def _watch_monitor(db, keyword, platform, limit):
+    rows = db.scalars(_watch_query(keyword, platform).limit(limit)).all()
+    fallback = not rows and bool(keyword or platform not in ("all", "auto", ""))
+    if fallback:
+        rows = db.scalars(_watch_query("", None).limit(limit)).all()
+    items = []
+    for row in rows:
+        items.append({
+            "watch_id": row.id, "name": row.name, "platform": row.platform,
+            "url": row.url, "active": row.active, "history": watch_snapshots(db, row.id),
+        })
+    note = "未匹配当前范围，显示最近关注的商品" if fallback and items else ""
+    return {
+        "status": "done", "card_type": "watch_monitor", "has_data": any(i["history"] for i in items),
+        "data": {"items": items, "note": note}, "meta": note or f"已关注 {len(items)} 件商品",
+    }
 
 
 def _watch_query(keyword: str, platform: str | None):
@@ -2177,6 +2263,8 @@ async def execute_block(
     platform = str(params.get("platform") or target.get("platform") or "all").strip()
     metric = str(params.get("metric") or target.get("metric") or "搜索量").strip()
     target = {**target, "keyword": keyword, "platform": platform, "metric": metric}
+    if btype == "watch_monitor":
+        return _watch_monitor(db, keyword, platform, max(1, min(30, int(params.get("limit") or 10))))
     days = int(params.get("days") or 7)
     limit = int(params.get("top_k") or params.get("limit") or (MAX_AUTO_ENRICH if btype == "product_list" else 6))
 
@@ -2749,7 +2837,9 @@ async def execute_block(
                 origin = "本机浏览器提取真实商品评价"
             elif allow_live_mcp:
                 await report("discussion", "正在检索公开讨论样本")
-                snippets, origin = await _discussion(db, subject)
+                snippets, origin = await _discussion(
+                    db, subject, include_details=params.get("xhs_include_details") is True
+                )
                 fresh_data = fresh_data or bool(snippets)
                 await report("discussion", f"获取 {len(snippets)} 条公开讨论", bool(snippets))
         if not snippets and not draft:

@@ -1,3 +1,6 @@
+import { competitorsApi } from "./competitors";
+import { aiWorkspaceApi } from "./aiWorkspace";
+import { listTasks } from "./taskCenter";
 import { apiFetch, getToken } from "./client";
 
 export type ModuleType =
@@ -100,6 +103,7 @@ export interface RunPermissions {
   force_refresh?: boolean;
   allow_paid_detail: boolean;
   allow_paid_reviews: boolean;
+  use_knowledge_base?: boolean;
   allow_live_mcp: boolean;
   allow_browser_detail: boolean;
   allow_vision: boolean;
@@ -330,6 +334,19 @@ export interface ProductCopy {
 }
 
 export const workbenchApi = {
+  listWatches: competitorsApi.listWatches,
+  deleteWatch: competitorsApi.deleteWatch,
+  watchHistory: (id: number, signal: AbortSignal) =>
+    apiFetch<{ history: WatchSnapshot[] }>("/api/competitors/" + id + "/history", { signal }),
+  listBusinessTasks: (page: number, signal: AbortSignal) =>
+    listTasks({ status: "all", store: "", q: "", page }, signal),
+  listCopyHistory: aiWorkspaceApi.listCopyHistory,
+  deleteCopyHistory: aiWorkspaceApi.deleteCopyHistory,
+  createTask: (payload: {
+    title: string; summary: string; store: string; sku: string; platform: string; action_type: string;
+  }) => apiFetch<{ task_id: number; status: string; path: "/tasks" }>("/api/workbench/create-task", {
+    method: "POST", body: JSON.stringify(payload),
+  }),
   addWatch: (payload: { name: string; platform: string; product_id: string; url: string; product_type: string }) =>
     apiFetch<{ watch_id: number; already_watched: boolean }>("/api/workbench/watches", {
       method: "POST", body: JSON.stringify(payload),

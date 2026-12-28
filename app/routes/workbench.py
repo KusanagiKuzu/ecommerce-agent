@@ -9,7 +9,7 @@ from typing import Any
 from fastapi.responses import FileResponse, StreamingResponse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from app.auth.dependencies import get_current_user
@@ -17,7 +17,7 @@ from app.auth.schemas import UserInfo
 from app.deps import get_db
 from app.integrations import browser_capture
 from app.routes import chat, competitors
-from app.services import workbench as svc
+from app.services import business_plans, workbench as svc
 
 router = APIRouter(
     prefix="/api/workbench",
@@ -59,6 +59,22 @@ def get_capture(filename: str):
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
 
 
+class CreateTaskRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    title: str = Field(min_length=1, max_length=200)
+    summary: str = Field(default="", max_length=2000)
+    store: str = Field(min_length=1, max_length=100)
+    sku: str = Field(min_length=1, max_length=100)
+    platform: str = Field(default="", max_length=32)
+    action_type: str = Field(default="advice", min_length=1, max_length=64)
+
+
+@router.post("/create-task")
+def create_task(payload: CreateTaskRequest, user: UserInfo = Depends(get_current_user),
+                db: Session = Depends(get_db)):
+    return business_plans.propose_advice(db, user.username, **payload.model_dump())
+
+
 class ComposeRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     playbook: dict[str, Any]
@@ -70,6 +86,7 @@ class RunOptions(BaseModel):
     allow_live_mcp: bool = False
     allow_concept_draft: bool = False
     allow_paid_detail: bool = Field(default=False, strict=True)
+    use_knowledge_base: bool = Field(default=False, strict=True)
     allow_paid_reviews: bool = Field(default=False, strict=True)
     allow_browser_detail: bool = True
     allow_vision: bool = True
@@ -293,6 +310,7 @@ async def post_run_block(
         payload.block,
         payload.target,
         settings=state.settings, tasks=state.workbench_tasks, owner=user.username,
+        use_knowledge_base=payload.use_knowledge_base, rag_engine=getattr(state, "rag_engine", None),
         allow_live_mcp=payload.allow_live_mcp,
         allow_concept_draft=payload.allow_concept_draft,
         context_outputs=payload.context_outputs,
@@ -322,6 +340,7 @@ def _runner(payload, request, user, db):
     if not hasattr(state, "workbench_tasks"):
         state.workbench_tasks = {}
     options = payload.model_dump(exclude={"playbook"})
+    options["rag_engine"] = getattr(state, "rag_engine", None)
     explicit = payload.model_fields_set & {"allow_browser_detail", "allow_browser_reviews", "allow_vision"}
 
     async def run(emit=None):

@@ -10,8 +10,8 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.db.models import BusinessPlan, Investigation, PlanEvent, User, utc_now
-from app.db.session import begin_immediate
+from app.db.models import BusinessPlan, CaseEvent, EvidenceSnapshot, Investigation, PlanEvent, StoreDaily, User, utc_now
+from app.db.session import begin_immediate, dialect_insert
 from app.routes.investigations import allowed_stores
 from app.services.tool_policy import Approval, Turn, descriptor, digest, evaluate
 
@@ -144,6 +144,13 @@ def propose(db, username, case_id, goal, days, steps, conversation_id=None):
     _validate_goal(goal, days)
     steps = _steps(steps)
     begin_immediate(db)
+    p = _insert_plan(db, username, case_id, goal, days, steps, conversation_id)
+    result = _view(db, p)
+    db.commit()
+    return result
+
+
+def _insert_plan(db, username, case_id, goal, days, steps, conversation_id=None):
     user, case = _access(db, username, case_id)
     if case.status in ("completed", "ignored"):
         raise HTTPException(409, "请先重新打开调查")
@@ -159,7 +166,41 @@ def propose(db, username, case_id, goal, days, steps, conversation_id=None):
         db.rollback()
         raise HTTPException(409, "已有调查计划，请查看进度") from None
     _ask(db, p, utc_now(), "已制定四步调查计划，等候授权", username)
-    result = _view(db, p)
+    return p
+
+
+def propose_advice(db, username, *, title, summary, store, sku, platform, action_type):
+    """同一成员、商品、数据日和建议共用一份待审批计划。"""
+    begin_immediate(db)
+    user = db.scalar(select(User).filter_by(username=username, is_active=True))
+    actual = allowed_stores(db, user).get(store) if user else None
+    if not actual or (platform and platform != actual):
+        raise HTTPException(403, "请核对店铺权限和所属平台")
+    row = db.scalar(select(StoreDaily).filter_by(store=store, sku=sku).order_by(StoreDaily.day.desc()))
+    if row is None:
+        raise HTTPException(422, "该店铺没有这款商品的经营记录")
+    goal = "。".join(filter(None, (title, summary)))
+    key = digest([user.id, action_type, title, summary])
+    now = utc_now()
+    identity = dict(store=store, date=row.day, sku=sku, alert_type="工作台建议-" + key[:24])
+    insert = dialect_insert(db, Investigation).values(
+        **identity, platform=actual, owner=username, status="processing", version=1,
+        created_at=now, updated_at=now,
+    ).on_conflict_do_nothing(index_elements=["store", "date", "sku", "alert_type"])
+    case_id = db.scalar(insert.returning(Investigation.id))
+    if case_id is None:
+        plan = db.scalar(select(BusinessPlan).join(Investigation).filter_by(**identity, platform=actual)
+                         .where(BusinessPlan.owner_id == user.id, BusinessPlan.owner == username))
+        if not plan:
+            raise HTTPException(409, "该建议已有关联调查，请核对任务中心")
+    else:
+        db.add(CaseEvent(store=store, investigation_id=case_id, version=1, actor=username,
+                         status="processing", created_at=now))
+        db.add(EvidenceSnapshot(store=store, investigation_id=case_id, source="store_daily",
+                                source_id=row.id, captured_at=now, severity="info", reason=goal[:512],
+                                rule_context={"action_type": action_type, "title": title, "summary": summary}))
+        plan = _insert_plan(db, username, case_id, goal[:300], 7, _steps(DEFAULT_STEPS))
+    result = {"task_id": plan.id, "status": plan.status, "path": "/tasks"}
     db.commit()
     return result
 

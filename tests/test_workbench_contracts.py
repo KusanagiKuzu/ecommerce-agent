@@ -492,5 +492,154 @@ class WorkbenchPhase2IntegrationTests(unittest.TestCase):
             db.close()
 
 
+class WorkbenchPhase3IntegrationTests(unittest.TestCase):
+    """Independent QA tests for Phase 3: RAG reuse, Task Center reuse, and graceful fallback."""
+
+    def _authed_client(self):
+        app = create_app()
+        client = TestClient(app)
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+        self.assertEqual(login.status_code, 200, login.text)
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        return client, headers
+
+    def test_create_task_reuses_business_plans_idempotently(self):
+        client, headers = self._authed_client()
+        with client:
+            with client.app.state.sessions() as db:
+                db.add(
+                    StoreDaily(
+                        day=date.today() - timedelta(days=1),
+                        store="旗舰店",
+                        platform="tmall",
+                        sku="护眼台灯标准版",
+                        units=15,
+                        sales=1500.0,
+                        product_cost=800.0,
+                        visitors=300,
+                        orders=15,
+                        refunds=0,
+                    )
+                )
+                db.commit()
+
+            payload = {
+                "title": "限时券对冲竞品降价",
+                "summary": "保持标价不降，发放 10 元限时券稳住转化率",
+                "store": "旗舰店",
+                "sku": "护眼台灯标准版",
+                "platform": "tmall",
+                "action_type": "advice",
+            }
+            r1 = client.post("/api/workbench/create-task", headers=headers, json=payload)
+            self.assertEqual(r1.status_code, 200, r1.text)
+            body1 = r1.json()
+            self.assertTrue(body1["task_id"])
+            self.assertEqual(body1["path"], "/tasks")
+
+            # Repeating the same advice must reuse the exact same task_id
+            r2 = client.post("/api/workbench/create-task", headers=headers, json=payload)
+            self.assertEqual(r2.status_code, 200, r2.text)
+            self.assertEqual(r2.json()["task_id"], body1["task_id"])
+
+            # Invalid SKU must fail cleanly with 422
+            bad = client.post(
+                "/api/workbench/create-task",
+                headers=headers,
+                json={**payload, "sku": "不存在的商品SKU"},
+            )
+            self.assertEqual(bad.status_code, 422)
+
+    def test_knowledge_base_injection_cap_and_opt_in(self):
+        db = _make_memory_db()
+        try:
+            fake_rag = Mock()
+            fake_rag.enabled = True
+            fake_rag.search = Mock(return_value=[
+                {"content": "知识片段1：护眼台灯国AA级照度标准"},
+                {"content": "知识片段2：宿舍磁吸款复购率高"},
+                {"content": "知识片段3：高显色指数Ra98是核心卖点"},
+                {"content": "知识片段4：超出上限不应被注入"},
+            ])
+            llm_ok = Mock()
+            llm_ok.chat = Mock(return_value='{"headline": "国AA级磁吸护眼台灯", "points": ["符合国AA级标准"]}')
+            block = {"id": "b2", "type": "market_insight", "stage": 2, "title": "市场解析与评价", "params": {}}
+            ctx = {"market_trend": {"has_data": True, "data": {"markets": [{"platform": "tmall", "sample_count": 5}]}}}
+
+            # Off by default -> rag_engine must not be called
+            res_off = asyncio.run(
+                workbench.execute_block(
+                    db, llm_ok, block, {"keyword": "护眼台灯", "platform": "all"},
+                    context_outputs=ctx, use_knowledge_base=False, rag_engine=fake_rag,
+                )
+            )
+            self.assertEqual(res_off["status"], "done")
+            fake_rag.search.assert_not_called()
+            self.assertNotIn("业务知识库", res_off["source_detail"])
+
+            # Opted-in -> capped at 3 snippets and reflected in source_detail
+            res_on = asyncio.run(
+                workbench.execute_block(
+                    db, llm_ok, block, {"keyword": "护眼台灯", "platform": "all"},
+                    context_outputs=ctx, use_knowledge_base=True, rag_engine=fake_rag,
+                )
+            )
+            self.assertEqual(res_on["status"], "done")
+            fake_rag.search.assert_called_once()
+            self.assertEqual(res_on["source_detail"].get("业务知识库"), "已引用 3 条")
+        finally:
+            db.close()
+
+    def test_knowledge_base_failure_falls_back_gracefully(self):
+        db = _make_memory_db()
+        try:
+            broken_rag = Mock()
+            broken_rag.enabled = True
+            broken_rag.search = Mock(side_effect=RuntimeError("vector store offline"))
+            llm_ok = Mock()
+            llm_ok.chat = Mock(return_value='{"headline": "天猫样本领先", "points": ["可继续推进"]}')
+            block = {"id": "b2", "type": "market_insight", "stage": 2, "title": "市场解析与评价", "params": {}}
+            ctx = {"market_trend": {"has_data": True, "data": {"markets": [{"platform": "tmall", "sample_count": 5}]}}}
+
+            res = asyncio.run(
+                workbench.execute_block(
+                    db, llm_ok, block, {"keyword": "护眼台灯", "platform": "all"},
+                    context_outputs=ctx, use_knowledge_base=True, rag_engine=broken_rag,
+                )
+            )
+            self.assertEqual(res["status"], "done")
+            self.assertTrue(res["has_data"])
+            self.assertNotIn("业务知识库", res["source_detail"])
+        finally:
+            db.close()
+
+    def test_to_float_rejects_masked_douyin_prices_and_keeps_valid_prices(self):
+        for masked in ("1??", "¥1??", "1？？", "¥2**", "1??.9", "?99", "¥1??-2??", "券后1**元"):
+            with self.subTest(masked=masked):
+                self.assertIsNone(workbench._to_float(masked))
+        for raw, expected in (("¥33.80", 33.8), ("1,280.5", 1280.5), (179, 179.0), ("0", 0.0)):
+            with self.subTest(raw=raw):
+                self.assertAlmostEqual(workbench._to_float(raw), expected, places=2)
+
+    def test_vision_prompt_warns_against_masked_price_misread(self):
+        captured_prompts = []
+
+        async def fake_vision(settings, prompt, url):
+            captured_prompts.append(prompt)
+            return {k: "测试描述" for k in workbench.VISION_FIELDS}
+
+        settings = Mock(qwen_api_key="test-key")
+        with patch.object(workbench, "_vision_json", side_effect=fake_vision):
+            res = asyncio.run(
+                workbench.vision_analyze(
+                    settings, "抖音防晒衣", "https://example.com/a.jpg", "douyin", None
+                )
+            )
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("1??", captured_prompts[0])
+        self.assertIn("脱敏", captured_prompts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

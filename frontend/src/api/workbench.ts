@@ -14,6 +14,9 @@ export type ModuleType =
 
 export interface ModuleDef {
   type: ModuleType;
+  produces: string[];
+  requires_any: string[];
+  enhances_with: string[];
   category: "data" | "analysis" | "action";
   category_label: string;
   title: string;
@@ -150,6 +153,7 @@ export interface BootstrapResponse {
   presets: Playbook[];
   saved_playbooks: Playbook[];
   registry: ModuleDef[];
+  modules: ModuleDef[];
   custom_modules: CustomModuleDef[];
   stores: StoreOption[];
   watches: Array<{
@@ -288,7 +292,23 @@ export interface ImportedStore {
   latest_day: string;
 }
 
+export interface CompositionIssue {
+  block_id: string | null;
+  severity: "error";
+  code: "missing_prerequisite" | "wrong_stage_order";
+  message: string;
+  suggested_modules: ModuleType[];
+  suggested_stage: number;
+}
+
+export function validateWorkbenchPlaybook(playbook: Playbook) {
+  return apiFetch<{ ok: boolean; issues: CompositionIssue[] }>("/api/workbench/validate", {
+    method: "POST", body: JSON.stringify({ playbook }),
+  });
+}
+
 export const workbenchApi = {
+  validateWorkbenchPlaybook,
   listStores: () => apiFetch<ImportedStore[]>("/api/workbench/stores"),
   deleteStore: (storeName: string) =>
     apiFetch<{ deleted_rows: number; store: string }>(

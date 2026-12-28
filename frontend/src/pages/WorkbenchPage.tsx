@@ -36,6 +36,7 @@ import {
   type CustomModuleDef,
   type CustomParamDef,
   type FeasibilityResult,
+  type ModuleDef,
   type ModuleType,
   type Playbook,
   type PlaybookBlock,
@@ -828,6 +829,38 @@ function locateSlot(rail: HTMLElement, x: number, y: number): DropSlot | null {
 
 const sources: ModuleType[] = ["market_trend", "product_list", "fetch", "trend"];
 
+function standardBlock(def: ModuleDef, stage: number): PlaybookBlock {
+  return {
+    id: `b_${def.type}_${Date.now()}`,
+    type: def.type,
+    stage,
+    title: def.title,
+    params: { ...def.default_params },
+    needs_approval: def.needs_approval,
+  };
+}
+
+function compositionIssues(blocks: PlaybookBlock[], modules: ModuleDef[]) {
+  return blocks.flatMap(block => {
+    const consumer = modules.find(m => m.type === block.type);
+    if (!consumer?.requires_any?.length) return [];
+    const providers = modules.filter(m => m.produces.some(key => consumer.requires_any.includes(key)));
+    const candidates = blocks.filter(b => providers.some(m => m.type === b.type));
+    if (candidates.some(b => b.stage < block.stage)) return [];
+    const existing = candidates[0];
+    const provider = existing ? providers.find(m => m.type === existing.type) : providers[0];
+    if (!provider) return [];
+    const name = "「" + provider.title + "」";
+    const title = "「" + consumer.title + "」";
+    return [{
+      block, provider, existing,
+      code: existing ? "wrong_stage_order" : "missing_prerequisite",
+      message: existing ? "请把" + name + "移到" + title + "之前的阶段。"
+        : title + "缺少前置数据，建议在前面的阶段加入" + name + "。",
+    }];
+  });
+}
+
 function compactStages(blocks: PlaybookBlock[]) {
   const stages = [...new Set(blocks.map(b => b.stage))].sort((a, b) => a - b);
   return blocks.map(b => ({ ...b, stage: stages.indexOf(b.stage) + 1 }))
@@ -1107,6 +1140,7 @@ export function WorkbenchPage() {
   const [composing, setComposing] = React.useState(false);
   const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
 
+  const [issue] = compositionIssues(playbook?.blocks ?? [], boot?.modules ?? boot?.registry ?? []);
   const stages = Array.from(new Set(playbook?.blocks.map(b => b.stage) ?? []))
     .sort((a, b) => a - b);
   const nextStage = 1 + Math.max(0, ...(playbook?.blocks.map(b => b.stage) ?? []));
@@ -1675,18 +1709,23 @@ export function WorkbenchPage() {
     }
   };
 
+  function repairComposition() {
+    if (!playbook || !issue) return;
+    const { existing, provider, block } = issue;
+    // 与拖拽插入阶段共用半级排序，保存时统一连续编号。
+    const stage = existing && block.stage > 1 ? block.stage - 1 : block.stage - 0.5;
+    const blocks = existing
+      ? playbook.blocks.map(b => b === existing ? { ...b, stage } : b)
+      : [...playbook.blocks, standardBlock(provider, stage)];
+    persistPlaybook({ ...playbook, blocks });
+  }
+
   const handleAddStandardModule = (type: ModuleType) => {
     if (!playbook || !boot) return;
     const def = boot.registry.find((r) => r.type === type);
     if (!def) return;
-    const nextBlock: PlaybookBlock = {
-      id: `b_${type}_${Date.now()}`,
-      type: def.type,
-      stage: type === "product_list" ? 2 : def.category === "data" ? 1 : def.category === "action" ? 3 : 2,
-      title: def.title,
-      params: { ...def.default_params },
-      needs_approval: def.needs_approval,
-    };
+    const stage = type === "product_list" ? 2 : def.category === "data" ? 1 : def.category === "action" ? 3 : 2;
+    const nextBlock = standardBlock(def, stage);
     const nextBlocks = [...playbook.blocks, nextBlock];
     persistPlaybook({ ...playbook, blocks: nextBlocks });
     setAddMenuOpen(false);
@@ -2303,6 +2342,15 @@ export function WorkbenchPage() {
             {!!playbook.target.preferences?.length && <p className="mb-3 text-xs text-[#5C5B56]">
               分析重点　{playbook.target.preferences.join("、")}
             </p>}
+            {issue && (
+              <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-l-2 border-[#B83B2A] bg-[#F8F6F1] px-4 py-2 text-sm leading-6">
+                <span>{issue.message}</span>
+                <button type="button" disabled={busy || !!drag} onClick={repairComposition}
+                  className="shrink-0 py-1 font-medium text-[#973323] underline underline-offset-4 disabled:opacity-50">
+                  {issue.code === "missing_prerequisite" ? "一键补齐前置" : "自动调整顺序"}
+                </button>
+              </div>
+            )}
             <div key={playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;

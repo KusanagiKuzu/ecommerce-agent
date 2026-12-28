@@ -125,6 +125,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     # 一、取数类（眼睛）
     {
         "type": "market_trend",
+        "produces": ["market"],
+        "requires_any": [],
+        "enhances_with": [],
         "category": "data",
         "category_label": "取数",
         "title": "跨市场热度与搜索量",
@@ -135,6 +138,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "fetch",
+        "produces": ["snapshot"],
+        "requires_any": [],
+        "enhances_with": [],
         "category": "data",
         "category_label": "取数",
         "title": "实时商品动向",
@@ -145,6 +151,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "product_list",
+        "produces": ["products"],
+        "requires_any": [],
+        "enhances_with": ["market"],
         "category": "data",
         "category_label": "取数",
         "title": "热销商品列表分析",
@@ -155,6 +164,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "trend",
+        "produces": ["store_series"],
+        "requires_any": [],
+        "enhances_with": [],
         "category": "data",
         "category_label": "取数",
         "title": "店内销量与转化走势",
@@ -166,6 +178,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     # 二、分析类（大脑）
     {
         "type": "market_insight",
+        "produces": ["insight"],
+        "requires_any": ["market"],
+        "enhances_with": [],
         "category": "analysis",
         "category_label": "分析",
         "title": "市场解析与评价",
@@ -176,6 +191,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "compare",
+        "produces": ["comparison"],
+        "requires_any": [],
+        "enhances_with": ["products", "snapshot"],
         "category": "analysis",
         "category_label": "分析",
         "title": "竞品横向对比",
@@ -186,6 +204,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "review",
+        "produces": ["feedback"],
+        "requires_any": [],
+        "enhances_with": ["products"],
         "category": "analysis",
         "category_label": "分析",
         "title": "差评与消费者偏好提取",
@@ -197,6 +218,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     # 三、产出与决策类（手脚）
     {
         "type": "product_design",
+        "produces": ["design"],
+        "requires_any": ["market", "products"],
+        "enhances_with": ["feedback", "insight", "comparison"],
         "category": "action",
         "category_label": "产出",
         "title": "新品设计与开发方案",
@@ -207,6 +231,9 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
     },
     {
         "type": "advice",
+        "produces": ["advice"],
+        "requires_any": [],
+        "enhances_with": ["store_series", "market", "products", "comparison", "feedback"],
         "category": "action",
         "category_label": "产出",
         "title": "应对建议与毛利测算",
@@ -313,6 +340,33 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
     for block in blocks:
         block["stage"] = ranks[block["stage"]]
     return plan
+
+
+def validate_playbook_composition(playbook: dict[str, Any]) -> dict[str, Any]:
+    blocks = _normalize_plan(deepcopy(playbook)).get("blocks", [])
+    issues = []
+    for block in blocks:
+        module = REGISTRY_MAP.get(block.get("type"))
+        if not module or not module["requires_any"]:
+            continue
+        required = set(module["requires_any"])
+        providers = [m["type"] for m in MODULE_REGISTRY if required.intersection(m["produces"])]
+        present = {b["type"] for b in blocks if b.get("type") in providers}
+        if any(b.get("type") in present and b["stage"] < block["stage"] for b in blocks):
+            continue
+        suggestions = [kind for kind in providers if kind in present] or providers
+        names = "或".join(f"「{REGISTRY_MAP[kind]['title']}」" for kind in suggestions)
+        title = module["title"]
+        issues.append({
+            "block_id": block.get("id"),
+            "severity": "error",
+            "code": "wrong_stage_order" if present else "missing_prerequisite",
+            "message": (f"请把{names}移到「{title}」之前的阶段。" if present else
+                        f"「{title}」缺少前置数据，请在前面的阶段加入{names}。"),
+            "suggested_modules": suggestions,
+            "suggested_stage": max(1, block["stage"] - 1),
+        })
+    return {"ok": not any(i["severity"] == "error" for i in issues), "issues": issues}
 
 
 for preset in PRESET_PLAYBOOKS:
@@ -726,6 +780,7 @@ def bootstrap_data(db: Session, owner: str) -> dict[str, Any]:
         "presets": deepcopy(PRESET_PLAYBOOKS),
         "saved_playbooks": saved,
         "registry": MODULE_REGISTRY,
+        "modules": MODULE_REGISTRY,
         "custom_modules": custom_modules,
         "capability_matrix": CAPABILITY_MATRIX,
         "stores": list(stores.values()),
@@ -2081,29 +2136,36 @@ async def execute_block(
     btype = block.get("type", "fetch")
     params = block.get("params") or {}
     ctx = {}
-    samples = []
+    required = REGISTRY_MAP.get(btype, {}).get("requires_any", [])
+    available_inputs = set()
     for key, output in (context_outputs or {}).items():
         if not isinstance(output, dict):
             continue
         data = output.get("data") if "data" in output else output
         data = data if isinstance(data, dict) else {}
         kind = key.split(":", 1)[0]
-        if kind in DATA_TYPES:
+        if kind in DATA_TYPES or kind in ("compare", "review"):
             available = output.get("has_data")
             if available is None:  # 兼容只传 data 的旧客户端
                 available = any(row.get("sample_count", 0) > 0 for row in data.get("markets", [])) or bool(
                     data.get("items") or data.get("series") or data.get("live_count") or data.get("price") is not None
                 )
-            samples.append(available is True)
-        if data and not (kind == "product_list" and output.get("has_data") is False):
+            if available is True:
+                available_inputs.update(REGISTRY_MAP[kind]["produces"])
+            if required and available is not True:
+                continue
+        if data and not (kind in ("product_list", "fetch") and output.get("has_data") is False):
             ctx[key] = data
+            if btype == "market_insight" and kind == "market_trend":
+                ctx.setdefault(kind, data)
 
     draft = btype in GENERATION_TYPES and allow_concept_draft
-    if btype != "review" and btype in GENERATION_TYPES and samples and not any(samples) and not draft:
+    if required and not draft and available_inputs.isdisjoint(required):
+        names = "或".join(f"「{m['title']}」" for m in MODULE_REGISTRY if set(required).intersection(m["produces"]))
         return {
             "status": "blocked_no_data",
             "has_data": False,
-            "message": "前序取数未获取到有效样本，已暂停生成，避免凭空编造",
+            "message": f"缺少有效的前置数据，请先运行{names}并确认有样本。",
         }
     if draft:
         ctx = {}
@@ -2240,7 +2302,7 @@ async def execute_block(
         return {
             "status": "done",
             "card_type": "insight_card",
-            "has_data": not draft and any(samples),
+            "has_data": not draft and bool(available_inputs),
             "concept_draft": draft,
             "meta": f"聚焦：{focus}",
             "data": {"headline": headline, "points": points},
@@ -2429,7 +2491,7 @@ async def execute_block(
         return {
             "status": "done",
             "card_type": "design_card",
-            "has_data": not draft and any(samples),
+            "has_data": not draft and bool(available_inputs),
             "concept_draft": draft,
             "meta": f"定位：{price_tier}  基于前序 {len(ctx)} 项分析",
             "data": design_card,
@@ -2532,6 +2594,8 @@ async def execute_block(
                 "fallback_note": fallback_note,
                 "live_count": len(live_rows),
                 "series": chart_points,
+                "keyword": keyword,
+                "platform": fetch_platform,
                 "live_items": live_rows[:3],
             },
             "source_detail": {
@@ -2569,9 +2633,17 @@ async def execute_block(
     # 8. 竞品横向对比（compare）
     if btype == "compare":
         rows = _match_watches(db, target, limit) if keyword else []
-        products = ctx.get("product_list") or {}
-        if not rows and (keyword or products.get("store_ranking")) and products.get("keyword", keyword) == keyword:
-            for item in products.get("items") or []:
+        for kind, field, origin in (("product_list", "items", "前序商品列表"), ("fetch", "live_items", "前序实时商品动向")):
+            if rows:
+                break
+            products = next((
+                data for key, data in ctx.items()
+                if (key == kind or key.startswith(f"{kind}:"))
+                and data.get(field)
+                and data.get("keyword", keyword) == keyword
+                and (kind != "product_list" or keyword or data.get("store_ranking"))
+            ), {})
+            for item in products.get(field) or []:
                 if len(rows) >= limit:
                     break
                 if not isinstance(item, dict) or not (item.get("name") or item.get("title")):
@@ -2583,7 +2655,7 @@ async def execute_block(
                     "delta_pct": item.get("delta_pct"),
                     "promo": item.get("promo") or "",
                     "updated_at": item.get("updated_at"),
-                    "source": item.get("source") or "前序商品列表",
+                    "source": item.get("source") or origin,
                 })
         return {
             "status": "done",
@@ -2744,6 +2816,14 @@ async def execute_block(
 
     # 10. 应对建议与毛利测算（advice）
     series = [] if draft else _query_store_series(db, target, 7)
+    if series:
+        available_inputs.add("store_series")
+    if not draft and not available_inputs and context_outputs:
+        return {
+            "status": "blocked_no_data",
+            "has_data": False,
+            "message": "近七天店铺和前序模块均无有效数据，已暂停生成建议。",
+        }
     total_sales = sum(s["sales"] for s in series)
     total_cost = sum(s["cost"] for s in series)
     margin_pct = round((total_sales - total_cost) / total_sales * 100, 1) if total_sales > 0 and total_cost > 0 else None
@@ -2772,7 +2852,7 @@ async def execute_block(
     return {
         "status": "done",
         "card_type": "advice_card",
-        "has_data": not draft and any(samples),
+        "has_data": not draft and bool(available_inputs),
         "concept_draft": draft,
         "meta": f"毛利基线 {margin_pct}%" if margin_pct is not None else "基于现有经营与行情数据",
         "data": {"headline": headline, "detail": detail, "margin_pct": margin_pct},

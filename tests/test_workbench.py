@@ -1675,7 +1675,8 @@ class WorkbenchApiTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 result = client.post("/api/workbench/run-block", headers=headers, json={
                     "block": {"type": kind}, "target": {"platform": "jd", "keyword": "旅行杯"},
-                    "context_outputs": {"product_list": {"has_data": True, "data": {"items": [{"name": "旅行杯"}]}},
+                    "context_outputs": {"market_trend": {"has_data": True, "data": {"markets": [{"platform": "jd", "platform_label": "京东", "sample_count": 3}]}},
+                                        "product_list": {"has_data": True, "data": {"items": [{"name": "旅行杯"}]}},
                                         "market_insight": {"headline": "测试"}},
                 }).json()
                 self.assertTrue(result["source_detail"])

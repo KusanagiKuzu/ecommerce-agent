@@ -124,6 +124,11 @@ def get_bootstrap(
     return svc.bootstrap_data(db, user.username)
 
 
+@router.post("/validate")
+def validate_playbook(payload: SavePlaybookRequest):
+    return svc.validate_playbook_composition(payload.playbook)
+
+
 @router.post("/compose")
 def post_compose(
     payload: ComposeRequest,

@@ -75,6 +75,7 @@ class Settings:
     qwen_api_key: str = field(default="", repr=False)
     qwen_base_url: str = "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
     qwen_vision_model: str = "qwen4-max"
+    qwen_asr_model: str = "qwen3-asr-flash"
 
     rag_embedding_api_key: str = field(default="", repr=False)
     rag_embedding_provider: str = ""
@@ -110,6 +111,7 @@ class Settings:
             qwen_api_key=os.environ.get("QWEN_API_KEY", "").strip(),
             qwen_base_url=os.environ.get("QWEN_BASE_URL", "").strip() or cls.qwen_base_url,
             qwen_vision_model=os.environ.get("QWEN_VISION_MODEL", "").strip() or cls.qwen_vision_model,
+            qwen_asr_model=os.environ.get("QWEN_ASR_MODEL", "").strip() or cls.qwen_asr_model,
             deepseek_model=os.environ.get("DEEPSEEK_MODEL", "deepseek-chat").strip() or "deepseek-chat",
             deepseek_url=os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip()
             or "https://api.deepseek.com",

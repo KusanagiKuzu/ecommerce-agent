@@ -474,8 +474,8 @@ def _mask_key(key: str) -> str:
 
 
 def _check_role(role: str) -> None:
-    if role not in ("text_llm", "vision_llm"):
-        raise ValueError("请选择文本分析模型或主图识图模型")
+    if role not in ("text_llm", "vision_llm", "asr_llm"):
+        raise ValueError("请选择文本分析模型、主图识图模型或语音识别模型")
 
 
 def _model_config(db, role, env=None):
@@ -485,8 +485,10 @@ def _model_config(db, role, env=None):
     row = db.execute(select(table).where(table.c.provider_role == role)).mappings().first() or {}
     if role == "text_llm":
         url, model, key = env.deepseek_url, env.deepseek_model, env.deepseek_key
-    else:
+    elif role == "vision_llm":
         url, model, key = env.qwen_base_url, env.qwen_vision_model, env.qwen_api_key
+    else:
+        url, model, key = env.qwen_base_url, env.qwen_asr_model, env.qwen_api_key
     return {
         "base_url": row.get("base_url") or url,
         "model": row.get("model") or model,
@@ -513,7 +515,7 @@ def _vision_config(db: Session, env=None) -> Settings:
 
 def get_model_settings_view(db: Session) -> dict:
     view = {}
-    for role in ("text_llm", "vision_llm"):
+    for role in ("text_llm", "vision_llm", "asr_llm"):
         cfg = _model_config(db, role)
         key = cfg.pop("api_key")
         view[role] = {**cfg, "configured": bool(key), "api_key_masked": _mask_key(key)}
@@ -552,11 +554,26 @@ def test_model_settings(db: Session, role: str, *, base_url: str = "", model: st
         return {"ok": False, "message": "请先填写密钥"}
     try:
         url = _model_url(base_url or cfg["base_url"])
+        target_model = model.strip() or cfg["model"]
+        if role == "asr_llm":
+            from .workbench_multimodal import build_silent_wav_data_uri
+
+            payload_json = {
+                "model": target_model,
+                "messages": [{"role": "user", "content": [
+                    {"type": "input_audio", "input_audio": {"data": build_silent_wav_data_uri()}},
+                ]}],
+                "asr_options": {"language": "zh", "enable_itn": True},
+            }
+        else:
+            payload_json = {
+                "model": target_model, "max_tokens": 1,
+                "messages": [{"role": "user", "content": "你好"}],
+            }
         response = httpx.post(
             url + "/chat/completions", timeout=10, follow_redirects=False,
             headers={"Authorization": f"Bearer {key}"},
-            json={"model": model.strip() or cfg["model"], "max_tokens": 1,
-                  "messages": [{"role": "user", "content": "你好"}]},
+            json=payload_json,
         )
         if response.is_success and response.json().get("choices"):
             return {"ok": True, "message": "连接成功"}
@@ -1098,20 +1115,53 @@ def _product_reply(products):
 
 
 def compose_playbook(llm, message, current_playbook, available_stores, custom_modules=None, *,
-                     db=None, chat_mode: str = "auto", rag_engine=None, owner_id=""):
+                     db=None, chat_mode: str = "auto", rag_engine=None, owner_id="",
+                     images: list[str] | None = None):
     from .workbench_brief import (
         align_store_target, is_store_focused, normalize_plan_brief, resolve_store_from_message,
         sanitize_chat_history, should_run_brief_stage,
     )
+    from .workbench_multimodal import analyze_chat_images
     from .workbench_reply import sanitize_assistant_reply
 
+    def answer(text, *, image_analysis: str = ""):
+        reply = sanitize_assistant_reply(text, mode="chat") or _SCOPE_QUESTION
+        payload = {"mode": "chat", "reply": reply, "assistant_reply": reply,
+                   "playbook": current_playbook, "needs_approval": False}
+        if image_analysis:
+            payload["image_analysis"] = image_analysis
+        return payload
+
+    raw_message = (message or "").strip()
+    image_summary = ""
+    if images:
+        vision_cfg = (
+            _model_config(db, "vision_llm")
+            if db is not None
+            else (lambda env: {
+                "base_url": env.qwen_base_url, "model": env.qwen_vision_model, "api_key": env.qwen_api_key,
+            })(Settings.from_env())
+        )
+        try:
+            image_summary = analyze_chat_images(vision_cfg, images, raw_message)
+        except (ValueError, RuntimeError) as exc:
+            return answer(str(exc))
+
+    if image_summary:
+        user_part = raw_message or "请分析我上传的图片，总结图中的关键信息，并说明是否需要据此搭建或调整分析方案。"
+        effective_message = f"{user_part}\n\n[用户附带图片解析结果]\n{image_summary}"
+    else:
+        effective_message = raw_message
+
     history = sanitize_chat_history(current_playbook.get("chat_history"))
-    store = resolve_store_from_message(message, available_stores)
+    store = resolve_store_from_message(effective_message, available_stores)
     scope = store or (current_playbook.get("target") or {}).get("store", "")
-    if "所有店铺" in message or "全部店铺" in message:
+    if "所有店铺" in effective_message or "全部店铺" in effective_message:
         scope = ""
     products = _store_products(db, scope, "all", 30, allowed_stores=available_stores) if db is not None else []
     context = {"products": products, "last_outputs": _output_summaries(current_playbook.get("last_outputs"))}
+    if image_summary:
+        context["image_analysis"] = image_summary
     plan_input = {k: v for k, v in current_playbook.items() if k not in ("last_outputs", "chat_history")}
     current_validation = validate_playbook_composition(plan_input)
     use_agentic_rag = bool(
@@ -1124,21 +1174,16 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
             from .workbench_kb import retrieve_workbench_knowledge
 
             kb_result = retrieve_workbench_knowledge(
-                rag_engine, db, message, chat_mode=chat_mode, owner_id=owner_id, top_k=3,
+                rag_engine, db, effective_message, chat_mode=chat_mode, owner_id=owner_id, top_k=3,
             )
         except Exception as exc:
             logger.warning("Workbench knowledge unavailable: %s", type(exc).__name__)
 
-    def answer(text):
-        reply = sanitize_assistant_reply(text, mode="chat") or _SCOPE_QUESTION
-        return {"mode": "chat", "reply": reply, "assistant_reply": reply,
-                "playbook": current_playbook, "needs_approval": False}
-
     brief = None
     if (chat_mode in ("plan", "auto") and llm and getattr(llm, "api_key", True)
-            and should_run_brief_stage(message, history, plan_input, current_validation, available_stores)):
+            and should_run_brief_stage(effective_message, history, plan_input, current_validation, available_stores)):
         brief = normalize_plan_brief(
-            llm, message=message, history=history, current_playbook=plan_input,
+            llm, message=effective_message, history=history, current_playbook=plan_input,
             current_validation=current_validation, available_stores=available_stores,
             kb_context=kb_result.get("context_text", ""),
         )
@@ -1149,25 +1194,25 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
                 blocking = any(re.search(r"品类|商品|店铺|关键词|目标|keyword|store|category|product|target|scope", item)
                                for item in brief.missing_info)
                 if brief.intent == "clarify_needed" or (blocking and brief.followup_question):
-                    return answer(brief.followup_question or _SCOPE_QUESTION)
+                    return answer(brief.followup_question or _SCOPE_QUESTION, image_analysis=image_summary)
 
-    result = _compose(llm, message, plan_input, current_validation, available_stores,
+    result = _compose(llm, effective_message, plan_input, current_validation, available_stores,
                       custom_modules, context, store, chat_mode=chat_mode, history=history,
                       kb_result=kb_result, brief=brief.model_dump() if brief else None,
                       rag_engine=rag_engine if use_agentic_rag else None,
                       db=db if use_agentic_rag else None, owner_id=owner_id)
     result.setdefault("mode", "plan")
     if result["mode"] == "chat":
-        return answer(result["reply"])
+        return answer(result["reply"], image_analysis=image_summary)
     plan = _normalize_plan(result["playbook"])
     old = current_playbook.get("target") or {}
     target = plan.setdefault("target", {})
     old_kw = str(old.get("keyword") or "").strip()
-    own_store = bool(store) or bool(re.search(r"店内|本店|全店|销量最高|最热销|热卖|自己店铺", message))
-    confirming_prior = bool(re.search(r"就是这个|就这个|就按这款|就这款|刚才那款|之前说过的|按刚才", message))
+    own_store = bool(store) or bool(re.search(r"店内|本店|全店|销量最高|最热销|热卖|自己店铺", effective_message))
+    confirming_prior = bool(re.search(r"就是这个|就这个|就按这款|就这款|刚才那款|之前说过的|按刚才", effective_message))
     if not old_kw and not own_store:
         history_turns = [h["content"] for h in history if h["role"] == "user" or confirming_prior]
-        text = "\n".join([message] + history_turns).lower()
+        text = "\n".join([effective_message] + history_turns).lower()
         product_names = {str(p.get("name") or "").strip().lower() for p in products}
         scopes = [target] + [b["params"] for b in plan.get("blocks", []) if b.get("type") in REGISTRY_MAP]
         for scope_params in scopes:
@@ -1220,6 +1265,8 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
     result["reply"] = result["assistant_reply"] = sanitize_assistant_reply(
         result["reply"], mode="plan", playbook=plan,
     )
+    if image_summary:
+        result["image_analysis"] = image_summary
     return result
 
 

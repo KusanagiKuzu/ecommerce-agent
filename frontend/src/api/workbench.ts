@@ -112,7 +112,7 @@ export interface RunPermissions {
 export interface Playbook {
   permissions?: RunPermissions;
   last_outputs?: Record<string, BlockOutput>;
-  chat_history?: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  chat_history?: Array<{ id: string; role: "user" | "assistant"; text: string; image_count?: number }>;
   is_new: boolean;
   id: string;
   name: string;
@@ -135,7 +135,7 @@ export interface StoreOption {
   skus: string[];
 }
 
-export type ModelRole = "text_llm" | "vision_llm";
+export type ModelRole = "text_llm" | "vision_llm" | "asr_llm";
 
 export interface ModelView {
   configured: boolean;
@@ -486,11 +486,24 @@ export const workbenchApi = {
 
   bootstrap: () => apiFetch<BootstrapResponse>("/api/workbench/bootstrap"),
 
-  compose: (message: string, playbook: Playbook, chat_mode?: "auto" | "plan" | "chat") =>
+  compose: (message: string, playbook: Playbook, chat_mode?: "auto" | "plan" | "chat", images?: string[]) =>
     apiFetch<ComposeResponse>("/api/workbench/compose", {
       method: "POST",
-      body: JSON.stringify({ message, playbook, chat_mode }),
+      body: JSON.stringify(
+        images && images.length > 0
+          ? { message, playbook, chat_mode, images }
+          : { message, playbook, chat_mode },
+      ),
     }),
+
+  transcribeAudio: (audio: Blob, filename = "voice.webm") => {
+    const body = new FormData();
+    body.append("file", audio, filename);
+    return apiFetch<{ text: string; model: string }>("/api/workbench/transcribe", {
+      method: "POST",
+      body,
+    });
+  },
 
   runBlock: (payload: Partial<RunPermissions> & {
     block: PlaybookBlock;

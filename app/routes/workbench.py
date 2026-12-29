@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi.responses import StreamingResponse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -17,7 +17,7 @@ from app.auth.dependencies import get_current_admin, get_current_user
 from app.auth.schemas import UserInfo
 from app.deps import get_db
 from app.routes import chat, competitors
-from app.services import business_plans, workbench as svc
+from app.services import business_plans, workbench as svc, workbench_multimodal
 
 router = APIRouter(
     prefix="/api/workbench",
@@ -27,7 +27,7 @@ router = APIRouter(
 
 
 class ModelRequest(BaseModel):
-    role: Literal["text_llm", "vision_llm"]
+    role: Literal["text_llm", "vision_llm", "asr_llm"]
     base_url: str = Field(default="", max_length=300)
     model: str = Field(default="", max_length=120)
     api_key: str | None = Field(default=None, max_length=500, repr=False)
@@ -86,7 +86,8 @@ def create_task(payload: CreateTaskRequest, user: UserInfo = Depends(get_current
 
 class ComposeRequest(BaseModel):
     chat_mode: Literal["auto", "plan", "chat"] = "auto"
-    message: str = Field(min_length=1, max_length=2000)
+    message: str = Field(default="", max_length=2000)
+    images: list[str] = Field(default_factory=list, max_length=3)
     playbook: dict[str, Any]
 
 
@@ -217,6 +218,8 @@ def post_compose(
     user: UserInfo = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if not payload.message.strip() and not payload.images:
+        raise HTTPException(422, "请输入内容或上传图片")
     stores = [row["store"] for row in svc.list_stores(db, user)]
     llm = getattr(request.app.state, "llm", None)
     return svc.compose_playbook(
@@ -225,11 +228,29 @@ def post_compose(
         payload.playbook,
         stores,
         chat_mode=payload.chat_mode,
+        images=payload.images,
         custom_modules=svc.list_custom_modules(db, user.username),
         db=db,
         rag_engine=getattr(request.app.state, "rag_engine", None),
         owner_id=user.username,
     )
+
+
+@router.post("/transcribe")
+def post_transcribe(
+    file: UploadFile = File(...),
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    try:
+        data = file.file.read(workbench_multimodal.MAX_AUDIO_BYTES + 1)
+        return workbench_multimodal.transcribe_audio(
+            svc._model_config(db, "asr_llm"), data, file.content_type or "", file.filename or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @router.post("/clarify")

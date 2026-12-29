@@ -1,3 +1,4 @@
+import { ChatComposer } from "@/components/workbench/ChatComposer";
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
 import { PlanDraftCard, type PlanDraftState } from "@/components/workbench/PlanDraftCard";
@@ -33,7 +34,6 @@ import {
   Play,
   Plus,
   RotateCw,
-  Send,
   Settings,
   SlidersHorizontal,
   TrendingUp,
@@ -66,6 +66,7 @@ interface ChatItem {
   id: string;
   role: "user" | "assistant";
   text: string;
+  image_count?: number;
 }
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -1485,6 +1486,7 @@ function WorkbenchContent() {
   }
 
   const [drafts, setDrafts] = React.useState<Record<string, PlanDraftState>>({});
+  const [chatImages, setChatImages] = React.useState<Record<string, string[]>>({});
   const [input, setInput] = React.useState("");
   const [composing, setComposing] = React.useState(false);
   const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
@@ -2158,30 +2160,36 @@ function WorkbenchContent() {
     setDrafts(prev => prev[messageId] ? { ...prev, [messageId]: { ...prev[messageId], status: "dismissed" } } : prev);
   }
 
-  const handleSend = async (customText?: string, overrideHistory?: ChatItem[]) => {
+  const handleSend = async (customText?: string, overrideHistory?: ChatItem[], attachedImages?: string[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
     const baseHistory = overrideHistory ?? chat;
     const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
     const text = (customText ?? input).trim();
-    if (!text || busy) return;
+    const images = attachedImages ?? [];
+    if ((!text && !images.length) || busy) return;
     setChatEdit(undefined);
     if (!overrideHistory) setInput("");
     setComposing(true);
-    setHint("正在整理回复……");
-    function newMessage(role: ChatItem["role"], text: string): ChatItem {
+    setHint(images.length ? "正在识别图片并整理回复……" : "正在整理回复……");
+    function newMessage(role: ChatItem["role"], content: string, imageCount?: number): ChatItem {
       const id = crypto.randomUUID();
       if (!overrideHistory) freshMessages.current.add(id);
-      return { id, role, text };
+      return imageCount ? { id, role, text: content, image_count: imageCount } : { id, role, text: content };
     }
-    const history = [...baseHistory, newMessage("user", text)];
+    const displayText = text || (images.length > 1 ? `请帮我分析这 ${images.length} 张截图` : "请帮我分析这张截图");
+    const userMsg = newMessage("user", displayText, images.length || undefined);
+    if (images.length) {
+      setChatImages(prev => ({ ...prev, [userMsg.id]: images }));
+    }
+    const history = [...baseHistory, userMsg];
     const updateHistory = current.id ? queueSave : activate;
     updateHistory({ ...playbook, chat_history: history });
     try {
       const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
         mode?: "chat" | "plan";
         assistant_reply?: string;
-      } = await workbenchApi.compose(text, playbook, "auto");
+      } = await workbenchApi.compose(text, playbook, "auto", images.length ? images : undefined);
       setHint("");
       const reply = newMessage("assistant", res.assistant_reply ?? res.reply);
       const showReply = async (plan: Playbook) => {
@@ -2476,9 +2484,26 @@ function WorkbenchContent() {
                   <button type="button" onClick={() => setChatEdit(undefined)}>取消</button>
                 </form>;
               }
+              const attached = chatImages[item.id];
               return <ChatMessageMotion key={item.id} isNew={freshMessages.current.has(item.id)} className={userMessage ? "ml-auto w-fit max-w-[94%]" : undefined}>
                 <div className={"whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]" +
                   (userMessage ? " rounded-lg bg-[#EFEDE7] px-4 py-3" : "")}>
+                  {attached && attached.length > 0 ? (
+                    <div className="mb-2 flex flex-wrap gap-2">
+                      {attached.map((src, imgIdx) => (
+                        <img
+                          key={imgIdx}
+                          src={src}
+                          alt={`已发送截图 ${imgIdx + 1}`}
+                          className="h-24 w-auto max-w-[180px] rounded-md border border-[#DFDDD6] bg-white object-cover"
+                        />
+                      ))}
+                    </div>
+                  ) : userMessage && item.image_count ? (
+                    <div className="mb-1.5 text-[11px] text-[#5C5B56]">
+                      已附带 {item.image_count} 张截图
+                    </div>
+                  ) : null}
                   {typing?.id === item.id ? typing.text : item.text}
                 </div>
                 {!userMessage && drafts[item.id] && typing?.id !== item.id && (
@@ -2569,48 +2594,14 @@ function WorkbenchContent() {
                 <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
               </aside>
             )}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleSend();
-              }}
-              className="rounded-xl border border-[#DFDDD6] bg-[#FFFFFF] shadow-[0_2px_8px_rgba(22,22,20,0.04)] transition-[border-color,box-shadow] focus-within:border-[#161614] focus-within:shadow-[0_6px_20px_rgba(22,22,20,0.08)] motion-reduce:transition-none"
-            >
-              <textarea
-                rows={1}
-                value={input}
-                onChange={(e) => {
-                  setInput(e.target.value);
-                  e.currentTarget.style.height = "auto";
-                  e.currentTarget.style.height = Math.min(e.currentTarget.scrollHeight, 160) + "px";
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    e.currentTarget.style.height = "auto";
-                    handleSend();
-                  }
-                }}
-                disabled={composing || !!viewingInstance}
-                placeholder="提问、分析店铺数据，或描述想搭建的分析方案（Shift+Enter 换行）"
-                className="wb-scroll block max-h-40 w-full resize-none bg-transparent px-3.5 pt-3 pb-2.5 text-[13px] leading-relaxed text-[#161614] placeholder:text-[#8A8882] outline-none"
-              />
-              <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-3 py-2">
-                <span className="truncate text-[11px] text-[#8A8882]">
-                  涉及改动右侧方案时会先出草案由你确认
-                </span>
-                <button
-                  type="submit"
-                  disabled={busy || !input.trim()}
-                  className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors active:scale-[0.96] motion-reduce:transition-none ${input.trim()
-                    ? "bg-[#161614] text-white hover:bg-[#2A2A27]"
-                    : "bg-[#F4F3EE] text-[#9C9A93]"}`}
-                  title="发送"
-                >
-                  <Send className="size-3.5" strokeWidth={1.75} />
-                </button>
-              </div>
-            </form>
+            <ChatComposer
+              value={input}
+              onChange={setInput}
+              disabled={composing || !!viewingInstance}
+              sendingDisabled={busy || !!viewingInstance}
+              onSubmit={(text, imgs) => void handleSend(text, undefined, imgs)}
+              onTranscribe={(audio, filename) => workbenchApi.transcribeAudio(audio, filename)}
+            />
           </div>
         </aside>
 

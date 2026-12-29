@@ -137,9 +137,15 @@ function ModelCard({ role, view, admin, onSaved }: {
     }
   }
 
+  const roleTitles: Record<ModelRole, string> = {
+    text_llm: "文本分析模型",
+    vision_llm: "图片与视觉模型（视觉 API）",
+    asr_llm: "语音识别模型（语音 API）",
+  };
+
   return <section className={card}>
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="text-sm font-semibold">{role === "text_llm" ? "文本分析模型" : "主图识图模型（视觉 API）"}</h3>
+      <h3 className="text-sm font-semibold">{roleTitles[role]}</h3>
       <span className={view.configured ? "text-[#0F5C43]" : "text-[#78766E]"}>{view.configured ? "已配置" : "未配置"}</span>
     </div>
     {admin && <fieldset disabled={busy} className="mt-4 grid min-w-0 gap-3 text-[#5C5B56]" onChange={() => setMessage("")}>
@@ -624,9 +630,9 @@ function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChan
       {retry}
       {!models && !failed && <p>正在读取模型设置…</p>}
       {models && !models.can_edit && <p className="text-[#5C5B56]">仅管理员可修改全局密钥</p>}
-      {models && (["text_llm", "vision_llm"] as const).map(role =>
-        <ModelCard key={role} role={role} view={models[role]} admin={models.can_edit}
-          onSaved={view => setModels(prev => prev && { ...prev, [role]: view })} />)}
+      {models && (["text_llm", "vision_llm", "asr_llm"] as const).map(role =>
+        models[role] ? <ModelCard key={role} role={role} view={models[role]} admin={models.can_edit}
+          onSaved={view => setModels(prev => prev && { ...prev, [role]: view })} /> : null)}
     </Tabs.Content>
     <Tabs.Content value={tabs[3]} className={panel}>
       {retry}

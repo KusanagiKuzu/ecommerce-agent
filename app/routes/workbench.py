@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi.responses import StreamingResponse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
@@ -18,6 +18,7 @@ from app.auth.schemas import UserInfo
 from app.deps import get_db
 from app.routes import chat, competitors
 from app.services import business_plans, workbench as svc
+from app.services.task_center import TaskFilter, list_tasks
 
 router = APIRouter(
     prefix="/api/workbench",
@@ -82,6 +83,43 @@ class CreateTaskRequest(BaseModel):
 def create_task(payload: CreateTaskRequest, user: UserInfo = Depends(get_current_user),
                 db: Session = Depends(get_db)):
     return business_plans.propose_advice(db, user.username, **payload.model_dump())
+
+
+class TaskActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, gt=0)
+    action: Literal["approve", "renew", "deny", "pause", "resume", "cancel", "retry"]
+
+
+@router.get("/tasks")
+def list_workbench_tasks(
+    status: TaskFilter = "all",
+    store: str = Query("", max_length=100),
+    q: str = Query("", max_length=128),
+    page: int = Query(1, ge=1, le=1_000_000),
+    page_size: int = Query(20, ge=1, le=100),
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return list_tasks(db, user.username, status=status, store=store, q=q, page=page, page_size=page_size)
+
+
+@router.get("/tasks/{case_id}")
+def get_workbench_task(case_id: int, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    plan = business_plans.read(db, user.username, case_id)
+    if not plan:
+        raise HTTPException(404, "经营任务不存在")
+    return plan
+
+
+@router.post("/tasks/{case_id}/action")
+def act_workbench_task(
+    case_id: int,
+    payload: TaskActionRequest,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return business_plans.change(db, user.username, case_id, payload.version, payload.action)
 
 
 class ComposeRequest(BaseModel):
@@ -154,6 +192,7 @@ class WatchRequest(competitors.WatchCreate):
     product_id: str = Field(default="", max_length=120)
     url: str = Field(default="", max_length=1000)
     product_type: str = Field(default="未分类", min_length=1, max_length=120)
+    initial_snapshot: dict[str, Any] | None = None
 
 
 @router.post("/watches")

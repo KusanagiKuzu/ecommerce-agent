@@ -1578,6 +1578,8 @@ function WorkbenchContent() {
   }
   const [settingsTab, setSettingsTab] = React.useState("我的店铺");
   const [demoPlan, setDemoPlan] = React.useState<Playbook>();
+  // 保留应用前的草案，回退预览不改动已保存方案的应用状态。
+  const [demoDraft, setDemoDraft] = React.useState<PlanDraftState>();
   const [demoInput, setDemoInput] = React.useState("");
   const [demoImages, setDemoImages] = React.useState<string[]>([]);
   const finishImport = React.useCallback(() => {
@@ -2389,7 +2391,7 @@ function WorkbenchContent() {
     }
     if (demoPlan) {
       const draft = exampleDraft(demoPlan, boot.registry, userMsg);
-      setDrafts(prev => ({ ...prev, [draft.messageId]: draft }));
+      setDemoDraft(draft);
       setDemoPlan({ ...demoPlan, chat_history: draft.playbook.chat_history });
       setDemoInput("");
       setTourStep(5);
@@ -2639,6 +2641,56 @@ function WorkbenchContent() {
     settingsOpen={tourStep === 8 && !!gate} dragging={tourStep === 7 && !!drag}
     skipped={tourStep === skippedFeedback}
     toolsOpen={inTools} connected={canCollect && live} showingSources={sourcesTab}
+    onBack={() => {
+      setSkippedFeedback(undefined);
+      switch (tourStep) {
+        case 1:
+        case 2:
+          setDrawerOpen(false);
+          setTourStep(tourStep === 1 ? "welcome" : 1);
+          break;
+        case 3:
+          setSettingsTab("我的店铺");
+          setDrawer("settings");
+          setTourStep(2);
+          break;
+        case 4:
+          setDemoPlan(undefined);
+          setSettingsTab("模型与 API");
+          setDrawer("settings");
+          setTourStep(3);
+          break;
+        case 5:
+          setDemoPlan(plan => plan && { ...plan, chat_history: [] });
+          setDemoDraft(undefined);
+          setDemoInput("");
+          setDemoImages([]);
+          setTourStep(4);
+          break;
+        case 6:
+          if (!demoDraft) return;
+          setAddMenuOpen(false);
+          setDemoPlan({ ...demoDraft.playbook, blocks: [] });
+          setTourStep(5);
+          break;
+        case 7:
+          setAddMenuOpen(false);
+          setTourStep(6);
+          break;
+        case 8:
+          setGate(undefined);
+          setTourStep(7);
+          break;
+        case 9:
+          setDrawerOpen(false);
+          setTourStep(8);
+          break;
+        case 10:
+          setDrawerOpen(false);
+          setTourStep(9);
+          break;
+      }
+    }}
     onSources={() => setSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
     onAttachSampleImage={dataUrl => {
       if (demoImages.length >= MAX_IMAGES) return false;
@@ -2680,6 +2732,7 @@ function WorkbenchContent() {
       setDrawerOpen(false);
       setAddMenuOpen(false);
       setDemoPlan(undefined);
+      setDemoDraft(undefined);
       setDemoInput("");
       setDemoImages([]);
       setTourStep(undefined);
@@ -2761,6 +2814,7 @@ function WorkbenchContent() {
             </p>}
             {chat.map((item, idx) => {
               const userMessage = item.role === "user";
+              const draft = demoPlan && demoDraft?.messageId === item.id ? demoDraft : drafts[item.id];
               let prevUserIdx = idx - 1;
               while (prevUserIdx >= 0 && chat[prevUserIdx].role !== "user") prevUserIdx--;
               if (canEditChat && chatEdit?.id === item.id) {
@@ -2798,11 +2852,11 @@ function WorkbenchContent() {
                   ) : null}
                   {typing?.id === item.id ? typing.text : item.text}
                 </div>
-                {!userMessage && drafts[item.id] && typing?.id !== item.id && (
+                {!userMessage && draft && typing?.id !== item.id && (
                   <PlanDraftCard
-                    draft={drafts[item.id]}
+                    draft={draft}
                     disabled={!demoPlan && (busy || !!viewingInstance)}
-                    onApply={() => applyDraft(drafts[item.id])}
+                    onApply={() => applyDraft(draft)}
                     onDismiss={() => dismissDraft(item.id)}
                   />
                 )}

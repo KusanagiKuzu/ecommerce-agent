@@ -75,6 +75,7 @@ interface Props {
   onFill: () => void;
   onAttachSampleImage: (dataUrl: string) => boolean;
   onContinue: () => void;
+  onBack: () => void;
   onExit: () => void;
 }
 
@@ -170,7 +171,7 @@ function SampleActions({ onFill, onAttachSampleImage }: Pick<Props, "onFill" | "
   </div>;
 }
 
-export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onAttachSampleImage, onContinue, onExit }: Props) {
+export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onAttachSampleImage, onContinue, onBack, onExit }: Props) {
   const info = steps[step];
   const body = menuOpen ? "点选任意一个模块，试着把它拼到画布上。加入后，你就可以调整它的位置。"
     : settingsOpen ? "这里可以调整外部搜索的主词、勾选细分词、指定分析侧重，以及控制是否开启联网深度采集，帮你精准控费。"
@@ -182,9 +183,10 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
   React.useLayoutEffect(() => {
     const panel = card.current;
     if (!panel) return;
-    const target = anchor ? document.querySelector<HTMLElement>(`[data-tour="${anchor}"]`) : null;
+    const findTarget = () => anchor ? document.querySelector<HTMLElement>(`[data-tour="${anchor}"]`) : null;
+    let target = findTarget();
     const handles = '[data-tour="drag-handle"]';
-    const handle = step === 7 ? target?.querySelector<HTMLElement>(handles) : null;
+    const firstHandle = () => step === 7 ? target?.querySelector<HTMLElement>(handles) : null;
     let frame = 0;
     function measure() {
       if (!panel) return;
@@ -196,7 +198,7 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
       const style = placeCard(rect, panel.offsetWidth, panel.offsetHeight, step === 2 || step === 3 || toolsOpen);
       if (rect && (step === 7 || settingsOpen)) {
         if (rect.left >= panel.offsetWidth + 28) {
-          style.top = Math.max(12, Math.min((handle?.getBoundingClientRect().top ?? rect.top) - 24,
+          style.top = Math.max(12, Math.min((firstHandle()?.getBoundingClientRect().top ?? rect.top) - 24,
             window.innerHeight - panel.offsetHeight - 12));
         } else {
           // 窄屏上长轨道和设置条可能高于视口，给引导卡留出可滚动的区域。
@@ -229,17 +231,28 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
       event.preventDefault();
       items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
     }
-    (handle ?? target)?.scrollIntoView({ block: settingsOpen ? "start" : "center", inline: "nearest", behavior: "instant" });
-    if (anchor === "apply-draft-btn") {
-      const chat = target?.closest(".wb-scroll");
-      if (chat) chat.scrollTop = chat.scrollHeight;
-    }
-    panel.focus({ preventScroll: true });
-    measure();
     const observer = new ResizeObserver(schedule);
     observer.observe(panel);
-    if (target) observer.observe(target);
-    if (target?.parentElement) observer.observe(target.parentElement);
+    function revealTarget() {
+      (firstHandle() ?? target)?.scrollIntoView({ block: settingsOpen ? "start" : "center", inline: "nearest", behavior: "instant" });
+      if (anchor === "apply-draft-btn") {
+        const chat = target?.closest(".wb-scroll");
+        if (chat) chat.scrollTop = chat.scrollHeight;
+      }
+      if (target) observer.observe(target);
+      if (target?.parentElement) observer.observe(target.parentElement);
+      measure();
+    }
+    panel.focus({ preventScroll: true });
+    revealTarget();
+    // 切换设置页签时，目标按钮可能在引导卡布局之后才挂载。
+    const pending = anchor && !target ? new MutationObserver(() => {
+      target = findTarget();
+      if (!target) return;
+      pending?.disconnect();
+      revealTarget();
+    }) : undefined;
+    pending?.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", schedule, true);
     document.addEventListener("focusin", guard, true);
@@ -247,6 +260,7 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
     document.addEventListener("keydown", keyboard, true);
     return () => {
       cancelAnimationFrame(frame);
+      pending?.disconnect();
       observer.disconnect();
       window.removeEventListener("resize", schedule);
       window.removeEventListener("scroll", schedule, true);
@@ -296,8 +310,13 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
           <LockKeyhole size={16} aria-hidden />请完成高亮处操作以继续
         </p>}
       </div>
-      <div className="h-1 overflow-hidden rounded-full bg-[#E6E4DD]">
-        <div className="h-full bg-[#0F5C43]" style={{ width: `${progress / 10 * 100}%` }} />
+      <div className="flex items-center gap-3">
+        {typeof step === "number" && !dragging && (
+          <button type="button" onClick={onBack} className="rounded px-2 py-1 text-xs leading-6 text-[#5C5B56] hover:bg-[#F8F7F4] hover:text-[#161614]">上一步</button>
+        )}
+        <div className="h-1 flex-1 overflow-hidden rounded-full bg-[#E6E4DD]">
+          <div className="h-full bg-[#0F5C43]" style={{ width: `${progress / 10 * 100}%` }} />
+        </div>
       </div>
     </section>
   </div>;

@@ -1,4 +1,7 @@
 import * as React from "react";
+import { MarketTrendCard, metrics, type Metric } from "@/components/workbench/MarketTrendCard";
+import { WorkbenchSkeleton } from "@/components/workbench/WorkbenchSkeleton";
+import "@/components/workbench/workbench-motion.css";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useNavigate } from "react-router-dom";
@@ -17,6 +20,9 @@ import {
   LogOut,
   MessageSquare,
   Package,
+  Pencil,
+  Search,
+  Undo2,
   Play,
   Plus,
   RotateCw,
@@ -557,8 +563,6 @@ function AdviceTask({ title, summary, target, stores, openTasks }: {
   </fieldset>;
 }
 
-const metrics = ["月销量", "月销售额", "平均成交价"] as const;
-type Metric = typeof metrics[number];
 
 function normalizeMetric(value: unknown): Metric {
   const name = String(value).trim().toLowerCase();
@@ -620,6 +624,7 @@ function OutputBody({ onMetric, output, block, actions, stores, hasOfficialRevie
     return (
       <div className="mt-4 pt-3 border-t border-[#E6E4DD] text-xs text-[#5C5B56]">
         {output.message || "正在准备「" + block.title + "」……"}
+        <WorkbenchSkeleton type={output.card_type ?? block.type} />
       </div>
     );
   }
@@ -638,65 +643,7 @@ function OutputBody({ onMetric, output, block, actions, stores, hasOfficialRevie
   return (
     <div className="mt-4 pt-4 border-t border-[#E6E4DD]">
       {/* 1. 跨市场热度与搜索量 */}
-      {cardType === "market_trend" && (
-        <div className="space-y-3">
-          <div className="flex flex-wrap gap-1" role="group" aria-label="排名指标">
-            {metrics.map(m => <button key={m} type="button" disabled={actions.busy}
-              aria-pressed={data.metric === m} onClick={() => onMetric(m)}
-              className="rounded-md bg-[#F8F7F4] px-3 py-1 text-xs text-[#161614] aria-pressed:bg-[#0F5C43] aria-pressed:text-white">
-              {m}
-            </button>)}
-          </div>
-          {typeof data.proxy_note === "string" && (
-            <div className="text-xs px-3 py-2 rounded bg-[#F8F7F4] border border-[#E6E4DD] text-[#5C5B56]">
-              {data.proxy_note}
-            </div>
-          )}
-          <div className="space-y-2.5">
-            {(
-              (data.markets as Array<{
-                platform: string;
-                platform_label: string;
-                indicator: string;
-                sample_count: number;
-                avg_price: number | null;
-                monthly_sales: number | null;
-                sample_sales: number | null;
-                gmv: number | null;
-                progress: number;
-                status: string;
-              }>) || []
-            ).map((m) => {
-              const leading = m.platform === data.top_platform;
-              const pct = m.progress;
-              return (
-                <div key={m.platform} className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
-                    <span className="whitespace-nowrap font-medium text-[#161614]">{m.platform_label}</span>
-                    {leading && <span className="whitespace-nowrap rounded bg-[#EBF4F0] px-1.5 py-0.5 text-[11px] text-[#0F5C43]">当前领先</span>}
-                    <div className="ml-auto flex flex-wrap justify-end gap-x-2 text-[#5C5B56]">
-                      {m.monthly_sales != null ? (
-                        <span className="whitespace-nowrap">月销 {m.monthly_sales.toLocaleString()}</span>
-                      ) : m.sample_sales != null ? (
-                        <span className="whitespace-nowrap">样本销量 {m.sample_sales.toLocaleString()}</span>
-                      ) : <span className="whitespace-nowrap">{m.sample_count} 款样本</span>}
-                      {m.gmv != null && <span className="whitespace-nowrap">销售额 ¥{m.gmv.toLocaleString()}</span>}
-                      {m.avg_price != null && <span className="whitespace-nowrap">均价 ¥{m.avg_price.toFixed(2)}</span>}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2 text-xs text-[#5C5B56]">
-                    <div className="h-1.5 min-w-0 flex-1 rounded-full bg-[#F2F0EB] overflow-hidden">
-                      <div className="h-full rounded-full" style={{ width: pct + "%",
-                        backgroundColor: leading ? "#0F5C43" : "#161614" }} />
-                    </div>
-                    <span>{m.status}</span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
+      {cardType === "market_trend" && <MarketTrendCard data={data} busy={actions.busy} onMetric={onMetric} />}
 
       {/* 2. AI 市场解析与评价 */}
       {cardType === "insight_card" && (
@@ -1568,7 +1515,13 @@ export function WorkbenchPage() {
   React.useEffect(() => setCollapsed(new Set()), [playbook?.id]);
   const [expandedParams, setExpandedParams] = React.useState<Record<string, boolean>>({});
   const [addMenuOpen, setAddMenuOpen] = React.useState(false);
-  const [drawer, setDrawer] = React.useState<"settings" | "archives" | ToolTab>();
+  // 退出动画期间保留原抽屉内容。
+  const [drawer, setDrawerContent] = React.useState<"settings" | "archives" | ToolTab>("archives");
+  const [drawerOpen, setDrawerOpen] = React.useState(false);
+  function setDrawer(next?: typeof drawer) {
+    if (next) setDrawerContent(next);
+    setDrawerOpen(!!next);
+  }
 
   // 自定义模块创建器状态
   const [customModalOpen, setCustomModalOpen] = React.useState(false);
@@ -2427,17 +2380,17 @@ export function WorkbenchPage() {
   const customPlans = boot.saved_playbooks;
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
-      {/* 顶部极简导航：52px */}
-      <header className="sticky top-0 z-20 shrink-0 h-[52px] px-5 sm:px-8 bg-[#F8F7F4] border-b border-[#E6E4DD] flex items-center justify-between gap-4">
+
+      <header className="sticky top-0 z-20 shrink-0 h-14 sm:h-16 px-4 sm:px-8 bg-[#F8F7F4] border-b border-[#E6E4DD] flex items-center justify-between gap-4">
         <div className="flex items-center gap-3 shrink-0">
-          <span className="text-[16px] font-semibold tracking-tight text-[#161614]">AURA</span>
-          <span className="text-xs text-[#8A8882] hidden sm:inline">商品动向工作台</span>
+          <span className="text-lg font-semibold text-[#161614]">AURA</span>
+          <span className="border-l border-[#D5D2C9] pl-3 text-sm text-[#5C5B56] hidden sm:inline">商品动向工作台</span>
         </div>
 
         <div className="flex items-center gap-1">
           <button type="button" onClick={() => { setArchiveQuery(""); setDrawer("archives"); }}
             className="whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
-            分析档案{runInstances.length > 0 && `（${runInstances.length}）`}
+            分析档案（{runInstances.length}）
           </button>
           <button type="button" onClick={() => setDrawer("监控清单")}
             className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
@@ -2455,9 +2408,9 @@ export function WorkbenchPage() {
       </header>
 
       {/* 双栏主工作区 */}
-      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-1">
+      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)] xl:grid-cols-[400px_minmax(0,1fr)] lg:grid-rows-1">
         {/* 左侧：AI 指挥对话 */}
-        <section className="min-w-0 lg:h-full lg:overflow-hidden lg:col-span-5 xl:col-span-4 border-b lg:border-b-0 lg:border-r border-[#E6E4DD] px-5 sm:px-7 py-6 flex flex-col">
+        <section className="min-w-0 lg:h-full lg:overflow-hidden border-b lg:border-b-0 lg:border-r border-[#E6E4DD] px-5 sm:px-7 py-6 flex flex-col">
           <div className="shrink-0">
             <div className="space-y-2 border-b border-[#E6E4DD] pb-4 text-[13px]">
               <div className="flex items-center justify-between">
@@ -2465,25 +2418,25 @@ export function WorkbenchPage() {
                 <button type="button" disabled={switchingBlocked || Boolean(creating)} onClick={createPlan}
                   className="active:scale-[0.98] rounded px-2 py-1 hover:bg-[#F2F0EB]">{creating ? "正在新建……" : "新建方案"}</button>
               </div>
-              <div className="max-h-44 lg:max-h-[18vh] overflow-y-auto">
+              <div className="wb-scroll max-h-44 lg:max-h-[18vh] overflow-y-auto">
                 {!customPlans.length && <p className="text-xs text-[#5C5B56]">还没有保存的方案</p>}
                 {customPlans.map(plan => (
-                  <div key={plan.id} className="flex items-center gap-2">
+                  <div key={plan.id} className={`flex items-center gap-2 border-l-[3px] ${playbook.id === plan.id
+                    ? "border-l-[#161614]! bg-[#EFEDE7] font-medium" : "border-l-transparent! hover:bg-[#F2F0EB]"}`}>
                     <button type="button" disabled={switchingBlocked} onClick={() => handleSelectPreset(plan)}
-                      className={"min-w-0 flex-1 truncate rounded p-2 text-left hover:bg-[#F2F0EB] " +
-                        (playbook.id === plan.id ? "bg-[#F2F0EB] font-medium" : "")}>
+                      aria-current={playbook.id === plan.id} className="min-w-0 flex-1 truncate p-2 text-left">
                       {plan.name}{writing === plan.id ? "（正在保存）" : plan.is_new && !isWholeStore(plan) ? "（待确认）" : ""}
                       {plan.target.keyword && !plan.name.includes(plan.target.keyword) ? "　" + plan.target.keyword : ""}
                     </button>
                     {runsByPlan[plan.id]?.running && <span className="shrink-0 text-xs text-[#0F5C43]">运行中</span>}
                     <button type="button" disabled={switchingBlocked || runsByPlan[plan.id]?.running} onClick={() => removePlan(plan)}
-                      className="p-2 text-xs text-[#5C5B56] hover:text-[#B83B2A]">删除</button>
+                      className="wb-actions p-2 text-xs text-[#5C5B56] hover:text-[#B83B2A]">删除</button>
                   </div>
                 ))}
               </div>
             </div>
           </div>
-          <div ref={messages} className="min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
+          <div ref={messages} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
             {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
               输入你想研究的品类和目标。
             </p>}
@@ -2504,20 +2457,20 @@ export function WorkbenchPage() {
                   <button type="button" onClick={() => setChatEdit(undefined)}>取消</button>
                 </form>;
               }
-              return <div key={item.id}>
+              return <div key={item.id} className={userMessage ? "ml-auto w-fit max-w-[94%]" : undefined}>
                 <div className={"whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]" +
-                  (userMessage ? " rounded-lg bg-[#F2F0EB] px-4 py-3" : "")}>
+                  (userMessage ? " rounded-lg bg-[#EFEDE7] px-4 py-3" : "")}>
                   {typing?.id === item.id ? typing.text : item.text}
                 </div>
-                {canEditChat && <div className="mt-1 flex gap-4 text-[11px] text-[#8A8882]">
+                {canEditChat && <div className={`wb-actions mt-1 flex gap-4 text-xs text-[#5C5B56] ${userMessage ? "justify-end" : ""}`}>
                   {userMessage ? (
-                    <button type="button" className="py-1 hover:text-[#0F5C43]"
-                      onClick={() => setChatEdit({ id: item.id, text: item.text })}>编辑</button>
+                    <button type="button" className="flex items-center gap-1 py-1 hover:text-[#0F5C43]"
+                      onClick={() => setChatEdit({ id: item.id, text: item.text })}><Pencil aria-hidden="true" className="size-3" />编辑</button>
                   ) : prevUserIdx >= 0 && (
-                    <button type="button" className="py-1 hover:text-[#0F5C43]"
-                      onClick={() => handleSend(chat[prevUserIdx].text, chat.slice(0, prevUserIdx))}>重新生成</button>
+                    <button type="button" className="flex items-center gap-1 py-1 hover:text-[#0F5C43]"
+                      onClick={() => handleSend(chat[prevUserIdx].text, chat.slice(0, prevUserIdx))}><RotateCw aria-hidden="true" className="size-3" />重新生成</button>
                   )}
-                  <button type="button" className="py-1 hover:text-[#B83B2A]" onClick={() => withdrawMessage(idx)}>撤回</button>
+                  <button type="button" className="flex items-center gap-1 py-1 hover:text-[#B83B2A]" onClick={() => withdrawMessage(idx)}><Undo2 aria-hidden="true" className="size-3" />撤回</button>
                 </div>}
               </div>;
             })}
@@ -2528,6 +2481,10 @@ export function WorkbenchPage() {
               </p>
             )}
             {hint && <p role="status" className="text-[13px] leading-[1.65] text-[#5C5B56]">{hint}</p>}
+            {composing && <div role="status" className="flex items-center gap-1.5 py-2">
+              <span className="wb-dot" /><span className="wb-dot" /><span className="wb-dot" />
+              <span className="sr-only">正在思考</span>
+            </div>}
             {(runningAll || steps.length > 0 || interrupted) && (
               <section className="rounded-lg border border-[#E6E4DD] bg-white p-3 text-[13px] leading-[1.65]">
                 <button disabled={runningAll} aria-expanded={expanded} className="text-left font-medium"
@@ -2609,7 +2566,7 @@ export function WorkbenchPage() {
                 e.preventDefault();
                 handleSend();
               }}
-              className="rounded-lg px-3.5 py-2 bg-[#FFFFFF] border border-[#E6E4DD] focus-within:border-[#161614] flex items-center gap-2 transition-colors"
+              className="rounded-lg px-3.5 py-2 bg-[#FFFFFF] border border-[#E6E4DD] focus-within:border-[#161614] flex items-center gap-2 focus-within:shadow-[0_3px_12px_rgba(22,22,20,0.08)] transition-[border-color,box-shadow] motion-reduce:transition-none"
             >
               <input
                 type="text"
@@ -2617,12 +2574,12 @@ export function WorkbenchPage() {
                 onChange={(e) => setInput(e.target.value)}
                 disabled={composing || !!viewingInstance}
                 placeholder="说一个商品、指标或市场，自动编排右侧方案"
-                className="flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
               <button
                 type="submit"
                 disabled={busy || !input.trim()}
-                className="p-1.5 rounded-md text-[#5C5B56] hover:text-[#161614] cursor-pointer disabled:opacity-40 transition-colors"
+                className={`shrink-0 rounded-md p-2 transition-colors ${input.trim() ? "bg-[#161614] text-white" : "text-[#8A8882]"}`}
                 title="发送"
               >
                 <Send className="h-4 w-4" strokeWidth={1.6} />
@@ -2632,7 +2589,7 @@ export function WorkbenchPage() {
         </section>
 
         {/* 右侧：模块化积木方案轨道 */}
-        <section ref={canvas} className="min-w-0 lg:h-full lg:overflow-y-auto lg:col-span-7 xl:col-span-8 px-5 sm:px-9 py-6 flex flex-col justify-between">
+        <section ref={canvas} className="min-w-0 lg:h-full lg:overflow-y-auto wb-scroll px-5 sm:px-9 py-6 flex flex-col justify-between">
           {!playbook.id ? (
             <div className="m-auto max-w-sm py-14 text-center text-[13px] leading-relaxed text-[#5C5B56]">
               <h1 className="mb-2 text-base font-medium text-[#161614]">还没有保存的方案</h1>
@@ -2827,6 +2784,7 @@ export function WorkbenchPage() {
               {stages.map(stage => {
                 const group = playbook.blocks.filter(b => b.stage === stage);
                 if (!group.length) return null;
+                const hasResults = group.some(block => outputs[block.id]?.status === "done");
                 const slot = drag?.slot?.stage === stage ? drag.slot : null;
                 const cells: (PlaybookBlock | null)[] = [...group];
                 if (slot && drag) {
@@ -2838,15 +2796,13 @@ export function WorkbenchPage() {
                   <React.Fragment key={stage}>
                   {insertionZone(stage)}
                   <section data-stage={stage}
-                    className={`-mx-2 rounded-lg border p-2 transition-colors ${slot ? "border-[#0F5C43]" : "border-transparent"}`}>
-                    <h2 className={`mb-3 rounded px-2 py-1 text-xs font-medium tabular-nums ${slot ? "bg-[#EBF4F0] text-[#0F5C43]" : "text-[#5C5B56]"}`}>
-                      {slot ? (
-                        <>松手并入阶段 {stageLabel(stage)}<span className="ml-3">并行执行</span></>
-                      ) : (
-                        <>阶段 {stageLabel(stage)}
-                          {group.length > 1 && <span className="ml-3">{group.length} 个模块并行</span>}
-                        </>
-                      )}
+                    className={`relative -mx-2 rounded-lg border py-2 pr-2 pl-8 sm:pl-10 transition-colors ${slot ? "border-[#0F5C43]!" : "border-transparent!"}`}>
+                    <span aria-hidden="true" className={`absolute left-3 top-9 bottom-0 w-px ${hasResults ? "bg-[#0F5C43]" : "bg-[#D5D2C9]"}`} />
+                    <h2 className={`mb-3 flex min-h-6 items-center gap-2 text-xs font-medium ${slot || hasResults ? "text-[#0F5C43]" : "text-[#5C5B56]"}`}>
+                      <span className="absolute left-0 grid size-6 place-items-center rounded-md border border-current tabular-nums">
+                        <span className="sr-only">阶段 </span>{stageLabel(stage)}
+                      </span>
+                      {slot ? "松手并入阶段，并行执行" : group.length > 1 ? `${group.length} 个模块并行` : "单独执行"}
                     </h2>
                     <div className={cells.length > 1 ? "grid grid-cols-1 xl:grid-cols-2 gap-4" : ""}>
                       {cells.map(blk => {
@@ -2875,7 +2831,7 @@ export function WorkbenchPage() {
                         }[blk.type] ?? {};
                         const raw = outputs[blk.id];
                         const out = raw?.card_type === "market_trend" ? rankMarkets(raw, metric) : raw;
-                        const num = String(idx + 1).padStart(2, "0");
+
                         const isLast = idx === playbook.blocks.length - 1;
                         const isRunning = out?.status === "running";
                         const isDragging = drag?.block === blk;
@@ -2896,12 +2852,6 @@ export function WorkbenchPage() {
 
                         return (
                           <div key={blk.id} data-card={blk.id} data-cell={isDragging ? "gap" : "card"} className="flex min-w-0 items-stretch gap-3 sm:gap-4">
-                            <div className="flex flex-col items-center pt-4 w-7 shrink-0 select-none">
-                              <span className="font-mono tabular-nums text-xs font-medium text-[#8A8882]">
-                                {num}
-                              </span>
-                              {!isLast && <div className="w-px flex-1 mt-2 bg-[#E6E4DD]" />}
-                            </div>
 
                             {isDragging && drag && (
                               <div aria-hidden="true" style={{ minHeight: drag.box.height }}
@@ -2917,11 +2867,12 @@ export function WorkbenchPage() {
                                 transform: "scale(1.02)", zIndex: 60, pointerEvents: "none",
                                 boxShadow: "0 6px 18px rgba(22,22,20,0.10)",
                               } : undefined}
-                              className={`min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
-                                isDragging || isRunning ? "border-[#161614]" : executing
-                                  ? "border-[#E6E4DD] opacity-45 pointer-events-none select-none" : "border-[#E6E4DD]"
+                              className={`relative min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
+                                isDragging || isRunning ? "border-[#161614]!" : executing
+                                  ? "border-[#E6E4DD] opacity-100 pointer-events-none select-none" : "border-[#E6E4DD]"
                               }`}
                             >
+                              {isRunning && <div aria-hidden="true" className="wb-scan-line" />}
                               {folded && <div className="flex items-center gap-3">
                                 <span className="max-w-[55%] truncate text-sm font-semibold">{blk.title}</span>
                                 <span className="min-w-0 flex-1 truncate text-xs text-[#5C5B56]">
@@ -3366,49 +3317,53 @@ export function WorkbenchPage() {
         </div>
       )}
 
-      <Dialog.Root open={!!drawer} onOpenChange={open => { if (!open) setDrawer(undefined); }}>
+      <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-30 bg-black/20" />
+          <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />
           <Dialog.Content aria-describedby={undefined}
-            onOpenAutoFocus={event => {
-              if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches)
-                (event.target as HTMLElement).animate([{ transform: "translateX(100%)" }, { transform: "translateX(0)" }],
-                  { duration: 180, easing: "ease-out" });
-            }}
-            className="fixed inset-y-0 right-0 z-40 flex w-96 max-w-full flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
+
+            className="wb-drawer-panel wb-scroll fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
             <div className="flex items-center justify-between">
-              <Dialog.Title className="text-sm font-semibold">{drawer === "settings" ? "数据源与设置" : drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
+              <Dialog.Title className="text-base font-semibold">{drawer === "settings" ? "数据源与设置" : drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
               <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56] hover:text-[#161614]">
                 <X className="h-4 w-4" strokeWidth={1.6} />
               </Dialog.Close>
             </div>
             {drawer === "archives" ? <div className="space-y-4 text-xs">
-              <input type="search" aria-label="搜索分析档案" placeholder="搜索方案名称或参数" value={archiveQuery}
-                onChange={event => setArchiveQuery(event.target.value)}
-                className="w-full rounded-md border border-[#D5D2C9] bg-[#F8F7F4] px-3 py-2.5 text-sm focus:border-[#0F5C43]" />
+              <p className="text-[#5C5B56]">共 {runInstances.length} 份独立归档 · 删除方案不影响档案</p>
+              <div className="relative">
+                <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-[#8A8882]" />
+                <input type="search" aria-label="搜索分析档案" placeholder="搜索方案名称或参数" value={archiveQuery}
+                  onChange={event => setArchiveQuery(event.target.value)}
+                  className="w-full rounded-md border border-[#D5D2C9] bg-[#F8F7F4] pl-9 pr-3 py-2.5 text-sm focus:border-[#0F5C43]" />
+              </div>
               {historyError && <p role="alert" className="text-[#B83B2A]">{historyError}</p>}
               {!archives.length && !historyError && <p className="py-4 text-[#5C5B56]">
                 {query ? "没有匹配的分析档案" : "暂无分析档案"}
               </p>}
               {archives.map(row => (
                 <article key={row.id} className="space-y-2 break-words rounded-md border border-[#E6E4DD] p-4">
-                  <h3 className="text-sm font-medium">{row.snapshot.name}</h3>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="min-w-0 text-sm font-medium">{row.snapshot.name}</h3>
+                    {!customPlans.some(plan => plan.id === row.playbook_id) &&
+                      <span className="rounded bg-[#F8EEE9] px-2 py-1 text-[#934D39]">原方案已删</span>}
+                  </div>
                   <p className="leading-relaxed text-[#5C5B56]">{row.summary}</p>
                   <div className="flex flex-wrap justify-between gap-2 tabular-nums text-[#5C5B56]">
                     <span>{row.snapshot.blocks.length} 个模块</span>
                     <time dateTime={row.created_at}>{runTime(row)}</time>
                   </div>
-                  <div className="flex items-center gap-5 border-t border-[#E6E4DD] pt-1">
+                  <div className="flex items-center gap-4 flex-wrap border-t border-[#E6E4DD] pt-1">
                     <button type="button" disabled={archiveBlocked} className="py-2 font-medium text-[#0F5C43] disabled:opacity-50"
                       onClick={() => {
                         setDrawer(undefined);
                         setAddMenuOpen(false);
                         setViewingInstance(row);
                         canvas.current?.scrollTo(0, 0);
-                      }}>查看</button>
-                    <button type="button" disabled={archiveBlocked} className="py-2 hover:text-[#0F5C43] disabled:opacity-50"
+                      }}>查看档案</button>
+                    <button type="button" disabled={archiveBlocked} className="py-2 text-[#5C5B56] hover:text-[#161614] disabled:opacity-50"
                       onClick={() => saveArchive(row)}>另存为方案</button>
-                    <button type="button" className="ml-auto py-2 text-[#B83B2A]" onClick={() => removeInstance(row)}>删除</button>
+                    <button type="button" className="ml-auto py-2 text-[#934D39]" onClick={() => removeInstance(row)}>删除</button>
                   </div>
                 </article>
               ))}

@@ -1,11 +1,13 @@
 import * as React from "react";
 import { ImagePlus, Mic, Send, Square, X } from "lucide-react";
 
-const MAX_IMAGES = 3;
+export const MAX_IMAGES = 3;
 const MAX_IMAGE_EDGE = 1600;
 const MAX_RECORD_SECONDS = 60;
+const demoVoiceNote = "语音转写暂不可用，已填入示例文字";
 
 interface ChatComposerProps {
+  imageState?: [string[], React.Dispatch<React.SetStateAction<string[]>>];
   value: string;
   onChange: (next: string) => void;
   disabled: boolean;
@@ -82,6 +84,7 @@ export function ChatComposer({
   sendingDisabled,
   onSubmit,
   onTranscribe,
+  imageState,
 }: ChatComposerProps) {
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -93,7 +96,8 @@ export function ChatComposer({
   const valueRef = React.useRef(value);
   valueRef.current = value;
 
-  const [images, setImages] = React.useState<string[]>([]);
+  const localImages = React.useState<string[]>([]);
+  const [images, setImages] = imageState ?? localImages;
   const [dragging, setDragging] = React.useState(false);
   const [recording, setRecording] = React.useState(false);
   const [transcribing, setTranscribing] = React.useState(false);
@@ -149,7 +153,7 @@ export function ChatComposer({
     if (nextUrls.length) {
       setImages(prev => [...prev, ...nextUrls].slice(0, MAX_IMAGES));
     }
-  }, [images.length]);
+  }, [images.length, setImages]);
 
   const stopRecording = React.useCallback((cancel = false) => {
     cancelledRef.current = cancel;
@@ -208,7 +212,7 @@ export function ChatComposer({
             const existing = valueRef.current.trim();
             const merged = existing ? `${existing} ${spoken}` : spoken;
             onChange(merged);
-            setStatusNote("");
+            setStatusNote(result.model === "demo" ? demoVoiceNote : "");
             window.requestAnimationFrame(() => {
               const el = textareaRef.current;
               if (el) {
@@ -383,7 +387,7 @@ export function ChatComposer({
       />
 
       <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-3 py-2">
-        <span className={`truncate text-[11px] ${statusNote && !transcribing ? "text-[#B83B2A]" : "text-[#8A8882]"}`}>
+        <span className={`truncate text-[11px] ${statusNote && !transcribing && statusNote !== demoVoiceNote ? "text-[#B83B2A]" : "text-[#8A8882]"}`}>
           {statusNote || "支持 Ctrl+V 粘贴截图与语音转文字，改方案前会先出草案"}
         </span>
         <div className="flex shrink-0 items-center gap-1.5">

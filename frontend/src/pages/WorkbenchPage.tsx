@@ -1,5 +1,5 @@
 import { OnboardingTour, type TourStep } from "@/components/workbench/OnboardingTour";
-import { ChatComposer } from "@/components/workbench/ChatComposer";
+import { ChatComposer, MAX_IMAGES } from "@/components/workbench/ChatComposer";
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import { DragCardGhost } from "@/components/workbench/DragCardGhost";
 import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
@@ -995,7 +995,7 @@ function newPlan(): Playbook {
 
 const exampleRequest = "帮我分析法式连衣裙在各平台的市场热度与热销商品，并给出新品开发建议";
 
-function exampleDraft(plan: Playbook, registry: ModuleDef[], text: string): PlanDraftState {
+function exampleDraft(plan: Playbook, registry: ModuleDef[], userMsg: ChatItem): PlanDraftState {
   const target = { keyword: "法式连衣裙", platform: "all", metric: "月销量" };
   const modules = [
     ["market_trend", "跨市场热度与搜索量"], ["product_list", "热销商品列表分析"],
@@ -1009,11 +1009,14 @@ function exampleDraft(plan: Playbook, registry: ModuleDef[], text: string): Plan
     };
   });
   const messageId = crypto.randomUUID();
+  const intro = userMsg.image_count
+    ? "已识别到你截图中的「法式复古高腰连衣裙」（¥159–189、抖音与天猫热销）。"
+    : "我们用法式连衣裙来练习。";
   return {
     messageId, status: "pending", needsApproval: true,
     playbook: { ...plan, target, blocks, chat_history: [
-      { id: crypto.randomUUID(), role: "user", text },
-      { id: messageId, role: "assistant", text: "我们用法式连衣裙来练习。先并行查看各平台热度和热销款，再结合月销量分析市场、整理新品开发建议。你可以先核对下面的两阶段草案。" },
+      userMsg,
+      { id: messageId, role: "assistant", text: intro + "先并行查看各平台热度和热销款，再结合月销量分析市场、整理新品开发建议。你可以先核对下面的两阶段草案。" },
     ] },
   };
 }
@@ -1576,6 +1579,7 @@ function WorkbenchContent() {
   const [settingsTab, setSettingsTab] = React.useState("我的店铺");
   const [demoPlan, setDemoPlan] = React.useState<Playbook>();
   const [demoInput, setDemoInput] = React.useState("");
+  const [demoImages, setDemoImages] = React.useState<string[]>([]);
   const finishImport = React.useCallback(() => {
     setSettingsTab("模型与 API");
     setTourStep(3);
@@ -2370,23 +2374,9 @@ function WorkbenchContent() {
   const handleSend = async (customText?: string, overrideHistory?: ChatItem[], attachedImages?: string[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
-    if (tourStep === 4 && demoPlan) {
-      const draft = exampleDraft(demoPlan, boot.registry, customText?.trim() || exampleRequest);
-      setDrafts(prev => ({ ...prev, [draft.messageId]: draft }));
-      setDemoPlan({ ...demoPlan, chat_history: draft.playbook.chat_history });
-      setDemoInput("");
-      setTourStep(5);
-      return;
-    }
-    const baseHistory = overrideHistory ?? chat;
-    const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
-    const text = (customText ?? input).trim();
+    const text = (customText ?? (demoPlan ? demoInput : input)).trim();
     const images = attachedImages ?? [];
-    if ((!text && !images.length) || busy) return;
-    setChatEdit(undefined);
-    if (!overrideHistory) setInput("");
-    setComposing(true);
-    setHint(images.length ? "正在识别图片并整理回复……" : "正在整理回复……");
+    if ((!text && !images.length) || (demoPlan ? tourStep !== 4 : busy)) return;
     function newMessage(role: ChatItem["role"], content: string, imageCount?: number): ChatItem {
       const id = crypto.randomUUID();
       if (!overrideHistory) freshMessages.current.add(id);
@@ -2397,6 +2387,20 @@ function WorkbenchContent() {
     if (images.length) {
       setChatImages(prev => ({ ...prev, [userMsg.id]: images }));
     }
+    if (demoPlan) {
+      const draft = exampleDraft(demoPlan, boot.registry, userMsg);
+      setDrafts(prev => ({ ...prev, [draft.messageId]: draft }));
+      setDemoPlan({ ...demoPlan, chat_history: draft.playbook.chat_history });
+      setDemoInput("");
+      setTourStep(5);
+      return;
+    }
+    const baseHistory = overrideHistory ?? chat;
+    const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
+    setChatEdit(undefined);
+    if (!overrideHistory) setInput("");
+    setComposing(true);
+    setHint(images.length ? "正在识别图片并整理回复……" : "正在整理回复……");
     const history = [...baseHistory, userMsg];
     const updateHistory = current.id ? queueSave : activate;
     updateHistory({ ...playbook, chat_history: history });
@@ -2636,6 +2640,11 @@ function WorkbenchContent() {
     skipped={tourStep === skippedFeedback}
     toolsOpen={inTools} connected={canCollect && live} showingSources={sourcesTab}
     onSources={() => setSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
+    onAttachSampleImage={dataUrl => {
+      if (demoImages.length >= MAX_IMAGES) return false;
+      setDemoImages(prev => [...prev, dataUrl].slice(0, MAX_IMAGES));
+      return true;
+    }}
     onFill={() => {
       setDemoInput(exampleRequest);
       document.querySelector<HTMLTextAreaElement>('[data-tour="composer-box"] textarea')?.focus();
@@ -2672,6 +2681,7 @@ function WorkbenchContent() {
       setAddMenuOpen(false);
       setDemoPlan(undefined);
       setDemoInput("");
+      setDemoImages([]);
       setTourStep(undefined);
     }} />;
   return (
@@ -2945,14 +2955,23 @@ function WorkbenchContent() {
                 <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
               </aside>
             )}
-            <div data-tour="composer-box" className={demoPlan ? "[&_button[aria-label=语音输入]]:hidden [&_button[aria-label=上传截图]]:hidden" : undefined}>
+            <div data-tour="composer-box">
               <ChatComposer key={demoPlan ? "demo" : "regular"}
+                imageState={demoPlan ? [demoImages, setDemoImages] : undefined}
                 value={demoPlan ? demoInput : input}
                 onChange={demoPlan ? setDemoInput : setInput}
                 disabled={!demoPlan && (composing || !!viewingInstance)}
                 sendingDisabled={!demoPlan && (busy || !!viewingInstance)}
                 onSubmit={(text, imgs) => void handleSend(text, undefined, imgs)}
-                onTranscribe={(audio, filename) => workbenchApi.transcribeAudio(audio, filename)}
+                onTranscribe={async (audio, filename) => {
+                  try {
+                    const result = await workbenchApi.transcribeAudio(audio, filename);
+                    if (!demoPlan || result.text?.trim()) return result;
+                  } catch (error) {
+                    if (!demoPlan) throw error;
+                  }
+                  return { text: exampleRequest, model: "demo" };
+                }}
               />
             </div>
           </div>

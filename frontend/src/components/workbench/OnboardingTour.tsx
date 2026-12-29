@@ -23,9 +23,8 @@ const steps = {
     body: "模型 API 让 AI 能分析需求、识别截图和把语音转成文字。采集源（MCP）负责拉取跨平台实时行情。正式使用前，记得确认密钥有效、采集源已连通。",
   },
   4: {
-    target: "composer-box", title: "告诉 AI 你想分析什么",
-    feedback: "前置配置已经全部了解，接下来我们动手搭建第一套方案",
-    body: "用自己的话描述需求。平时也可以按 Ctrl+V 粘贴商品截图，或点麦克风口述。这次先填入示例需求，再点发送，体验「法式连衣裙」的模拟对话。",
+    target: "composer-box", title: "试着分析一款连衣裙",
+    body: "复制示例截图，在输入框按 Ctrl+V 粘贴。你也可以点麦克风语音输入，或直接填入示例文字。点发送查看模拟结果。",
   },
   5: {
     target: "apply-draft-btn", title: "核对草案，再应用到画布",
@@ -74,6 +73,7 @@ interface Props {
   showingSources: boolean;
   onSources: () => void;
   onFill: () => void;
+  onAttachSampleImage: (dataUrl: string) => boolean;
   onContinue: () => void;
   onExit: () => void;
 }
@@ -100,7 +100,77 @@ function placeCard(rect: DOMRect | undefined, width: number, height: number, dra
   };
 }
 
-export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onContinue, onExit }: Props) {
+function drawSampleImage() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1040;
+  canvas.height = 520;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return "";
+  ctx.scale(2, 2);
+  ctx.fillStyle = "#FAF9F4";
+  ctx.fillRect(0, 0, 520, 260);
+  ctx.fillStyle = "#0F5C43";
+  ctx.fillRect(0, 0, 520, 6);
+  const label = (text: string, x: number, y: number, size: number, color: string, weight = 400) => {
+    ctx.font = `${weight} ${size}px "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.fillStyle = color;
+    ctx.fillText(text, x, y);
+  };
+  label("竞品动态记录", 24, 37, 17, "#0F5C43", 600);
+  label("法式复古高腰连衣裙", 24, 78, 28, "#161614", 600);
+  const rows = [
+    ["主力平台", "抖音 / 天猫 / 小红书"],
+    ["售价", "¥189（券后 ¥159）"],
+    ["近 30 天销量", "抖音 6,840 件 / 天猫 4,120 件"],
+    ["核心痛点", "浅色略透、腰头偏紧"],
+  ];
+  rows.forEach(([key, value], index) => {
+    const y = 96 + index * 38;
+    ctx.fillStyle = "#DADAD0";
+    ctx.fillRect(24, y, 472, 1);
+    label(key, 24, y + 26, 16, "#5C5B56");
+    label(value, 158, y + 26, 19, "#161614", 500);
+  });
+  return canvas.toDataURL("image/png");
+}
+
+function SampleActions({ onFill, onAttachSampleImage }: Pick<Props, "onFill" | "onAttachSampleImage">) {
+  const [dataUrl] = React.useState(drawSampleImage);
+  const [status, setStatus] = React.useState<"idle" | "copied" | "attached" | "full">("idle");
+  const [pending, setPending] = React.useState(false);
+  const button = React.useRef<HTMLButtonElement>(null);
+
+  async function copyImage() {
+    setPending(true);
+    try {
+      const bytes = Uint8Array.from(atob(dataUrl.split(",")[1]), char => char.charCodeAt(0));
+      const blob = new Blob([bytes], { type: "image/png" });
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
+      setStatus("copied");
+    } catch {
+      if (!button.current) return;
+      setStatus(onAttachSampleImage(dataUrl) ? "attached" : "full");
+    } finally {
+      setPending(false);
+    }
+    if (button.current) document.querySelector<HTMLTextAreaElement>('[data-tour="composer-box"] textarea')?.focus();
+  }
+
+  return <div className="grid w-full gap-2">
+    {dataUrl && <>
+      <img src={dataUrl} alt="示例截图，法式复古高腰连衣裙竞品动态记录" className="w-full rounded-md border border-[#E6E4DD]" />
+      <button ref={button} className={primary} disabled={pending} onClick={copyImage}>
+        {status === "copied" ? "已复制，去输入框按 Ctrl+V 粘贴" : "复制示例图片"}
+      </button>
+      {(status === "attached" || status === "full") && <p role="status" className="text-xs leading-5 text-[#0F5C43]">
+        {status === "attached" ? "当前环境不支持剪贴板写图，已直接为你附带示例截图" : "图片已满，请先移除一张再试"}
+      </p>}
+    </>}
+    <button className={secondary} onClick={onFill}>一键填入示例文字</button>
+  </div>;
+}
+
+export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onAttachSampleImage, onContinue, onExit }: Props) {
   const info = steps[step];
   const body = menuOpen ? "点选任意一个模块，试着把它拼到画布上。加入后，你就可以调整它的位置。"
     : settingsOpen ? "这里可以调整外部搜索的主词、勾选细分词、指定分析侧重，以及控制是否开启联网深度采集，帮你精准控费。"
@@ -216,13 +286,13 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
           <button className={secondary} onClick={onSources}>{showingSources ? "查看模型与 API" : "查看采集源（MCP）"}</button>
           <button className={primary} onClick={onContinue}>都清楚了，进入工作台</button>
         </>}
-        {step === 4 && <button className={primary} onClick={onFill}>一键填入示例需求</button>}
+        {step === 4 && <SampleActions onFill={onFill} onAttachSampleImage={onAttachSampleImage} />}
         {step === 6 && <button className={primary} onClick={onContinue}>我已了解，继续下一步</button>}
         {step === 7 && <button className={primary} onClick={onContinue}>我已了解移动方式，继续下一步</button>}
         {step === 8 && <button className={primary} onClick={onContinue}>设置清楚了，继续下一步</button>}
         {step === 9 && <button className={primary} onClick={onContinue}>明白了，准备运行方案</button>}
         {step === "complete" && <button className={primary} onClick={onExit}>留在当前方案继续查看</button>}
-        {typeof step === "number" && ![3, 6, 7, 8, 9].includes(step) && <p className="flex w-full items-center gap-2 text-xs leading-5 text-[#5C5B56]">
+        {typeof step === "number" && ![3, 4, 6, 7, 8, 9].includes(step) && <p className="flex w-full items-center gap-2 text-xs leading-5 text-[#5C5B56]">
           <LockKeyhole size={16} aria-hidden />请完成高亮处操作以继续
         </p>}
       </div>

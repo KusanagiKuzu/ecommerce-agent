@@ -13,6 +13,7 @@ import type { WatchItem } from "@/api/competitors";
 import type { CopyDraftResult } from "@/api/aiWorkspace";
 import {
   Activity,
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   BarChart2,
@@ -1027,9 +1028,12 @@ function compactStages(blocks: PlaybookBlock[]) {
     .sort((a, b) => a.stage - b.stage);
 }
 
-function newPlan(boot: BootstrapResponse): Playbook {
+const blockStaggerMs = 45;
+
+function newPlan(): Playbook {
   return ordered({
-    ...boot.presets[0], id: crypto.randomUUID(), is_new: true, name: "新方案",
+    blocks: [], schedule: { enabled: false, interval_minutes: 1440, threshold_pct: 10 },
+    id: crypto.randomUUID(), is_new: true, name: "新方案",
     chat_history: [], last_outputs: {}, target: { keyword: "", platform: "all", metric: "月销量" },
   });
 }
@@ -1084,11 +1088,11 @@ function costEstimate(platform: string | undefined, permissions: RunPermissions)
   return "预计最多查询 " + count + " 款，合计约 " + price * count + " 积分。";
 }
 
-const permissionLabels: Record<PermissionKey, string> = {
-  allow_live_mcp: "授权外部联网检索行情与热销商品列表（含公开讨论）",
-  allow_paid_detail: "官方实时详情，获取价格与高清主图（每款淘宝、天猫约 24 积分，京东约 96 积分，抖音按实际用量计费）",
-  allow_paid_reviews: "官方买家评论（每款约 48 积分）",
-  allow_vision: "授权自动识别商品主图",
+const permissionLabels: Record<PermissionKey, { title: string; note: string }> = {
+  allow_live_mcp: { title: "联网检索行情与热销商品", note: "含公开讨论，检索会消耗采集额度。" },
+  allow_paid_detail: { title: "优先查询官方实时详情", note: "获取价格与高清主图。每款淘宝、天猫约 24 积分，京东约 96 积分，抖音按实际用量计费。" },
+  allow_paid_reviews: { title: "查询官方买家评论", note: "每款约 48 积分。" },
+  allow_vision: { title: "自动识别商品主图", note: "主图会发送给模型，可能消耗额度。" },
 };
 
 interface PlanRun {
@@ -1588,9 +1592,6 @@ function WorkbenchContent() {
     const timer = window.setTimeout(() => setAutoCheck(signature), 500);
     return () => window.clearTimeout(timer);
   }, [signature, summary]);
-  React.useLayoutEffect(() => {
-    if (autoCheck && followChat.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
-  }, [autoCheck]);
   const stages = Array.from(new Set(playbook?.blocks.map(b => b.stage) ?? []))
     .sort((a, b) => a - b);
   const nextStage = 1 + Math.max(0, ...(playbook?.blocks.map(b => b.stage) ?? []));
@@ -1599,11 +1600,41 @@ function WorkbenchContent() {
   const point = React.useRef({ x: 0, y: 0 });
   const positions = React.useRef(new Map<string, DOMRect>());
 
+  const [fresh, setFresh] = React.useState<Map<string, number>>(new Map());
+  function markAdded(previous: Playbook, next: Playbook) {
+    const oldIds = new Set(previous.id === next.id ? previous.blocks.map(b => b.id) : []);
+    const added = next.blocks.filter(b => !oldIds.has(b.id));
+    if (added.length) setFresh(new Map(added.map((b, index) => [b.id, index])));
+  }
+  React.useEffect(() => {
+    if (!fresh.size) return;
+    const timer = window.setTimeout(() => setFresh(new Map()), fresh.size * blockStaggerMs + 1000);
+    return () => window.clearTimeout(timer);
+  }, [fresh]);
+
   // 模块参数展开与菜单状态
   const [collapsed, setCollapsed] = React.useState<Set<string>>(new Set());
   React.useEffect(() => setCollapsed(new Set()), [playbook?.id]);
   const [expandedParams, setExpandedParams] = React.useState<Record<string, boolean>>({});
   const [addMenuOpen, setAddMenuOpen] = React.useState(false);
+  const addMenu = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!addMenuOpen) return;
+    function outside(event: PointerEvent) {
+      if (!addMenu.current?.contains(event.target as Node)) setAddMenuOpen(false);
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      setAddMenuOpen(false);
+      addMenu.current?.querySelector("button")?.focus();
+    }
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [addMenuOpen]);
   // 退出动画期间保留原抽屉内容。
   const [drawer, setDrawerContent] = React.useState<"settings" | "archives" | ToolTab>("archives");
   const [drawerOpen, setDrawerOpen] = React.useState(false);
@@ -1619,7 +1650,7 @@ function WorkbenchContent() {
   const [customPrompt, setCustomPrompt] = React.useState("");
   const [customNetwork, setCustomNetwork] = React.useState(false);
   const [customParams, setCustomParams] = React.useState<CustomParamDef[]>([
-    { key: "keyword", label: "关键词", default_value: "新中式女装" },
+    { key: "keyword", label: "关键词", default_value: "" },
     { key: "metric", label: "关注指标", default_value: "搜索量" },
   ]);
   const [checkingFeasibility, setCheckingFeasibility] = React.useState(false);
@@ -1755,6 +1786,7 @@ function WorkbenchContent() {
       plan.last_outputs = retainedOutputs(playbook, next.blocks);
     }
     if (ranked) plan.last_outputs = { ...plan.last_outputs, [ranked.id]: ranked.output };
+    markAdded(playbook, plan);
     recordEdit(playbook, { ...next, id: plan.id });
     queueSave(plan);
   }
@@ -2118,6 +2150,7 @@ function WorkbenchContent() {
     setNotice("");
     const plan = boot?.saved_playbooks.find(p => p.id === preset.id) ?? preset;
     setLive(plan.permissions?.allow_live_mcp ?? Boolean(boot?.mcp_connected));
+    setFresh(new Map());
     activate(ordered(plan));
     setExpandedParams({});
     canvas.current?.scrollTo(0, 0);
@@ -2126,7 +2159,7 @@ function WorkbenchContent() {
 
   function createPlan() {
     if (!boot || switchingBlocked) return;
-    const next = newPlan(boot);
+    const next = newPlan();
     handleSelectPreset(next);
     setCreating(next.id);
     queueSave(next);
@@ -2167,7 +2200,7 @@ function WorkbenchContent() {
     const current = activePlan.current;
     if (!current || !boot) return;
     const baseHistory = overrideHistory ?? chat;
-    const playbook = { ...(current.id ? current : newPlan(boot)), chat_history: baseHistory };
+    const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
     const text = (customText ?? input).trim();
     if (!text || busy) return;
     setChatEdit(undefined);
@@ -2219,6 +2252,7 @@ function WorkbenchContent() {
         queueSave({ ...playbook, chat_history: next.chat_history });
       }
       recordEdit(playbook, next);
+      markAdded(playbook, next);
       await showReply(next);
       if (next.is_new && !missingSearch(next).length) await prepareGate(next);
       else setPendingLiveConfirm(res.needs_approval);
@@ -2378,91 +2412,95 @@ function WorkbenchContent() {
   const paid = playbook.permissions?.allow_paid_detail || playbook.permissions?.allow_paid_reviews;
   const panelTitle = editingSettings ? "方案设置" : "新方案确认与权限设置";
   const panel = gate && <section ref={confirmation} tabIndex={-1} aria-label={panelTitle}
-    className="space-y-3 rounded-lg border border-[#E6E4DD] bg-white p-4 text-[13px] leading-[1.65]">
-    <h2 className="font-semibold leading-[1.35]">{panelTitle}</h2>
-    <fieldset disabled={saving} className="space-y-1">
-      <legend className="font-medium">细分词范围</legend>
-      <p className="text-xs leading-[1.65] text-[#5C5B56]">未选细分词时只查主词「{playbook.target.keyword || playbook.target.sku}」。联网时会额外消耗采集额度。</p>
-      {[...gate.terms, ...gate.custom].map(term => (
-        <div key={term} className="flex items-center gap-2">
-          <label className="flex min-w-0 items-center gap-2">
-            <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
-              disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
-              onChange={e => updateGate({ ...gate, warning: undefined, selected: e.target.checked
-                ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
-            <span className="min-w-0 break-words">{term}</span>
-          </label>
-          {gate.custom.includes(term) && (
-            <button type="button" aria-label={"删除细分词" + term}
-              className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
-              onClick={() => updateGate({ ...gate, warning: undefined,
-                custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
-              删除
-            </button>
-          )}
-        </div>
-      ))}
-      <div className="flex items-center gap-2 pt-2">
-        <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
-          className="min-w-0 flex-1 rounded border border-[#E6E4DD] px-2 py-1 focus:border-[#D5D2C9]"
-          value={gate.draft} onChange={e => updateGate({ ...gate, draft: e.target.value, warning: undefined })}
-          onKeyDown={e => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              addKeywords();
-            }
-          }} />
-        <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
-          className="rounded border border-[#D5D2C9] px-3 py-1 disabled:opacity-50">添加</button>
-      </div>
-      <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
-      {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
-    </fieldset>
-    {gate.focuses.length > 0 && <label className="block">分析重点
-      <select disabled={saving} value={gate.focus} className="ml-2 max-w-full rounded border border-[#E6E4DD] p-1"
-        onChange={e => updateGate({ ...gate, focus: e.target.value })}>
-        {gate.focuses.map(f => <option key={f}>{f}</option>)}
-      </select>
-    </label>}
-    <fieldset disabled={saving} className="space-y-2">
-      <legend className="font-medium">权限确认清单</legend>
-      {(Object.keys(permissionLabels) as PermissionKey[]).map(key => (
-        <label key={key} className="flex items-start gap-2">
-          <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key] ?? false}
-            onChange={e => {
-              updateGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } });
+    className="@container space-y-4 rounded-xl border border-[#E6E4DD] bg-[#FFFFFF] p-5 text-[13px] leading-[1.65]">
+    <header className="flex flex-wrap items-center gap-2 border-b border-[#E6E4DD] pb-3">
+      <h2 className="mr-auto text-sm font-semibold">{panelTitle}</h2>
+      {editingSettings && <>
+        <p role="status" className="text-xs text-[#5C5B56]">
+          {writing === playbook.id ? "正在保存……" : unsaved.some(p => p.id === playbook.id) ? <>保存失败
+            <button type="button" className="ml-2 underline" onClick={() => retrySave(playbook.id)}>重试保存</button>
+          </> : "修改后自动保存，下次运行生效"}
+        </p>
+        <button type="button" aria-label="关闭方案设置" onClick={() => setGate(undefined)}
+          className="rounded-md p-1.5 text-[#5C5B56] hover:bg-[#F8F7F4]"><X className="size-4" /></button>
+      </>}
+    </header>
+    <div className="grid grid-cols-1 gap-5 xl:@xl:grid-cols-2">
+      <fieldset disabled={saving} className="min-w-0 space-y-2">
+        <legend className="mb-2 font-semibold">细分词与分析范围</legend>
+        <p className="text-xs leading-[1.65] text-[#5C5B56]">未选细分词时只查主词「{playbook.target.keyword || playbook.target.sku}」。联网时会额外消耗采集额度。</p>
+        {[...gate.terms, ...gate.custom].map(term => (
+          <div key={term} className="flex items-center gap-2 rounded-md border border-[#E6E4DD] bg-[#F8F7F4] px-2.5 py-1.5">
+            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+              <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
+                disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
+                onChange={e => updateGate({ ...gate, warning: undefined, selected: e.target.checked
+                  ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
+              <span className="min-w-0 break-words">{term}</span>
+            </label>
+            {gate.custom.includes(term) && (
+              <button type="button" aria-label={"删除细分词" + term}
+                className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
+                onClick={() => updateGate({ ...gate, warning: undefined,
+                  custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
+                删除
+              </button>
+            )}
+          </div>
+        ))}
+        <div className="flex items-center gap-2 pt-2">
+          <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
+            className="min-w-0 flex-1 rounded-md border border-[#E6E4DD] px-2 py-1.5 focus:border-[#D5D2C9]"
+            value={gate.draft} onChange={e => updateGate({ ...gate, draft: e.target.value, warning: undefined })}
+            onKeyDown={e => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                addKeywords();
+              }
             }} />
-          {permissionLabels[key]}
-        </label>
-      ))}
-      <p className="text-xs leading-[1.65] text-[#5C5B56]">
-        官方详情和评论按方案保存，重跑时也可能扣费。勾选官方详情后优先使用官方接口。
-        识图会把主图发给模型，可能消耗额度。
-      </p>
-      {(editingSettings || gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && (
-        <div className="space-y-2 border-y border-[#E6E4DD] py-3">
-          <div className="flex flex-wrap items-center gap-2">
-            核心单品数
+          <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
+            className="rounded-md border border-[#D5D2C9] px-3 py-1.5 disabled:opacity-50">添加</button>
+        </div>
+        <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
+        {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
+        {gate.focuses.length > 0 && <label className="flex flex-wrap items-center justify-between gap-2 pt-2">分析重点
+          <select value={gate.focus} className="min-w-0 max-w-full rounded-md border border-[#E6E4DD] px-2 py-1.5"
+            onChange={e => updateGate({ ...gate, focus: e.target.value })}>
+            {gate.focuses.map(f => <option key={f}>{f}</option>)}
+          </select>
+        </label>}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+          核心单品数
+          <div className="inline-flex rounded-md border border-[#E6E4DD] bg-[#F8F7F4] p-0.5">
             {([1, 2] as const).map(n => (
               <button type="button" key={n} aria-pressed={(gate.permissions.paid_item_limit ?? 2) === n}
                 onClick={() => updateGate({ ...gate, permissions: { ...gate.permissions, paid_item_limit: n } })}
-                className="rounded border border-[#D5D2C9] px-3 py-1 aria-pressed:bg-[#161614] aria-pressed:text-white">
+                className="rounded px-3 py-1 aria-pressed:bg-[#161614] aria-pressed:text-white">
                 {n} 款
               </button>
             ))}
           </div>
-          <p className="text-xs leading-[1.65] text-[#5C5B56]">
-            {(gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && costEstimate(estimatePlatform, gate.permissions)}
-            命中本地缓存不扣积分。估算仅含所选详情与评论，列表检索和识图另计。
-          </p>
         </div>
-      )}
-    </fieldset>
-    {editingSettings ? <p role="status" className="text-xs text-[#5C5B56]">
-      {writing === playbook.id ? "正在保存……" : unsaved.some(p => p.id === playbook.id) ? <>保存失败
-        <button type="button" className="ml-2 underline" onClick={() => retrySave(playbook.id)}>重试保存</button>
-      </> : "修改后自动保存，下次运行生效"}
-    </p> : <div className="flex flex-wrap items-center gap-3">
+      </fieldset>
+      <fieldset disabled={saving} className="min-w-0 space-y-2">
+        <legend className="mb-2 font-semibold">权限确认清单</legend>
+        {(Object.keys(permissionLabels) as PermissionKey[]).map(key => (
+          <label key={key} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E6E4DD] bg-[#F8F7F4]/50 px-3 py-2.5 hover:bg-[#F8F7F4]">
+            <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key] ?? false}
+              onChange={e => updateGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } })} />
+            <span className="min-w-0">
+              <span className="font-medium">{permissionLabels[key].title}</span>
+              <span className="mt-0.5 block text-xs leading-relaxed text-[#5C5B56]">{permissionLabels[key].note}</span>
+            </span>
+          </label>
+        ))}
+        <p className="text-xs leading-relaxed text-[#5C5B56]">
+          {(gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && costEstimate(estimatePlatform, gate.permissions)}
+          复用本地缓存不扣积分。官方详情和评论权限随方案保存，重跑时可能再次扣费。列表检索和识图另计。
+        </p>
+      </fieldset>
+    </div>
+    {!editingSettings && <div className="flex flex-wrap items-center gap-3 border-t border-[#E6E4DD] pt-4">
       <button disabled={saving} onClick={() => confirmRun(false)}
         className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存……" : "确认权限并保存"}</button>
       <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据（保存）</button>
@@ -2574,11 +2612,6 @@ function WorkbenchContent() {
               </ChatMessageMotion>;
             })}
 
-            {!viewingInstance && summary && autoCheck === signature && (
-              <p key="autoCheck" role="status" className="text-[13.5px] leading-[1.65] text-[#161614]">
-                {summary}{warning ? "你可以直接在下方告诉我关键词，例如「就查桌面加湿器」。" : "你可以直接回复「帮我补齐」，我会调整方案。"}
-              </p>
-            )}
             {hint && <p role="status" className="text-[13px] leading-[1.65] text-[#5C5B56]">{hint}</p>}
             {composing && <div role="status" className="flex items-center gap-1.5 py-2">
               <span className="wb-dot" /><span className="wb-dot" /><span className="wb-dot" />
@@ -2634,32 +2667,19 @@ function WorkbenchContent() {
           </div>
 
           <div className="shrink-0 pt-4 border-t border-[#E6E4DD] space-y-2.5">
-            {!viewingInstance && playbook.id && <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() =>
-                  handleSend(
-                    "抓取新中式女装在哪个市场搜索量最高（不限市场），解析评价，分析对应商品列表并设计开发新品",
-                  )
-                }
-                className="text-xs px-2.5 py-1 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:border-[#D5D2C9] hover:text-[#161614] cursor-pointer transition-colors"
-              >
-                试跑：新中式女装选品开发
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSend("加上差评与消费者偏好提取")}
-                className="text-xs px-2.5 py-1 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:border-[#D5D2C9] hover:text-[#161614] cursor-pointer transition-colors"
-              >
-                + 加消费者偏好分析
-              </button>
-            </div>}
-
             {unsaved.map(plan => <p key={plan.id} role="alert" className="text-xs text-[#B83B2A]">
               「{plan.name}」未保存
               <button type="button" disabled={switchingBlocked || writing === plan.id || runsByPlan[plan.id]?.running} className="active:scale-[0.98] ml-2 underline"
                 onClick={() => retrySave(plan.id)}>{writing === plan.id ? "正在保存……" : "重试保存"}</button>
             </p>)}
+            {!viewingInstance && summary && autoCheck === signature && (
+              <aside role="status" className="rounded-md border border-[#E6E4DD] border-l-2 border-l-[#B83B2A] bg-[#F8F6F1] px-3 py-2.5 text-xs leading-relaxed">
+                <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#973323]">
+                  <AlertCircle aria-hidden="true" className="size-3.5" />方案待补充
+                </div>
+                <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
+              </aside>
+            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -2703,7 +2723,7 @@ function WorkbenchContent() {
               <p>点击左上角「新建方案」，或在左侧输入需求开始搭建。</p>
               <button type="button" disabled={switchingBlocked} onClick={createPlan}
                 className="mt-4 rounded border border-[#D5D2C9] px-3 py-2 text-[#161614] hover:bg-white">
-                使用选品模板新建
+                新建空白方案
               </button>
             </div>
           ) : <>
@@ -2737,78 +2757,57 @@ function WorkbenchContent() {
                 {playbook.target.store && <span className="text-xs text-[#161614]">{playbook.target.store}</span>}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 relative">
-                <button
-                  type="button"
-                  onClick={() => setAddMenuOpen((prev) => !prev)}
-                  className="text-xs px-3 py-2 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#5C5B56] hover:text-[#161614] cursor-pointer transition-colors inline-flex items-center gap-1"
-                >
-                  <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
-                  添加模块
-                </button>
-                {addMenuOpen && (
-                  <div className="absolute right-0 sm:right-24 top-11 z-30 w-80 max-h-[420px] overflow-y-auto rounded-lg bg-[#FFFFFF] border border-[#E6E4DD] p-3 space-y-3">
-                    <div className="flex items-center justify-between pb-2 border-b border-[#E6E4DD]">
-                      <span className="text-xs font-semibold text-[#161614]">选择模块加入方案</span>
-                      <button
-                        type="button"
-                        onClick={() => {
+              <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
+                <div ref={addMenu}>
+                  <button type="button" aria-expanded={addMenuOpen} onClick={() => setAddMenuOpen(prev => !prev)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#E6E4DD] bg-white px-3 py-2 text-xs text-[#5C5B56] transition-colors hover:text-[#161614]">
+                    <Plus className="size-3.5" strokeWidth={1.8} />
+                    添加模块
+                  </button>
+                  {addMenuOpen && (
+                    <div className="wb-scroll absolute right-0 top-10 z-30 max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[#E6E4DD] bg-white text-xs shadow-[0_12px_32px_rgba(22,22,20,0.10)]">
+                      <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E6E4DD] bg-white px-4 py-3">
+                        <span className="font-semibold">选择模块加入方案</span>
+                        <button type="button" className="font-medium text-[#0F5C43] hover:underline" onClick={() => {
                           setAddMenuOpen(false);
                           setCustomError("");
                           setCustomModalOpen(true);
-                        }}
-                        className="text-xs font-medium text-[#0F5C43] hover:underline cursor-pointer"
-                      >
-                        + 新建自定义模块
-                      </button>
-                    </div>
-
-                    {boot.custom_modules.length > 0 && (
-                      <div className="space-y-1">
-                        <div className="text-[11px] font-medium text-[#8A8882] px-1">
-                          我的自定义模块
-                        </div>
-                        {boot.custom_modules.map((cm) => (
-                          <button
-                            key={cm.id}
-                            type="button"
-                            onClick={() => handleAddCustomModuleToPlan(cm)}
-                            className="w-full text-left px-2.5 py-2 rounded-md hover:bg-[#F8F7F4] cursor-pointer transition-colors"
-                          >
-                            <div className="text-xs font-medium text-[#161614]">{cm.name}</div>
-                            <div className="text-[11px] text-[#8A8882] mt-0.5">
-                              {cm.description || cm.feasibility?.label || "自定义分析模块"}
-                            </div>
-                          </button>
-                        ))}
+                        }}>+ 新建自定义模块</button>
                       </div>
-                    )}
-
-                    {(["data", "analysis", "action"] as const).map((cat) => {
-                      const items = boot.registry.filter((r) => r.category === cat);
-                      const label =
-                        cat === "data" ? "取数类" : cat === "analysis" ? "分析类" : "产出与决策类";
-                      return (
-                        <div key={cat} className="space-y-1">
-                          <div className="text-[11px] font-medium text-[#8A8882] px-1">{label}</div>
-                          {items.map((mod) => (
-                            <button
-                              key={mod.type}
-                              type="button"
-                              onClick={() => handleAddStandardModule(mod.type)}
-                              className="w-full text-left px-2.5 py-2 rounded-md hover:bg-[#F8F7F4] cursor-pointer transition-colors"
-                            >
-                              <div className="text-xs font-medium text-[#161614]">{mod.title}</div>
-                              <div className="text-[11px] text-[#8A8882] mt-0.5">
-                                {mod.description}
-                              </div>
-                            </button>
-                          ))}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      {(["data", "analysis", "action", "custom"] as const).map(category => {
+                        const items = category === "custom"
+                          ? boot.custom_modules.map(mod => ({
+                              id: mod.id, type: "custom" as const, title: mod.name,
+                              description: mod.description || mod.feasibility?.label || "自定义分析模块",
+                              add: () => handleAddCustomModuleToPlan(mod),
+                            }))
+                          : boot.registry.filter(mod => mod.category === category).map(mod => ({
+                              id: mod.type, type: mod.type, title: mod.title, description: mod.description,
+                              add: () => handleAddStandardModule(mod.type),
+                            }));
+                        if (!items.length) return null;
+                        return (
+                          <section key={category} className="border-b border-[#E6E4DD] p-2 last:border-0">
+                            <h3 className="px-2.5 py-1 text-[11px] font-medium uppercase text-[#77756E]">
+                              {{ data: "取数", analysis: "分析", action: "产出", custom: "自定义" }[category]}
+                            </h3>
+                            {items.map(item => (
+                              <button key={item.id} type="button" onClick={item.add}
+                                className="group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[#F8F7F4]">
+                                <ModuleIcon type={item.type} />
+                                <span className="min-w-0 flex-1 break-words">
+                                  <span className="font-medium">{item.title}</span>
+                                  <span className="mt-0.5 block text-[11px] leading-relaxed text-[#5C5B56]">{item.description}</span>
+                                </span>
+                                <Plus aria-hidden="true" className="size-3.5 shrink-0 text-[#0F5C43] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100" />
+                              </button>
+                            ))}
+                          </section>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 <button type="button" className="py-2 text-xs text-[#5C5B56] hover:text-[#161614]"
                   onClick={() => setCollapsed(allCollapsed ? new Set() : new Set(playbook.blocks.map(b => b.id)))}>
@@ -2836,7 +2835,7 @@ function WorkbenchContent() {
                     停止运行
                   </button>
                 ) : (
-                  <button type="button" disabled={busy && !gate} onClick={() => runAllBlocks(live)}
+                  <button type="button" disabled={!playbook.blocks.length || (busy && !gate)} onClick={() => runAllBlocks(live)}
                     className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5">
                     <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
                     {Object.keys(outputs).length ? "重跑方案" : "运行方案"}
@@ -2874,6 +2873,12 @@ function WorkbenchContent() {
               </div>
             )}
             </>}
+            {!viewingInstance && !playbook.blocks.length && (
+              <div className="mx-auto max-w-sm px-3 py-16 text-center">
+                <h2 className="mb-2 text-base font-semibold">当前方案还没有模块</h2>
+                <p className="text-[13px] leading-relaxed text-[#5C5B56]">在左侧输入你想分析的品类与目标，或点击右上角「+ 添加模块」自由拼装。</p>
+              </div>
+            )}
             <div key={viewingInstance?.id ?? playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;
@@ -2955,6 +2960,7 @@ function WorkbenchContent() {
                             {folded ? "展开" : "收起"}
                           </button>
                         );
+                        const stagger = !viewingInstance && !isDragging ? fresh.get(blk.id) : undefined;
                         const paramOpen = !!expandedParams[blk.id];
 
                         return (
@@ -2973,8 +2979,8 @@ function WorkbenchContent() {
                                 transformOrigin: `${drag.offsetX}px ${drag.offsetY}px`,
                                 transform: "scale(1.02)", zIndex: 60, pointerEvents: "none",
                                 boxShadow: "0 6px 18px rgba(22,22,20,0.10)",
-                              } : undefined}
-                              className={`relative min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
+                              } : stagger === undefined ? undefined : { animationDelay: `${stagger * blockStaggerMs}ms` }}
+                              className={`${stagger === undefined ? "" : "wb-block-enter wb-block-fresh"} relative min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
                                 isDragging || isRunning ? "border-[#161614]!" : executing
                                   ? "border-[#E6E4DD] opacity-100 pointer-events-none select-none" : "border-[#E6E4DD]"
                               }`}
@@ -3281,7 +3287,7 @@ function WorkbenchContent() {
                   type="text"
                   value={customName}
                   onChange={(e) => setCustomName(e.target.value)}
-                  placeholder="例如：新中式面料卖点提炼"
+                  placeholder="输入模块名称"
                   className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
                 />
               </label>
@@ -3292,7 +3298,7 @@ function WorkbenchContent() {
                   type="text"
                   value={customDesc}
                   onChange={(e) => setCustomDesc(e.target.value)}
-                  placeholder="例如：汇总热销商品的面料与剪裁关键词，给出打样建议"
+                  placeholder="简述模块的用途和预期结果"
                   className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
                 />
               </label>
@@ -3351,7 +3357,7 @@ function WorkbenchContent() {
                   rows={3}
                   value={customPrompt}
                   onChange={(e) => setCustomPrompt(e.target.value)}
-                  placeholder="例如：结合前序热销商品列表和设定参数，提炼前 3 个高转化面料卖点，并给出打样注意事项。"
+                  placeholder="写明要用的前序数据、分析步骤和输出要求"
                   className="w-full px-3 py-2 rounded-md border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
                 />
               </label>

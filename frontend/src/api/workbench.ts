@@ -421,6 +421,8 @@ export const workbenchApi = {
       method: "POST", body: JSON.stringify({ playbook }),
     }),
 
+  listAllRunInstances: () => apiFetch<RunInstance[]>("/api/workbench/runs"),
+
   listRunInstances: (playbookId: string) =>
     apiFetch<RunInstance[]>(`/api/workbench/playbooks/${encodeURIComponent(playbookId)}/runs`),
 

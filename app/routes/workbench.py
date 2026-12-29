@@ -405,6 +405,11 @@ class SaveRunInstanceRequest(BaseModel):
     summary: str = ""
 
 
+@router.get("/runs")
+def get_all_runs(user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    return svc.list_run_instances(db, user.username, None, limit=50)
+
+
 @router.get("/playbooks/{playbook_id}/runs")
 def get_runs(playbook_id: str, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
     return svc.list_run_instances(db, user.username, playbook_id)
@@ -423,7 +428,7 @@ def post_run_instance(
 @router.delete("/runs/{instance_id}")
 def remove_run_instance(instance_id: str, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
     if not svc.delete_run_instance(db, user.username, instance_id):
-        raise HTTPException(404, "运行记录不存在")
+        raise HTTPException(404, "分析档案不存在")
     return {"deleted": True}
 
 

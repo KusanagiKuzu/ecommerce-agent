@@ -556,33 +556,30 @@ def _run_summary(snapshot: dict) -> str:
     return " · ".join(str(part).strip() for part in parts if part) or "未命名方案"
 
 
-def _runs(owner: str, playbook_id: str):
+def _runs(owner: str, playbook_id: str | None = None):
     runs = workbench_run_instances.c
-    return select(runs.id, runs.playbook_id, runs.summary, runs.snapshot, runs.created_at).where(
-        runs.owner == owner, runs.playbook_id == playbook_id,
-    ).order_by(runs.created_at.desc(), runs.id.desc())
+    query = select(runs.id, runs.playbook_id, runs.summary, runs.snapshot, runs.created_at).where(runs.owner == owner)
+    if playbook_id:
+        query = query.where(runs.playbook_id == playbook_id)
+    return query.order_by(runs.created_at.desc(), runs.id.desc())
 
 
-def list_run_instances(db: Session, owner: str, playbook_id: str, limit: int = 20) -> list[dict]:
-    rows = db.execute(_runs(owner, playbook_id).limit(max(0, min(limit, 20)))).mappings()
+def list_run_instances(db: Session, owner: str, playbook_id: str | None = None, limit: int = 50) -> list[dict]:
+    rows = db.execute(_runs(owner, playbook_id).limit(max(0, min(limit, 100)))).mappings()
     return [{**row, "created_at": row["created_at"].isoformat() + "Z"} for row in rows]
 
 
 def save_run_instance(db: Session, owner: str, playbook_id: str, snapshot: dict, summary: str = "") -> dict:
-    # 同一方案的归档、裁剪和删除按顺序执行，预设方案仍对外使用公开编号。
-    plans = workbench_playbooks.c
-    parent = db.scalar(select(plans.id).where(
-        plans.id == _storage_id(owner, playbook_id), plans.owner == owner,
-    ).with_for_update())
-    if parent is None:
-        raise HTTPException(404, "方案不存在")
+    # 同一用户跨方案串行归档和裁剪。SQLite 在插入时取得写锁。
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtext("workbench:runs:" + owner))))
     runs = workbench_run_instances
     now = utc_now()
     row = dict(id=uuid4().hex, playbook_id=playbook_id, summary=(summary.strip() or _run_summary(snapshot))[:200],
                snapshot=snapshot, created_at=now)
     db.execute(runs.insert().values(owner=owner, **row))
-    expired = _runs(owner, playbook_id).with_only_columns(runs.c.id).offset(20)
-    db.execute(runs.delete().where(runs.c.id.in_(expired)))
+    expired = _runs(owner).with_only_columns(runs.c.id).offset(100)
+    db.execute(runs.delete().where(runs.c.owner == owner, runs.c.id.in_(expired)))
     db.commit()
     return {**row, "created_at": now.isoformat() + "Z"}
 
@@ -601,8 +598,6 @@ def delete_playbook(db: Session, owner: str, playbook_id: str) -> bool:
             workbench_playbooks.c.owner == owner,
         )
     )
-    runs = workbench_run_instances
-    db.execute(runs.delete().where(runs.c.owner == owner, runs.c.playbook_id == playbook_id))
     db.commit()
     return res.rowcount > 0
 

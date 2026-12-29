@@ -992,9 +992,9 @@ class WorkbenchPhase4ContractsTests(unittest.TestCase):
 
 
 class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
-    """Independent QA tests for Phase 5: Playbook run instances persistence, isolation, trimming, and cascade delete."""
+    """Independent QA tests for global Analysis Archive persistence, owner isolation, and survival after playbook deletion."""
 
-    def test_run_instance_crud_owner_isolation_trim_and_cascade_delete(self):
+    def test_global_archive_crud_owner_isolation_and_survives_playbook_delete(self):
         app = create_app()
         with TestClient(app) as client:
             from app.auth.security import hash_password
@@ -1003,7 +1003,6 @@ class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
             self.assertEqual(admin_login.status_code, 200, admin_login.text)
             admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
 
-            # Create a second user to verify owner isolation
             with client.app.state.sessions() as db:
                 db.add(
                     User(
@@ -1019,7 +1018,7 @@ class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
             self.assertEqual(op_login.status_code, 200, op_login.text)
             op_headers = {"Authorization": f"Bearer {op_login.json()['access_token']}"}
 
-            # 1. Save a playbook blueprint
+            # 1. Save a playbook blueprint and create 3 archives (plus 1 from an unsaved/other playbook id)
             pb_id = "p5-instance-plan"
             put_res = client.put(
                 f"/api/workbench/playbooks/{pb_id}",
@@ -1035,9 +1034,8 @@ class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
             )
             self.assertEqual(put_res.status_code, 200, put_res.text)
 
-            # 2. Save 22 run instances -> verify auto-summary & 20-item retention cap
             created_ids = []
-            for idx in range(22):
+            for idx in range(3):
                 snap = {
                     "name": "无线充电器方案",
                     "target": {"keyword": f"充电器{idx}", "platform": "jd", "metric": "月销量"},
@@ -1056,31 +1054,37 @@ class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
                 self.assertIn("京东", body["summary"])
                 created_ids.append(body["id"])
 
-            listed = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers)
-            self.assertEqual(listed.status_code, 200, listed.text)
-            items = listed.json()
-            self.assertEqual(len(items), 20, "Must trim to latest 20 run instances per playbook")
-            self.assertEqual(items[0]["id"], created_ids[-1], "Newest run instance must appear first")
+            # Also archive from a second unsaved playbook id -> must succeed without 404
+            other_res = client.post(
+                "/api/workbench/playbooks/unsaved-temp-id/runs",
+                headers=admin_headers,
+                json={"snapshot": {"name": "临时方案", "target": {"keyword": "台灯"}, "blocks": [], "last_outputs": {}}},
+            )
+            self.assertEqual(other_res.status_code, 200, other_res.text)
+            other_id = other_res.json()["id"]
 
-            # 3. Owner isolation: operator2 cannot list or delete admin's run instances
-            op_list = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=op_headers)
-            self.assertEqual(op_list.status_code, 200)
-            self.assertEqual(op_list.json(), [])
-            op_del = client.delete(f"/api/workbench/runs/{created_ids[-1]}", headers=op_headers)
-            self.assertEqual(op_del.status_code, 404)
+            # 2. Global GET /api/workbench/runs returns all 4 archives newest-first
+            global_list = client.get("/api/workbench/runs", headers=admin_headers)
+            self.assertEqual(global_list.status_code, 200, global_list.text)
+            items = global_list.json()
+            self.assertEqual(len(items), 4)
+            self.assertEqual(items[0]["id"], other_id)
 
-            # 4. Admin can delete a single run instance
-            del_one = client.delete(f"/api/workbench/runs/{created_ids[-1]}", headers=admin_headers)
-            self.assertEqual(del_one.status_code, 200)
-            self.assertTrue(del_one.json()["deleted"])
-            self.assertEqual(len(client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers).json()), 19)
+            # 3. Owner isolation: operator2 sees [] globally and cannot delete admin's archive
+            self.assertEqual(client.get("/api/workbench/runs", headers=op_headers).json(), [])
+            self.assertEqual(client.delete(f"/api/workbench/runs/{other_id}", headers=op_headers).status_code, 404)
 
-            # 5. Deleting the parent playbook cascade-deletes all remaining run instances
+            # 4. Deleting the parent playbook MUST KEEP all its archives intact in the global container
             del_pb = client.delete(f"/api/workbench/playbooks/{pb_id}", headers=admin_headers)
             self.assertEqual(del_pb.status_code, 200)
-            after_cascade = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers)
-            self.assertEqual(after_cascade.status_code, 200)
-            self.assertEqual(after_cascade.json(), [])
+            after_pb_del = client.get("/api/workbench/runs", headers=admin_headers).json()
+            self.assertEqual(len(after_pb_del), 4, "Archives must survive parent playbook deletion")
+
+            # 5. User can still explicitly delete an archive manually
+            del_one = client.delete(f"/api/workbench/runs/{created_ids[0]}", headers=admin_headers)
+            self.assertEqual(del_one.status_code, 200)
+            self.assertTrue(del_one.json()["deleted"])
+            self.assertEqual(len(client.get("/api/workbench/runs", headers=admin_headers).json()), 3)
 
 
 if __name__ == "__main__":

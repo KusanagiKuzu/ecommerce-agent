@@ -1473,31 +1473,28 @@ export function WorkbenchPage() {
   const [loading, setLoading] = React.useState(true);
   const [currentPlan, setPlaybook] = React.useState<Playbook | null>(null);
   const [runInstances, setRunInstances] = React.useState<RunInstance[]>([]);
-  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [archiveQuery, setArchiveQuery] = React.useState("");
   const [historyError, setHistoryError] = React.useState("");
   const [viewingInstance, setViewingInstance] = React.useState<RunInstance>();
-  const playbook = currentPlan && viewingInstance
-    ? { ...currentPlan, ...viewingInstance.snapshot }
+  const originalPlan = boot?.saved_playbooks.find(plan => plan.id === viewingInstance?.playbook_id);
+  const playbook = viewingInstance
+    ? { ...emptyWorkspace(), ...viewingInstance.snapshot, id: viewingInstance.id }
     : currentPlan;
-  const planId = currentPlan?.id;
   React.useEffect(() => {
-    setHistoryOpen(false);
-    setHistoryError("");
-    setRunInstances([]);
-    if (!planId) return;
     let active = true;
-    workbenchApi.listRunInstances(planId).then(rows => {
+    workbenchApi.listAllRunInstances().then(rows => {
       if (active) setRunInstances(latest =>
-        [...latest, ...rows.filter(row => !latest.some(r => r.id === row.id))].slice(0, 20));
+        [...latest, ...rows.filter(row => !latest.some(r => r.id === row.id))].slice(0, 50));
     }).catch(() => {
-      if (active) setHistoryError("运行记录加载失败，请稍后刷新。");
+      if (active) setHistoryError("分析档案加载失败，请稍后刷新。");
     });
     return () => { active = false; };
-  }, [planId]);
+  }, []);
   const activePlan = React.useRef<Playbook | null>(null);
   const [runsByPlan, setRunsByPlan] = React.useState<Record<string, PlanRun>>({});
   const controllers = React.useRef(new Map<string, AbortController>());
-  const { running: runningAll, steps, expanded, interrupted, stopped, progress } = runsByPlan[playbook?.id ?? ""] ?? idleRun;
+  const { running: runningAll, steps, expanded, interrupted, stopped, progress } =
+    viewingInstance ? idleRun : runsByPlan[playbook?.id ?? ""] ?? idleRun;
   const anyRunning = Object.values(runsByPlan).some(run => run.running);
   const outputs = { ...playbook?.last_outputs, ...progress };
 
@@ -1521,6 +1518,7 @@ export function WorkbenchPage() {
   const [writing, setWriting] = React.useState<string>();
   const [creating, setCreating] = React.useState<string>();
   const chat = playbook?.chat_history ?? [];
+  const [chatEdit, setChatEdit] = React.useState<{ id: string; text: string }>();
   React.useLayoutEffect(() => {
     const node = messages.current;
     if (node) node.scrollTop = node.scrollHeight;
@@ -1570,7 +1568,7 @@ export function WorkbenchPage() {
   React.useEffect(() => setCollapsed(new Set()), [playbook?.id]);
   const [expandedParams, setExpandedParams] = React.useState<Record<string, boolean>>({});
   const [addMenuOpen, setAddMenuOpen] = React.useState(false);
-  const [drawer, setDrawer] = React.useState<"settings" | ToolTab>();
+  const [drawer, setDrawer] = React.useState<"settings" | "archives" | ToolTab>();
 
   // 自定义模块创建器状态
   const [customModalOpen, setCustomModalOpen] = React.useState(false);
@@ -1968,11 +1966,9 @@ export function WorkbenchPage() {
       if (!Object.keys(completed).length) return;
       const { name, target, blocks, permissions } = plan;
       workbenchApi.saveRunInstance(id, { name, target, blocks, permissions, last_outputs }).then(instance => {
-        if (activePlan.current?.id === id) {
-          setRunInstances(rows => [instance, ...rows.filter(row => row.id !== instance.id)].slice(0, 20));
-        }
+        setRunInstances(rows => [instance, ...rows.filter(row => row.id !== instance.id)].slice(0, 50));
       }).catch(() => {
-        if (activePlan.current?.id === id) setHistoryError("本次运行记录保存失败，当前结果仍可查看。");
+        setHistoryError("分析档案保存失败，当前结果仍可查看。");
       });
     }
     signal.addEventListener("abort", () => {
@@ -2041,30 +2037,42 @@ export function WorkbenchPage() {
   }
 
   async function removeInstance(instance: RunInstance) {
-    if (!window.confirm("删除这条运行记录？")) return;
+    if (!window.confirm("删除「" + instance.snapshot.name + "」的这份分析档案？")) return;
     try {
       await workbenchApi.deleteRunInstance(instance.id);
       setRunInstances(rows => rows.filter(row => row.id !== instance.id));
+      setViewingInstance(current => current?.id === instance.id ? undefined : current);
+      setHistoryError("");
     } catch {
-      if (activePlan.current?.id === instance.playbook_id) setHistoryError("运行记录删除失败，请稍后重试。");
+      setHistoryError("分析档案删除失败，请稍后重试。");
     }
   }
 
-  function restoreInstance() {
-    if (!currentPlan || !viewingInstance) return;
-    const { target, blocks, permissions, last_outputs } = viewingInstance.snapshot;
-    undoStacks.current.delete(currentPlan.id);
-    updateRun(currentPlan.id, () => idleRun);
-    queueSave({ ...currentPlan, target, blocks, permissions, last_outputs, is_new: false });
-    setLive(permissions?.allow_live_mcp ?? false);
+  function saveArchive(instance: RunInstance, original?: Playbook) {
+    const plan = ordered({
+      ...(original ?? emptyWorkspace()),
+      ...instance.snapshot,
+      id: original?.id ?? crypto.randomUUID(),
+      name: original?.name ?? instance.snapshot.name + "（副本）",
+      is_new: false,
+    });
+    undoStacks.current.delete(plan.id);
+    updateRun(plan.id, () => idleRun);
+    queueSave(plan);
+    setLive(plan.permissions?.allow_live_mcp ?? false);
     setPendingLiveConfirm(false);
     setExpandedParams({});
     setCollapsed(new Set());
+    setAddMenuOpen(false);
+    setChatEdit(undefined);
+    setDrawer(undefined);
     setViewingInstance(undefined);
+    canvas.current?.scrollTo(0, 0);
   }
 
   const handleSelectPreset = (preset: Playbook) => {
     if (switchingBlocked) return;
+    setChatEdit(undefined);
     setNotice("");
     const plan = boot?.saved_playbooks.find(p => p.id === preset.id) ?? preset;
     setLive(plan.permissions?.allow_live_mcp ?? Boolean(boot?.mcp_connected));
@@ -2106,16 +2114,25 @@ export function WorkbenchPage() {
     }
   }
 
-  const handleSend = async (customText?: string) => {
+  function withdrawMessage(idx: number) {
+    if (!currentPlan || busy) return;
+    const count = chat[idx].role === "user" && chat[idx + 1]?.role === "assistant" ? 2 : 1;
+    setChatEdit(undefined);
+    queueSave({ ...currentPlan, chat_history: [...chat.slice(0, idx), ...chat.slice(idx + count)] });
+  }
+
+  const handleSend = async (customText?: string, overrideHistory?: ChatItem[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
-    const playbook = current.id ? current : newPlan(boot);
+    const baseHistory = overrideHistory ?? chat;
+    const playbook = { ...(current.id ? current : newPlan(boot)), chat_history: baseHistory };
     const text = (customText ?? input).trim();
     if (!text || busy) return;
-    setInput("");
+    setChatEdit(undefined);
+    if (!overrideHistory) setInput("");
     setComposing(true);
     setHint("正在整理回复……");
-    const history: ChatItem[] = [...chat, { id: crypto.randomUUID(), role: "user", text }];
+    const history: ChatItem[] = [...baseHistory, { id: crypto.randomUUID(), role: "user", text }];
     if (current.id) queueSave({ ...playbook, chat_history: history });
     else activate({ ...playbook, chat_history: history });
     try {
@@ -2299,6 +2316,11 @@ export function WorkbenchPage() {
 
   const allCollapsed = playbook.blocks.length > 0 && playbook.blocks.every(b => collapsed.has(b.id));
   const runTime = (row: RunInstance) => new Date(row.created_at).toLocaleString("zh-CN", { hour12: false });
+  const query = archiveQuery.trim().toLowerCase();
+  const archives = runInstances.filter(row =>
+    row.snapshot.name.toLowerCase().includes(query) || row.summary.toLowerCase().includes(query));
+  const archiveBlocked = !!drag || itemBusy || saving || !!gate || composing;
+  const canEditChat = !busy && !composing && !viewingInstance;
   const hasOfficialReviews = playbook.blocks.some(block => {
     const items = outputs[block.id]?.data?.items;
     return block.type === "product_list" && Array.isArray(items) && items.some(item =>
@@ -2413,6 +2435,10 @@ export function WorkbenchPage() {
         </div>
 
         <div className="flex items-center gap-1">
+          <button type="button" onClick={() => { setArchiveQuery(""); setDrawer("archives"); }}
+            className="whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
+            分析档案{runInstances.length > 0 && `（${runInstances.length}）`}
+          </button>
           <button type="button" onClick={() => setDrawer("监控清单")}
             className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
             <Wrench className="h-4 w-4" strokeWidth={1.6} />工具箱
@@ -2458,23 +2484,45 @@ export function WorkbenchPage() {
             </div>
           </div>
           <div ref={messages} className="min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
-            {!chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
+            {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
               输入你想研究的品类和目标。
             </p>}
-            {chat.map((item) => (
-              <div
-                key={item.id}
-                className={
-                  item.role === "user"
-                    ? "rounded-lg px-4 py-3 bg-[#F2F0EB] text-[13.5px] leading-relaxed text-[#161614]"
-                    : "whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]"
-                }
-              >
-                {typing?.id === item.id ? typing.text : item.text}
-              </div>
-            ))}
+            {chat.map((item, idx) => {
+              const userMessage = item.role === "user";
+              let prevUserIdx = idx - 1;
+              while (prevUserIdx >= 0 && chat[prevUserIdx].role !== "user") prevUserIdx--;
+              if (canEditChat && chatEdit?.id === item.id) {
+                return <form key={item.id} className="space-y-2 text-xs" onSubmit={event => {
+                  event.preventDefault();
+                  handleSend(chatEdit.text, chat.slice(0, idx));
+                }}>
+                  <textarea autoFocus aria-label="编辑消息" rows={3} value={chatEdit.text}
+                    onChange={event => setChatEdit({ id: item.id, text: event.target.value })}
+                    className="block w-full rounded-md border border-[#D5D2C9] bg-white p-3 text-sm leading-relaxed focus:border-[#0F5C43]" />
+                  <button type="submit" disabled={!chatEdit.text.trim()}
+                    className="mr-4 rounded bg-[#0F5C43] px-3 py-2 text-white disabled:opacity-50">保存并重发</button>
+                  <button type="button" onClick={() => setChatEdit(undefined)}>取消</button>
+                </form>;
+              }
+              return <div key={item.id}>
+                <div className={"whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]" +
+                  (userMessage ? " rounded-lg bg-[#F2F0EB] px-4 py-3" : "")}>
+                  {typing?.id === item.id ? typing.text : item.text}
+                </div>
+                {canEditChat && <div className="mt-1 flex gap-4 text-[11px] text-[#8A8882]">
+                  {userMessage ? (
+                    <button type="button" className="py-1 hover:text-[#0F5C43]"
+                      onClick={() => setChatEdit({ id: item.id, text: item.text })}>编辑</button>
+                  ) : prevUserIdx >= 0 && (
+                    <button type="button" className="py-1 hover:text-[#0F5C43]"
+                      onClick={() => handleSend(chat[prevUserIdx].text, chat.slice(0, prevUserIdx))}>重新生成</button>
+                  )}
+                  <button type="button" className="py-1 hover:text-[#B83B2A]" onClick={() => withdrawMessage(idx)}>撤回</button>
+                </div>}
+              </div>;
+            })}
 
-            {summary && autoCheck === signature && (
+            {!viewingInstance && summary && autoCheck === signature && (
               <p key="autoCheck" role="status" className="text-[13.5px] leading-[1.65] text-[#161614]">
                 {summary}{warning ? "你可以直接在下方告诉我关键词，例如「就查桌面加湿器」。" : "你可以直接回复「帮我补齐」，我会调整方案。"}
               </p>
@@ -2497,7 +2545,7 @@ export function WorkbenchPage() {
               </section>
             )}
             {!editingSettings && panel}
-            {pendingLiveConfirm && !isWholeStore(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
+            {!viewingInstance && pendingLiveConfirm && !isWholeStore(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
               <div ref={liveConfirmation} tabIndex={-1} className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
                 <div>
                   <div className="text-[13px] font-medium text-[#161614]">
@@ -2530,7 +2578,7 @@ export function WorkbenchPage() {
           </div>
 
           <div className="shrink-0 pt-4 border-t border-[#E6E4DD] space-y-2.5">
-            {playbook.id && <div className="flex flex-wrap gap-2">
+            {!viewingInstance && playbook.id && <div className="flex flex-wrap gap-2">
               <button
                 type="button"
                 onClick={() =>
@@ -2567,7 +2615,7 @@ export function WorkbenchPage() {
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                disabled={composing}
+                disabled={composing || !!viewingInstance}
                 placeholder="说一个商品、指标或市场，自动编排右侧方案"
                 className="flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
@@ -2599,14 +2647,18 @@ export function WorkbenchPage() {
             {viewingInstance ? (
               <div className="mb-5 flex flex-wrap items-center gap-3 border-l-2 border-[#0F5C43] bg-white px-4 py-3 text-xs text-[#161614]">
                 <p className="min-w-0 flex-auto break-words text-sm leading-relaxed">
-                  正在查看历史实例：{viewingInstance.summary}（{runTime(viewingInstance)}）
+                  正在查看分析档案：{viewingInstance.snapshot.name} · {viewingInstance.summary}（{runTime(viewingInstance)}）
                 </p>
                 <button type="button" className="py-2 underline underline-offset-4" onClick={() => setViewingInstance(undefined)}>
-                  返回当前方案
+                  返回工作台
                 </button>
-                <button type="button" className="rounded bg-[#0F5C43] px-3 py-2 text-white" onClick={restoreInstance}>
-                  恢复为当前方案
+                <button type="button" className="rounded bg-[#0F5C43] px-3 py-2 text-white" onClick={() => saveArchive(viewingInstance)}>
+                  另存为新方案
                 </button>
+                {originalPlan && <button type="button" disabled={runsByPlan[originalPlan.id]?.running}
+                  className="py-2 text-[#0F5C43] disabled:opacity-50" onClick={() => saveArchive(viewingInstance, originalPlan)}>
+                  恢复到原方案
+                </button>}
               </div>
             ) : <>
             {/* 方案标题与操作 */}
@@ -2714,11 +2766,6 @@ export function WorkbenchPage() {
                         permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false } });
                     }}>方案设置</button>
                 )}
-                <button type="button" aria-expanded={historyOpen}
-                  className="rounded-md border border-[#D5D2C9] px-3 py-2 text-xs hover:bg-white"
-                  onClick={() => { setAddMenuOpen(false); setHistoryOpen(open => !open); }}>
-                  运行记录{runInstances.length > 0 && `（${runInstances.length}）`}
-                </button>
                 {runningAll ? (
                   <button type="button" onClick={() => controllers.current.get(playbook.id)?.abort()}
                     className="rounded-md border border-[#161614] bg-white px-4 py-2 text-xs font-medium text-[#161614] transition-colors hover:bg-[#F2F0EB]">
@@ -2735,27 +2782,6 @@ export function WorkbenchPage() {
             </div>
 
             {historyError && <p role="status" className="mb-3 text-xs text-[#B83B2A]">{historyError}</p>}
-            {historyOpen && (
-              <section aria-label="运行记录" className="mb-5 max-h-72 divide-y divide-[#E6E4DD] overflow-y-auto rounded-md border border-[#E6E4DD] bg-white px-4 text-xs text-[#161614]">
-                {!runInstances.length && !historyError && <p className="py-4">暂无运行记录</p>}
-                {runInstances.map(row => (
-                  <div key={row.id} className="flex items-center gap-4 py-3">
-                    <div className="min-w-0 flex-1 break-words leading-relaxed">
-                      <p className="text-sm">{row.summary}</p>
-                      <time dateTime={row.created_at} className="tabular-nums text-[#5C5B56]">{runTime(row)}</time>
-                    </div>
-                    <button type="button" disabled={busy || !!drag} className="py-2 font-medium text-[#0F5C43] disabled:opacity-50"
-                      onClick={() => {
-                        setHistoryOpen(false);
-                        setAddMenuOpen(false);
-                        setViewingInstance(row);
-                        canvas.current?.scrollTo(0, 0);
-                      }}>查看</button>
-                    <button type="button" className="py-2 text-[#B83B2A]" onClick={() => removeInstance(row)}>删除</button>
-                  </div>
-                ))}
-              </section>
-            )}
             {editingSettings && <div className="mb-3">{panel}</div>}
             {!editingSettings && (paid || (playbook.permissions?.allow_vision && Boolean(playbook.target.auto_enrich_top))) && <p className="mb-3 text-xs text-[#5C5B56]">
               {paid && playbook.permissions ? "已开启官方查询，" + costEstimate(estimatePlatform, playbook.permissions)
@@ -3351,12 +3377,42 @@ export function WorkbenchPage() {
             }}
             className="fixed inset-y-0 right-0 z-40 flex w-96 max-w-full flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
             <div className="flex items-center justify-between">
-              <Dialog.Title className="text-sm font-semibold">{drawer === "settings" ? "数据源与设置" : "工具箱"}</Dialog.Title>
+              <Dialog.Title className="text-sm font-semibold">{drawer === "settings" ? "数据源与设置" : drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
               <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56] hover:text-[#161614]">
                 <X className="h-4 w-4" strokeWidth={1.6} />
               </Dialog.Close>
             </div>
-            {drawer === "settings" ? <>
+            {drawer === "archives" ? <div className="space-y-4 text-xs">
+              <input type="search" aria-label="搜索分析档案" placeholder="搜索方案名称或参数" value={archiveQuery}
+                onChange={event => setArchiveQuery(event.target.value)}
+                className="w-full rounded-md border border-[#D5D2C9] bg-[#F8F7F4] px-3 py-2.5 text-sm focus:border-[#0F5C43]" />
+              {historyError && <p role="alert" className="text-[#B83B2A]">{historyError}</p>}
+              {!archives.length && !historyError && <p className="py-4 text-[#5C5B56]">
+                {query ? "没有匹配的分析档案" : "暂无分析档案"}
+              </p>}
+              {archives.map(row => (
+                <article key={row.id} className="space-y-2 break-words rounded-md border border-[#E6E4DD] p-4">
+                  <h3 className="text-sm font-medium">{row.snapshot.name}</h3>
+                  <p className="leading-relaxed text-[#5C5B56]">{row.summary}</p>
+                  <div className="flex flex-wrap justify-between gap-2 tabular-nums text-[#5C5B56]">
+                    <span>{row.snapshot.blocks.length} 个模块</span>
+                    <time dateTime={row.created_at}>{runTime(row)}</time>
+                  </div>
+                  <div className="flex items-center gap-5 border-t border-[#E6E4DD] pt-1">
+                    <button type="button" disabled={archiveBlocked} className="py-2 font-medium text-[#0F5C43] disabled:opacity-50"
+                      onClick={() => {
+                        setDrawer(undefined);
+                        setAddMenuOpen(false);
+                        setViewingInstance(row);
+                        canvas.current?.scrollTo(0, 0);
+                      }}>查看</button>
+                    <button type="button" disabled={archiveBlocked} className="py-2 hover:text-[#0F5C43] disabled:opacity-50"
+                      onClick={() => saveArchive(row)}>另存为方案</button>
+                    <button type="button" className="ml-auto py-2 text-[#B83B2A]" onClick={() => removeInstance(row)}>删除</button>
+                  </div>
+                </article>
+              ))}
+            </div> : drawer === "settings" ? <>
               <div className="space-y-3 text-xs">
                 <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
                   <div className="font-medium text-[#161614]">外部行情源</div>

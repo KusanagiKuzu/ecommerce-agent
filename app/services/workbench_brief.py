@@ -28,7 +28,7 @@ def sanitize_chat_history(raw_history: Any, *, max_turns: int = 6, max_chars: in
 class PlanBrief(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    intent: Literal["create_plan", "edit_plan", "repair_plan", "clarify_needed"]
+    intent: Literal["create_plan", "edit_plan", "repair_plan", "clarify_needed", "chat_or_explain"]
     scope_type: Literal["market", "store", "hybrid", "unclear"] = "unclear"
     normalized_keyword: str = ""
     keyword_source: Literal["current_user", "history_user", "current_plan", "none"] = "none"
@@ -114,6 +114,14 @@ def should_run_brief_stage(message: str, history: list[dict], current_playbook: 
     text = message.strip()
     store = resolve_store_from_message(text, available_stores)
     if not text or is_whole_store_request(text, store) or text in ("补齐", "修复", "补全", "调整顺序"):
+        return False
+    # 纯提问、解释当前方案步骤或询问如何点击运行，不走需求标准化，直接交给主助手回答。
+    has_edit_verb = bool(re.search(r"新建|创建|修改|调整|增加|新增|添加|插入|加入|删除|移除|改成|改为|换成|去掉|加上|补齐|重排|另做", text))
+    is_plan_question = bool(re.search(
+        r"干嘛|做什么|干什么|解释|说说.*方案|每一步|怎么运行|点击运行|运行方案吗|然后呢|为什么|啥意思|什么意思|怎么操作|怎么用",
+        text,
+    ))
+    if is_plan_question and not has_edit_verb and current_playbook.get("blocks"):
         return False
     if re.fullmatch(r"(?:请)?(?:帮我)?(?:做|创建|新建|设计)(?:一?[个份套])?(?:选品|商品分析|市场分析)?方案[。]?", text):
         return False

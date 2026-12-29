@@ -1143,10 +1143,13 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
             kb_context=kb_result.get("context_text", ""),
         )
         if brief:
-            blocking = any(re.search(r"品类|商品|店铺|关键词|目标|keyword|store|category|product|target|scope", item)
-                           for item in brief.missing_info)
-            if brief.intent == "clarify_needed" or (blocking and brief.followup_question):
-                return answer(brief.followup_question or _SCOPE_QUESTION)
+            if brief.intent == "chat_or_explain":
+                brief = None
+            else:
+                blocking = any(re.search(r"品类|商品|店铺|关键词|目标|keyword|store|category|product|target|scope", item)
+                               for item in brief.missing_info)
+                if brief.intent == "clarify_needed" or (blocking and brief.followup_question):
+                    return answer(brief.followup_question or _SCOPE_QUESTION)
 
     result = _compose(llm, message, plan_input, current_validation, available_stores,
                       custom_modules, context, store, chat_mode=chat_mode, history=history,

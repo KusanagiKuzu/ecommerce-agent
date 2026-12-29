@@ -434,6 +434,28 @@ class WorkbenchPhase2Tests(unittest.TestCase):
         self.assertNotIn("1078", res["recommended_keyword"])
         self.assertTrue(res["questions"])
 
+    def test_plan_mode_questions_about_current_plan_do_not_trigger_brief_clarify(self) -> None:
+        existing_plan = {
+            "id": "p_exist",
+            "name": "法式印花修身连衣裙竞品与改款分析",
+            "is_new": False,
+            "target": {"keyword": "法式印花修身连衣裙", "platform": "all", "metric": "月销量"},
+            "blocks": [
+                {"id": "b1", "stage": 1, "type": "market_trend", "title": "跨市场热度与销量"},
+                {"id": "b2", "stage": 2, "type": "compare", "title": "竞品横向对比"},
+            ],
+        }
+        for q in (
+            "或者你说说这些方案都是在干嘛的？每一步都在做什么",
+            "我想分析刚才制定的方案每一步是做什么的",
+            "开始执行是点击运行方案吗",
+            "我确认了，然后呢",
+        ):
+            self.assertFalse(
+                should_run_brief_stage(q, [], existing_plan, {"ok": True, "issues": []}, ["素雅女装天猫旗舰店"]),
+                msg=f"Should not run brief stage for question: {q}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

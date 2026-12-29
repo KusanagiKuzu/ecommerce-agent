@@ -1,3 +1,4 @@
+import type { TourStep } from "./OnboardingTour";
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import * as React from "react";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -6,7 +7,7 @@ import { LogOut, Plus, X } from "lucide-react";
 import type { McpConnectionItem } from "@/api/settings";
 import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole, type ModelSettings, type ModelView, type RagDocument, type RagDocumentDetail, type RagHealth } from "@/api/workbench";
 
-function StoreManager({ labels, onChange }: { labels: Record<string, string>; onChange: () => void }) {
+function StoreManager({ labels, onChange, onDemo }: { onDemo?: () => void; labels: Record<string, string>; onChange: () => void }) {
   const input = React.useRef<HTMLInputElement>(null);
   const confirm = useConfirm();
   const [stores, setStores] = React.useState<ImportedStore[]>([]);
@@ -26,7 +27,15 @@ function StoreManager({ labels, onChange }: { labels: Record<string, string>; on
     }
   }
 
-  React.useEffect(() => { void refresh(); }, []);
+  const [demo, setDemo] = React.useState(false);
+  React.useEffect(() => {
+    if (!onDemo) void refresh();
+  }, [onDemo]);
+  React.useEffect(() => {
+    if (!demo || !onDemo) return;
+    const timer = window.setTimeout(onDemo, 900);
+    return () => window.clearTimeout(timer);
+  }, [demo, onDemo]);
 
   async function change(action: () => Promise<string>) {
     setBusy(true);
@@ -54,13 +63,20 @@ function StoreManager({ labels, onChange }: { labels: Record<string, string>; on
         });
       }} />
       <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" disabled={busy} onClick={() => input.current?.click()}
+        <button type="button" data-tour="import-data-btn" disabled={onDemo ? demo : busy}
+          onClick={() => onDemo ? setDemo(true) : input.current?.click()}
           className="rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">选择 CSV / Excel 导入</button>
         <button type="button" onClick={() => api.downloadOperationsTemplate()
           .catch(() => setMessage("下载失败，请检查登录状态后重试"))}
           className="rounded border border-[#D5D2C9] bg-white px-3 py-2 hover:bg-[#F2F0EB]">下载 CSV 模板</button>
       </div>
-      <p role="status" className="mt-2 text-[#5C5B56]">{message || (busy ? "正在处理……" : "")}</p>
+      <p role="status" className="mt-2 text-[#5C5B56]">{onDemo
+        ? demo && "新手教程中已为你使用内置模拟店铺数据，正式使用时再上传你的真实日报即可"
+        : message || (busy ? "正在处理……" : "")}</p>
+      {demo && <div className="mt-4 rounded-lg border border-[#E6E4DD] bg-white p-3">
+        <p className="font-medium">模拟店铺 · 春夏女装</p>
+        <p className="mt-1 text-[#5C5B56]">法式连衣裙 · 月销量 128 件</p>
+      </div>}
       {!busy && !failed && <p className="mt-5 border-b border-[#E6E4DD] pb-3 text-[#5C5B56]">
         共 {stores.length} 家店铺 · {stores.reduce((sum, row) => sum + row.product_count, 0)} 款商品
       </p>}
@@ -339,6 +355,12 @@ function Sources({ admin, onChange }: { admin: boolean; onChange: () => void }) 
 }
 
 interface DrawerProps {
+  activeTab: string;
+  onTabChange: (value: string) => void;
+  tourStep?: TourStep;
+  onDemo: () => void;
+  onRestartTour: () => void;
+  children?: React.ReactNode;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   account: string;
@@ -351,20 +373,25 @@ interface DrawerProps {
 export function SettingsDrawer({ open, onOpenChange, ...props }: DrawerProps) {
   return <Dialog.Root open={open} onOpenChange={onOpenChange}>
     <Dialog.Portal>
-      <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />
+      {!props.children && <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />}
       <Dialog.Content aria-describedby={undefined}
+        style={props.children ? { animation: "none" } : undefined}
+        onOpenAutoFocus={event => { if (props.children) event.preventDefault(); }}
+        onCloseAutoFocus={event => { if (props.tourStep) event.preventDefault(); }}
         className="wb-drawer-panel fixed inset-y-0 right-0 z-40 flex w-full max-w-[460px] flex-col border-l border-[#E6E4DD] bg-[#FAF9F6] text-xs leading-relaxed text-[#161614]">
         <div className="flex items-center justify-between px-5 pb-3 pt-6">
           <Dialog.Title className="text-base font-semibold">数据源与设置</Dialog.Title>
           <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56]"><X size={16} strokeWidth={1.6} /></Dialog.Close>
         </div>
-        <ConfirmDialog><SettingsTabs labels={props.labels} onChange={props.onChange} /></ConfirmDialog>
+        <ConfirmDialog><SettingsTabs {...props} /></ConfirmDialog>
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[#E6E4DD] bg-white px-5 py-4 text-[#5C5B56]">
           <span className="truncate">当前账号　{props.account}</span>
+          <button type="button" className="ml-auto shrink-0 py-1 hover:text-[#0F5C43]" onClick={props.onRestartTour}>新手引导</button>
           <button disabled={props.logoutDisabled} onClick={props.onLogout} className="flex shrink-0 items-center gap-1 hover:text-[#A34834] disabled:opacity-50">
             <LogOut size={14} strokeWidth={1.6} />退出
           </button>
         </footer>
+        {props.children}
       </Dialog.Content>
     </Dialog.Portal>
   </Dialog.Root>;
@@ -606,7 +633,8 @@ function KnowledgeManager() {
   );
 }
 
-function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChange">) {
+function SettingsTabs({ labels, onChange, activeTab, onTabChange, tourStep, onDemo }:
+  Pick<DrawerProps, "labels" | "onChange" | "activeTab" | "onTabChange" | "tourStep" | "onDemo">) {
   const [models, setModels] = React.useState<ModelSettings>();
   const [failed, setFailed] = React.useState(false);
   async function load() {
@@ -619,12 +647,12 @@ function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChan
   }
   React.useEffect(() => { void load(); }, []);
   const retry = failed && <button className="text-left underline" onClick={load}>权限和模型设置读取失败，点击重试</button>;
-  return <Tabs.Root defaultValue={tabs[0]} className="flex min-h-0 flex-1 flex-col">
-    <Tabs.List aria-label="设置分类" className="flex shrink-0 justify-between border-b border-[#E6E4DD] px-5">
-      {tabs.map(tab => <Tabs.Trigger key={tab} value={tab}
+  return <Tabs.Root value={activeTab} onValueChange={onTabChange} className="flex min-h-0 flex-1 flex-col">
+    <Tabs.List data-tour="settings-tabs-list" aria-label="设置分类" className="flex shrink-0 justify-between border-b border-[#E6E4DD] px-5">
+      {tabs.map(tab => <Tabs.Trigger disabled={tourStep === 3 && tab !== tabs[2] && tab !== tabs[3]} key={tab} value={tab}
         className="-mb-px border-b-2 border-transparent py-3 text-[#5C5B56] data-[state=active]:border-[#161614] data-[state=active]:font-semibold data-[state=active]:text-[#161614]">{tab}</Tabs.Trigger>)}
     </Tabs.List>
-    <Tabs.Content value={tabs[0]} className={panel}><StoreManager labels={labels} onChange={onChange} /></Tabs.Content>
+    <Tabs.Content value={tabs[0]} className={panel}><StoreManager onDemo={tourStep === 2 ? onDemo : undefined} labels={labels} onChange={onChange} /></Tabs.Content>
     <Tabs.Content value={tabs[1]} className={panel}><KnowledgeManager /></Tabs.Content>
     <Tabs.Content value={tabs[2]} className={panel}>
       {retry}

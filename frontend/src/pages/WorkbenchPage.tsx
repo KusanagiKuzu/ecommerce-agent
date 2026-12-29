@@ -1,3 +1,4 @@
+import { OnboardingTour, type TourStep } from "@/components/workbench/OnboardingTour";
 import { ChatComposer } from "@/components/workbench/ChatComposer";
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import { DragCardGhost } from "@/components/workbench/DragCardGhost";
@@ -992,6 +993,31 @@ function newPlan(): Playbook {
   });
 }
 
+const exampleRequest = "帮我分析法式连衣裙在各平台的市场热度与热销商品，并给出新品开发建议";
+
+function exampleDraft(plan: Playbook, registry: ModuleDef[], text: string): PlanDraftState {
+  const target = { keyword: "法式连衣裙", platform: "all", metric: "月销量" };
+  const modules = [
+    ["market_trend", "跨市场热度与搜索量"], ["product_list", "热销商品列表分析"],
+    ["market_insight", "市场解析与评价"], ["product_design", "新品设计与开发方案"],
+  ] as const;
+  const blocks = modules.map(([type, title], index) => {
+    const def = registry.find(module => module.type === type);
+    return {
+      id: crypto.randomUUID(), type, title, stage: index < 2 ? 1 : 2,
+      params: { ...def?.default_params }, needs_approval: def?.needs_approval ?? index < 2,
+    };
+  });
+  const messageId = crypto.randomUUID();
+  return {
+    messageId, status: "pending", needsApproval: true,
+    playbook: { ...plan, target, blocks, chat_history: [
+      { id: crypto.randomUUID(), role: "user", text },
+      { id: messageId, role: "assistant", text: "我们用法式连衣裙来练习。先并行查看各平台热度和热销款，再结合月销量分析市场、整理新品开发建议。你可以先核对下面的两阶段草案。" },
+    ] },
+  };
+}
+
 function emptyWorkspace(): Playbook {
   return { id: "", name: "", blocks: [], target: {}, is_new: false,
     schedule: { enabled: false, interval_minutes: 1440 } };
@@ -1538,9 +1564,24 @@ function WorkbenchContent() {
   const [historyError, setHistoryError] = React.useState("");
   const [viewingInstance, setViewingInstance] = React.useState<RunInstance>();
   const originalPlan = boot?.saved_playbooks.find(plan => plan.id === viewingInstance?.playbook_id);
-  const playbook = viewingInstance
+  const tourKey = "aura_onboarding_done:" + user?.username;
+  const [tourStep, setTourStep] = React.useState<TourStep | undefined>(() => {
+    try { return user && !localStorage.getItem(tourKey) ? "welcome" : undefined; }
+    catch { return undefined; }
+  });
+  function markTourDone() {
+    try { localStorage.setItem(tourKey, "1"); } catch { /* 浏览器可能禁用本地存储 */ }
+  }
+  const [settingsTab, setSettingsTab] = React.useState("我的店铺");
+  const [demoPlan, setDemoPlan] = React.useState<Playbook>();
+  const [demoInput, setDemoInput] = React.useState("");
+  const finishImport = React.useCallback(() => {
+    setSettingsTab("模型与 API");
+    setTourStep(3);
+  }, []);
+  const playbook = demoPlan ?? (viewingInstance
     ? { ...emptyWorkspace(), ...viewingInstance.snapshot, id: viewingInstance.id }
-    : currentPlan;
+    : currentPlan);
   React.useEffect(() => {
     let active = true;
     workbenchApi.listAllRunInstances().then(rows => {
@@ -1792,6 +1833,7 @@ function WorkbenchContent() {
 
   React.useEffect(() => {
     function undo(event: KeyboardEvent) {
+      if (tourStep) return;
       if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey ||
           event.key.toLowerCase() !== "z" || event.isComposing || event.defaultPrevented) return;
       const focus = document.activeElement;
@@ -2001,7 +2043,7 @@ function WorkbenchContent() {
       const plan = { ...playbook, is_new: false, permissions: localOnly };
       return executePlan(plan, localOnly, retry ? [retry] : plan.blocks, concept, retry?.id);
     }
-    if (playbook.is_new) return prepareGate(playbook);
+    if (playbook.is_new && tourStep !== 8) return prepareGate(playbook);
     if (online && !mode && !concept && liveConfirmation.current) {
       setNotice("请在确认卡片中选择立即抓取或仅用本地数据运行。");
       highlight(liveConfirmation.current);
@@ -2017,6 +2059,11 @@ function WorkbenchContent() {
       return b.stage === retry.stage && b.type === "product_list" &&
         (retry.type === "review" || retry.type === "compare");
     }) : playbook.blocks;
+    if (tourStep === 8) {
+      markTourDone();
+      setTourStep("complete");
+      return executePlan({ ...playbook, is_new: false, permissions }, permissions, blocks);
+    }
     await executePlan(playbook, permissions, blocks, concept, retry?.id);
   }
 
@@ -2278,6 +2325,19 @@ function WorkbenchContent() {
   }
 
   async function applyDraft(draft: PlanDraftState) {
+    if (tourStep === 5 && demoPlan?.id === draft.playbook.id) {
+      setDemoPlan(undefined);
+      setViewingInstance(undefined);
+      setGate(undefined);
+      setPendingLiveConfirm(false);
+      setLive(Boolean(boot?.mcp_connected));
+      setChatEdit(undefined);
+      setDrafts(prev => ({ ...prev, [draft.messageId]: { ...draft, status: "applied" } }));
+      markAdded(demoPlan, draft.playbook);
+      queueSave(draft.playbook);
+      setTourStep(6);
+      return;
+    }
     const current = activePlan.current;
     if (!current || busy) return;
     const next = ordered({
@@ -2304,6 +2364,14 @@ function WorkbenchContent() {
   const handleSend = async (customText?: string, overrideHistory?: ChatItem[], attachedImages?: string[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
+    if (tourStep === 4 && demoPlan) {
+      const draft = exampleDraft(demoPlan, boot.registry, customText?.trim() || exampleRequest);
+      setDrafts(prev => ({ ...prev, [draft.messageId]: draft }));
+      setDemoPlan({ ...demoPlan, chat_history: draft.playbook.chat_history });
+      setDemoInput("");
+      setTourStep(5);
+      return;
+    }
     const baseHistory = overrideHistory ?? chat;
     const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
     const text = (customText ?? input).trim();
@@ -2528,7 +2596,7 @@ function WorkbenchContent() {
   const estimatePlatform = markets.size > 1 ? "all" : [...markets][0] || playbook.target.platform;
   const canCollect = boot.mcp_connected;
   const paid = playbook.permissions?.allow_paid_detail || playbook.permissions?.allow_paid_reviews;
-  const panel = gate && (
+  const panel = !demoPlan && gate && (
     <PlanConfirmBar
       panelRef={confirmation}
       playbook={playbook}
@@ -2546,6 +2614,40 @@ function WorkbenchContent() {
     />
   );
   const customPlans = boot.saved_playbooks;
+  const inSettings = tourStep === 2 || tourStep === 3;
+  const inTools = tourStep === 7 && drawerOpen;
+  const sourcesTab = settingsTab === "采集源（MCP）";
+  const tour = tourStep && <OnboardingTour step={tourStep} menuOpen={addMenuOpen && tourStep === 6}
+    toolsOpen={inTools} connected={canCollect} showingSources={sourcesTab}
+    onSources={() => setSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
+    onFill={() => {
+      setDemoInput(exampleRequest);
+      document.querySelector<HTMLTextAreaElement>('[data-tour="composer-box"] textarea')?.focus();
+    }}
+    onContinue={() => {
+      if (tourStep === "welcome") setTourStep(1);
+      if (tourStep === 3) {
+        setDrawerOpen(false);
+        setDemoPlan({ ...newPlan(), name: "新手示例 · 法式连衣裙" });
+        setTourStep(4);
+      }
+      if (tourStep === 6) {
+        setAddMenuOpen(false);
+        setTourStep(7);
+      }
+      if (tourStep === 7) {
+        setDrawerOpen(false);
+        setTourStep(8);
+      }
+    }}
+    onExit={() => {
+      markTourDone();
+      setDrawerOpen(false);
+      setAddMenuOpen(false);
+      setDemoPlan(undefined);
+      setDemoInput("");
+      setTourStep(undefined);
+    }} />;
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
 
@@ -2556,17 +2658,23 @@ function WorkbenchContent() {
         </div>
 
         <div className="flex items-center gap-1">
-          <button type="button" onClick={() => { setArchiveQuery(""); setDrawer("archives"); }}
-            className="whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
-            分析档案（{runInstances.length}）
-          </button>
-          <button type="button" onClick={() => setDrawer("监控清单")}
-            className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
-            <Wrench className="h-4 w-4" strokeWidth={1.6} />工具箱
-          </button>
-          <button
+          <div data-tour="header-tools" className="flex items-center gap-1">
+            <button type="button" onClick={() => { setArchiveQuery(""); setDrawer("archives"); }}
+              className="whitespace-nowrap rounded-md px-2 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
+              分析档案（{runInstances.length}）
+            </button>
+            <button type="button" onClick={() => setDrawer("监控清单")}
+              className="flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]">
+              <Wrench className="h-4 w-4" strokeWidth={1.6} />工具箱
+            </button>
+          </div>
+          <button data-tour="settings-btn"
             type="button" aria-label="数据源与设置"
-            onClick={() => setDrawer("settings")}
+            onClick={() => {
+              setSettingsTab("我的店铺");
+              setDrawer("settings");
+              if (tourStep === 1) setTourStep(2);
+            }}
             className="text-xs px-2.5 py-1.5 rounded-md text-[#5C5B56] hover:text-[#161614] hover:bg-[#F2F0EB] cursor-pointer transition-colors flex items-center gap-1.5 shrink-0"
           >
             <Settings className="h-4 w-4" strokeWidth={1.6} />
@@ -2612,7 +2720,7 @@ function WorkbenchContent() {
           <div ref={messages} onScroll={({ currentTarget: node }) => {
             followChat.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 32;
           }} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
-            {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
+            {viewingInstance && !demoPlan ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
               你可以询问店铺数据、讨论经营思路，或直接描述想搭建的分析方案。
             </p>}
             {chat.map((item, idx) => {
@@ -2657,7 +2765,7 @@ function WorkbenchContent() {
                 {!userMessage && drafts[item.id] && typing?.id !== item.id && (
                   <PlanDraftCard
                     draft={drafts[item.id]}
-                    disabled={busy || !!viewingInstance}
+                    disabled={!demoPlan && (busy || !!viewingInstance)}
                     onApply={() => applyDraft(drafts[item.id])}
                     onDismiss={() => dismissDraft(item.id)}
                   />
@@ -2811,14 +2919,16 @@ function WorkbenchContent() {
                 <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
               </aside>
             )}
-            <ChatComposer
-              value={input}
-              onChange={setInput}
-              disabled={composing || !!viewingInstance}
-              sendingDisabled={busy || !!viewingInstance}
-              onSubmit={(text, imgs) => void handleSend(text, undefined, imgs)}
-              onTranscribe={(audio, filename) => workbenchApi.transcribeAudio(audio, filename)}
-            />
+            <div data-tour="composer-box" className={demoPlan ? "[&_button[aria-label=语音输入]]:hidden [&_button[aria-label=上传截图]]:hidden" : undefined}>
+              <ChatComposer key={demoPlan ? "demo" : "regular"}
+                value={demoPlan ? demoInput : input}
+                onChange={demoPlan ? setDemoInput : setInput}
+                disabled={!demoPlan && (composing || !!viewingInstance)}
+                sendingDisabled={!demoPlan && (busy || !!viewingInstance)}
+                onSubmit={(text, imgs) => void handleSend(text, undefined, imgs)}
+                onTranscribe={(audio, filename) => workbenchApi.transcribeAudio(audio, filename)}
+              />
+            </div>
           </div>
         </aside>
 
@@ -2874,13 +2984,14 @@ function WorkbenchContent() {
 
               <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
                 <div ref={addMenu}>
-                  <button type="button" aria-expanded={addMenuOpen} onClick={() => setAddMenuOpen(prev => !prev)}
+                  <button type="button" data-tour="add-module-btn" aria-expanded={addMenuOpen} onClick={() => setAddMenuOpen(prev => !prev)}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#E6E4DD] bg-white px-3 py-2 text-xs text-[#5C5B56] transition-colors hover:text-[#161614]">
                     <Plus className="size-3.5" strokeWidth={1.8} />
                     添加模块
                   </button>
                   {addMenuOpen && (
-                    <div className="wb-scroll absolute right-0 top-10 z-30 max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[#E6E4DD] bg-white text-xs shadow-[0_12px_32px_rgba(22,22,20,0.10)]">
+                    <div data-tour="module-menu" style={tourStep === 6 ? { maxHeight: "44dvh" } : undefined}
+                      className="wb-scroll absolute right-0 top-10 z-30 max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[#E6E4DD] bg-white text-xs shadow-[0_12px_32px_rgba(22,22,20,0.10)]">
                       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E6E4DD] bg-white px-4 py-3">
                         <span className="font-semibold">选择模块加入方案</span>
                       </div>
@@ -2902,7 +3013,10 @@ function WorkbenchContent() {
                               {{ data: "取数", analysis: "分析", action: "产出", custom: "自定义" }[category]}
                             </h3>
                             {items.map(item => (
-                              <button key={item.id} type="button" onClick={item.add}
+                              <button key={item.id} type="button" onClick={() => {
+                                item.add();
+                                if (tourStep === 6) setTourStep(7);
+                              }}
                                 className="group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[#F8F7F4]">
                                 <ModuleIcon type={item.type} />
                                 <span className="min-w-0 flex-1 break-words">
@@ -2951,7 +3065,13 @@ function WorkbenchContent() {
                     停止运行
                   </button>
                 ) : (
-                  <button type="button" disabled={!playbook.blocks.length || (busy && !gate)} onClick={() => runAllBlocks(live)}
+                  <button type="button" disabled={!playbook.blocks.length || (busy && !gate)} data-tour="run-plan-btn"
+                    onClick={() => {
+                      if (tourStep !== 8) return runAllBlocks(live);
+                      return boot.mcp_connected
+                        ? runAllBlocks(true, undefined, false, false, "confirmed")
+                        : runAllBlocks(false, undefined, false, false, "local");
+                    }}
                     className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5">
                     <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
                     {Object.keys(outputs).length ? "重跑方案" : "运行方案"}
@@ -3596,22 +3716,25 @@ function WorkbenchContent() {
         </div>
       )}
 
-      {drawer === "settings" ? <SettingsDrawer open={drawerOpen} onOpenChange={setDrawerOpen}
+      {!inSettings && !inTools && tour}
+      {drawer === "settings" ? <SettingsDrawer open={drawerOpen} onOpenChange={open => { if (!inSettings) setDrawerOpen(open); }}
+        tourStep={tourStep} activeTab={settingsTab} onTabChange={setSettingsTab} onDemo={finishImport}
+        onRestartTour={() => { setDrawerOpen(false); setTourStep("welcome"); }}
         account={user?.display_name || user?.username || "当前用户"} labels={PLATFORM_LABELS}
         logoutDisabled={switchingBlocked || anyRunning || !!unsaved.length} onLogout={handleLogout}
         onChange={() => {
           void workbenchApi.bootstrap().then(({ stores, mcp_connected, mcp_name, mcp_count }) =>
             setBoot(prev => prev && { ...prev, stores, mcp_connected, mcp_name, mcp_count })
           ).catch(() => setNotice("设置已更新，请刷新页面同步数据源"));
-        }} /> : <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
+        }}>{inSettings && tour}</SettingsDrawer> : <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
         <Dialog.Portal>
-          <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />
-          <Dialog.Content aria-describedby={undefined}
+          {!inTools && <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />}
+          <Dialog.Content aria-describedby={undefined} style={inTools ? { animation: "none" } : undefined}
 
             className="wb-drawer-panel wb-scroll fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
             <div className="flex items-center justify-between">
               <Dialog.Title className="text-base font-semibold">{drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
-              <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56] hover:text-[#161614]">
+              <Dialog.Close data-tour="close-tools" aria-label="关闭" className="p-1 text-[#5C5B56] hover:text-[#161614]">
                 <X className="h-4 w-4" strokeWidth={1.6} />
               </Dialog.Close>
             </div>
@@ -3656,6 +3779,7 @@ function WorkbenchContent() {
             </div> : <Toolbox initial={drawer} busy={itemBusy || executing} setBusy={setItemBusy}
               reportStates={watchReportStates} setReportStates={setWatchReportStates}
               onRemove={id => setBoot(prev => prev && { ...prev, watches: prev.watches.filter(row => row.id !== id) })} />}
+            {inTools && tour}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>}

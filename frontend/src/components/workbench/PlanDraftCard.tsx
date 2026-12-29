@@ -55,6 +55,7 @@ export function PlanDraftCard({ draft, disabled, onApply, onDismiss }: PlanDraft
             <button
               type="button"
               disabled={disabled}
+              data-tour="apply-draft-btn"
               onClick={onApply}
               className="rounded-lg bg-[#0F5C43] px-3 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#0B4A35] active:scale-[0.98] disabled:opacity-50"
             >

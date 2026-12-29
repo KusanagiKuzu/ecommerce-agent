@@ -147,7 +147,11 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
                 logger.exception("内置知识同步失败")
         worker = None
         stop_plans = asyncio.Event()
-        plan_worker = asyncio.create_task(serve_plans(sessions, stop_plans)) if chat_graph.plans_enabled else None
+        plan_worker = (
+            asyncio.create_task(serve_plans(sessions, stop_plans))
+            if chat_graph.plans_enabled and ":memory:" not in str(settings.database_url)
+            else None
+        )
         try:
             if settings.scheduler_enabled:
                 worker = asyncio.create_task(scheduler.run())

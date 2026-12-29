@@ -421,12 +421,21 @@ class WorkbenchPhase2IntegrationTests(unittest.TestCase):
             self.assertEqual(len(items[0]["history"]), 10)
             self.assertEqual(res["data"]["note"], "")
 
-            # Unmatched keyword falls back to recent watches with explanatory note
-            res_fb = asyncio.run(
+            # Unmatched keyword must return empty (strict match in watch list, no random fallback)
+            res_unmatched = asyncio.run(
                 workbench.execute_block(db, None, block, {"keyword": "完全不匹配的词", "platform": "all"})
             )
-            self.assertEqual(len(res_fb["data"]["items"]), 1)
-            self.assertIn("最近关注", res_fb["data"]["note"])
+            self.assertEqual(res_unmatched["data"]["items"], [])
+            self.assertFalse(res_unmatched["has_data"])
+            self.assertIn("未找到", res_unmatched["data"]["note"])
+
+            # Empty keyword must also return empty with prompt note
+            res_empty = asyncio.run(
+                workbench.execute_block(db, None, block, {"keyword": "", "platform": "all"})
+            )
+            self.assertEqual(res_empty["data"]["items"], [])
+            self.assertFalse(res_empty["has_data"])
+            self.assertIn("关键词", res_empty["data"]["note"])
         finally:
             db.close()
 
@@ -551,6 +560,38 @@ class WorkbenchPhase3IntegrationTests(unittest.TestCase):
                 json={**payload, "sku": "不存在的商品SKU"},
             )
             self.assertEqual(bad.status_code, 422)
+
+            # Workbench task list & approval actions work directly under /api/workbench/tasks
+            listed = client.get("/api/workbench/tasks", headers=headers)
+            self.assertEqual(listed.status_code, 200, listed.text)
+            items = listed.json()["items"]
+            self.assertEqual(len(items), 1)
+            task = items[0]
+            self.assertEqual(task["status"], "waiting_approval")
+
+            approved = client.post(
+                f"/api/workbench/tasks/{task['case_id']}/action",
+                headers=headers,
+                json={"version": task["version"], "action": "approve"},
+            )
+            self.assertEqual(approved.status_code, 200, approved.text)
+            self.assertEqual(approved.json()["status"], "ready")
+
+            paused = client.post(
+                f"/api/workbench/tasks/{task['case_id']}/action",
+                headers=headers,
+                json={"version": approved.json()["version"], "action": "pause"},
+            )
+            self.assertEqual(paused.status_code, 200, paused.text)
+            self.assertEqual(paused.json()["status"], "paused")
+
+            resumed = client.post(
+                f"/api/workbench/tasks/{task['case_id']}/action",
+                headers=headers,
+                json={"version": paused.json()["version"], "action": "resume"},
+            )
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            self.assertEqual(resumed.json()["status"], "ready")
 
     def test_knowledge_base_injection_cap_and_opt_in(self):
         db = _make_memory_db()
@@ -808,6 +849,18 @@ class WorkbenchPhase4ContractsTests(unittest.TestCase):
         missing_issues = [i for i in res["issues"] if i["code"] == "missing_param"]
         self.assertEqual(len(missing_issues), 2)
         self.assertTrue(all(i["param"] == "keyword" for i in missing_issues))
+
+        # watch_monitor and compare also require keyword uniformly
+        for mod_type, title in (("watch_monitor", "单品监控与变动报告"), ("compare", "竞品横向对比")):
+            mod_res = workbench.validate_playbook_composition({
+                "id": f"p4-missing-{mod_type}",
+                "name": title,
+                "target": {"keyword": "", "platform": "all", "store": ""},
+                "blocks": [{"id": "b1", "type": mod_type, "stage": 1, "title": title, "params": {}}],
+            })
+            self.assertFalse(mod_res["ok"])
+            self.assertEqual(mod_res["issues"][0]["code"], "missing_param")
+            self.assertIn(title, mod_res["issues"][0]["message"])
 
         # Providing block-level keyword satisfies validation even if target.keyword is empty
         block_kw_plan = {
@@ -1232,6 +1285,270 @@ class WorkbenchSettingsCenterTests(unittest.TestCase):
             self.assertEqual(body["mode"], "chat")
             self.assertEqual(body["playbook"]["id"], "keep-me")
             self.assertFalse(body["needs_approval"])
+
+
+class WatchSnapshotMatchRegressionTests(unittest.TestCase):
+    """Regression tests ensuring _match_watches reads price and promo from WatchSnapshot.data JSON."""
+
+    def test_match_watches_compare_and_fetch_read_snapshot_json(self):
+        app = create_app()
+        with TestClient(app) as client:
+            base_time = utc_now()
+            with client.app.state.sessions() as db:
+                watch = Watch(
+                    name="无线鼠标静音办公款",
+                    product_type="无线鼠标",
+                    platform="tmall",
+                    product_id="1001908842435",
+                    url="https://item.taobao.com/item.htm?id=1001908842435",
+                    active=True,
+                )
+                db.add(watch)
+                db.flush()
+                db.add(
+                    WatchSnapshot(
+                        watch_id=watch.id,
+                        captured_at=base_time - timedelta(days=1),
+                        source="kleardata",
+                        source_ref="snap-prev",
+                        data={"price": "20.00", "promotion": "满19减1"},
+                    )
+                )
+                db.add(
+                    WatchSnapshot(
+                        watch_id=watch.id,
+                        captured_at=base_time,
+                        source="kleardata",
+                        source_ref="snap-latest",
+                        data={"price": "18.60", "promotion": "原价 ¥20.00，现价 ¥18.60"},
+                    )
+                )
+                db.commit()
+
+                matched = workbench._match_watches(db, {"keyword": "无线鼠标", "platform": "all"}, limit=5)
+                self.assertEqual(len(matched), 1)
+                self.assertAlmostEqual(matched[0]["price"], 18.6)
+                self.assertAlmostEqual(matched[0]["prev_price"], 20.0)
+                self.assertAlmostEqual(matched[0]["delta_pct"], -7.0)
+                self.assertEqual(matched[0]["promo"], "原价 ¥20.00，现价 ¥18.60")
+
+                compare_out = asyncio.run(
+                    workbench.execute_block(
+                        db,
+                        None,
+                        {"id": "b_cmp", "stage": 1, "type": "compare", "params": {"limit": 5}},
+                        {"keyword": "无线鼠标", "platform": "all"},
+                        allow_live_mcp=False,
+                    )
+                )
+                self.assertEqual(compare_out["status"], "done")
+                self.assertTrue(compare_out["has_data"])
+                self.assertAlmostEqual(compare_out["data"]["rows"][0]["price"], 18.6)
+                self.assertAlmostEqual(compare_out["data"]["rows"][0]["delta_pct"], -7.0)
+
+                fetch_out = asyncio.run(
+                    workbench.execute_block(
+                        db,
+                        None,
+                        {"id": "b_fetch", "stage": 1, "type": "fetch", "params": {"days": 7, "limit": 5}},
+                        {"keyword": "无线鼠标", "platform": "all"},
+                        allow_live_mcp=False,
+                    )
+                )
+                self.assertEqual(fetch_out["status"], "done")
+                self.assertTrue(fetch_out["has_data"])
+                self.assertEqual(fetch_out["data"]["data_source_type"], "watch")
+                self.assertEqual(fetch_out["data"]["data_source_label"], "竞品监控快照")
+                self.assertAlmostEqual(fetch_out["data"]["price"], 18.6)
+                self.assertAlmostEqual(fetch_out["data"]["delta_pct"], -7.0)
+                self.assertEqual(len(fetch_out["data"]["series"]), 2)
+
+                # Adding matching StoreDaily triggers source choice when data_source=auto
+                db.add(
+                    StoreDaily(
+                        day=date.today() - timedelta(days=2),
+                        store="天猫官方旗舰店",
+                        platform="tmall",
+                        sku="无线鼠标静音办公款",
+                        units=10,
+                        sales=210.0,
+                        product_cost=100.0,
+                        visitors=200,
+                        orders=10,
+                        refunds=0,
+                    )
+                )
+                db.add(
+                    StoreDaily(
+                        day=date.today() - timedelta(days=1),
+                        store="天猫官方旗舰店",
+                        platform="tmall",
+                        sku="无线鼠标静音办公款",
+                        units=12,
+                        sales=240.0,
+                        product_cost=120.0,
+                        visitors=220,
+                        orders=12,
+                        refunds=0,
+                    )
+                )
+                db.commit()
+
+                ambiguous = asyncio.run(
+                    workbench.execute_block(
+                        db,
+                        None,
+                        {"id": "b_fetch", "stage": 1, "type": "fetch", "params": {"days": 7, "limit": 5, "data_source": "auto"}},
+                        {"keyword": "无线鼠标", "platform": "all"},
+                        allow_live_mcp=True,
+                    )
+                )
+                self.assertTrue(ambiguous["data"]["needs_source_choice"])
+                self.assertEqual(ambiguous["data"]["data_source_type"], "ambiguous")
+                self.assertIn("watch", ambiguous["data"]["available_sources"])
+                self.assertIn("store", ambiguous["data"]["available_sources"])
+
+                store_chosen = asyncio.run(
+                    workbench.execute_block(
+                        db,
+                        None,
+                        {"id": "b_fetch", "stage": 1, "type": "fetch", "params": {"days": 7, "limit": 5, "data_source": "store"}},
+                        {"keyword": "无线鼠标", "platform": "all"},
+                        allow_live_mcp=True,
+                    )
+                )
+                self.assertFalse(store_chosen["data"]["needs_source_choice"])
+                self.assertEqual(store_chosen["data"]["data_source_type"], "store")
+                self.assertEqual(store_chosen["data"]["data_source_label"], "店铺经营数据")
+                self.assertEqual(len(store_chosen["data"]["series"]), 2)
+
+                # Chat reply selects watch source without invoking LLM
+                reply = workbench.compose_playbook(
+                    None,
+                    "用竞品监控快照",
+                    {
+                        "id": "p1",
+                        "target": {"keyword": "无线鼠标", "platform": "all"},
+                        "blocks": [{"id": "b_fetch", "stage": 1, "type": "fetch", "params": {"data_source": "auto"}}],
+                        "last_outputs": {"b_fetch": ambiguous},
+                    },
+                    ["天猫官方旗舰店"],
+                    db=db,
+                )
+                self.assertEqual(reply["mode"], "plan")
+                self.assertEqual(reply["playbook"]["blocks"][0]["params"]["data_source"], "watch")
+
+    def test_compare_full_snapshot_fields_external_backfill_and_add_watch_with_snapshot(self):
+        app = create_app()
+        with TestClient(app) as client:
+            admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+            with client.app.state.sessions() as db:
+                w = Watch(
+                    name="无线鼠标静音办公款",
+                    product_type="无线鼠标",
+                    platform="tmall",
+                    product_id="1001",
+                    url="https://detail.tmall.com/item.htm?id=1001",
+                    active=True,
+                )
+                db.add(w)
+                db.flush()
+                db.add(
+                    WatchSnapshot(
+                        watch_id=w.id,
+                        captured_at=utc_now(),
+                        source="kleardata",
+                        source_ref="cmp-snap-1",
+                        data={
+                            "price": "18.60",
+                            "promotion": "满19减1",
+                            "main_image": "https://img.example.com/1001.jpg",
+                            "shop_name": "柳弋数码专营店",
+                            "selling_points": "静音双模、人体工学",
+                            "sku_summary": "黑色充电款",
+                            "stock": "88",
+                            "delivery_from": "广东深圳",
+                        },
+                    )
+                )
+                db.commit()
+
+                async def fake_search(_db, _kw, plat, _limit, _terms, _detail):
+                    if plat != "jd":
+                        return []
+                    return [
+                        {"name": "罗技M330静音无线鼠标", "platform": "jd", "product_id": "2002", "url": "https://item.jd.com/2002.html"},
+                    ]
+
+                async def fake_detail(_db, plat, pid, url, name, **_kw):
+                    return {
+                        "status": "done",
+                        "data": {
+                            "name": name,
+                            "platform": plat,
+                            "product_id": pid,
+                            "url": url,
+                            "price": 79.0,
+                            "main_image": "https://img.example.com/2002.jpg",
+                            "shop_name": "罗技京东自营旗舰店",
+                            "promo": "限时直降 10 元",
+                            "selling_points": "轻音按键、长续航",
+                            "sku_summary": "静谧黑",
+                            "stock": "500",
+                            "delivery_from": "北京",
+                        },
+                    }
+
+                with patch("app.services.workbench._search_range", side_effect=fake_search), \
+                     patch("app.services.workbench.item_detail", side_effect=fake_detail):
+                    out = asyncio.run(
+                        workbench.execute_block(
+                            db,
+                            None,
+                            {"id": "b_cmp", "stage": 1, "type": "compare", "params": {"top_k": 2}},
+                            {"keyword": "无线鼠标", "platform": "all"},
+                            allow_live_mcp=True,
+                        )
+                    )
+                rows = out["data"]["rows"]
+                self.assertEqual(len(rows), 2)
+                local_row, ext_row = rows[0], rows[1]
+                # Local watch row carries complete snapshot fields
+                self.assertFalse(local_row["is_external"])
+                self.assertEqual(local_row["main_image"], "https://img.example.com/1001.jpg")
+                self.assertEqual(local_row["shop_name"], "柳弋数码专营店")
+                self.assertEqual(local_row["selling_points"], "静音双模、人体工学")
+                self.assertEqual(local_row["delivery_from"], "广东深圳")
+                # External backfilled row is clearly tagged, enriched, and has clickable url + snapshot_fields
+                self.assertTrue(ext_row["is_external"])
+                self.assertEqual(ext_row["origin_type"], "external_mcp")
+                self.assertEqual(ext_row["url"], "https://item.jd.com/2002.html")
+                self.assertAlmostEqual(ext_row["price"], 79.0)
+                self.assertEqual(ext_row["shop_name"], "罗技京东自营旗舰店")
+                self.assertEqual(ext_row["selling_points"], "轻音按键、长续航")
+                self.assertIn("selling_points", ext_row["snapshot_fields"])
+
+            # Adding external item to watch with custom product_type + name also saves initial snapshot
+            added = client.post(
+                "/api/workbench/watches",
+                headers=headers,
+                json={
+                    "product_type": "静音办公鼠标",
+                    "name": "罗技M330主力竞品",
+                    "platform": "jd",
+                    "product_id": "2002",
+                    "url": "https://item.jd.com/2002.html",
+                    "initial_snapshot": ext_row["snapshot_fields"],
+                },
+            )
+            self.assertEqual(added.status_code, 200, added.text)
+            watch_id = added.json()["watch_id"]
+            hist = client.get(f"/api/competitors/{watch_id}/history", headers=headers)
+            self.assertEqual(hist.status_code, 200, hist.text)
+            self.assertEqual(len(hist.json()["history"]), 1)
+            self.assertEqual(hist.json()["history"][0]["fields"]["price"], "79.00")
+            self.assertEqual(hist.json()["history"][0]["fields"]["shop_name"], "罗技京东自营旗舰店")
 
 
 if __name__ == "__main__":

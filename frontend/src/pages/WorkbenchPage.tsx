@@ -4,6 +4,7 @@ import { DragCardGhost } from "@/components/workbench/DragCardGhost";
 import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
 import { PlanDraftCard, type PlanDraftState } from "@/components/workbench/PlanDraftCard";
 import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
+import { CompareItemList, WatchDetailModal, WatchMonitorItemCard, WatchReportModal, type CompareRowItem, type WatchReportState } from "@/components/workbench/WatchModals";
 import * as React from "react";
 import { motion } from "motion/react";
 import { ChatMessageMotion, WB_EASE, WorkbenchMotionRoot } from "@/components/workbench/WorkbenchMotion";
@@ -27,6 +28,7 @@ import {
   GripVertical,
   Layers,
   LayoutGrid,
+  Loader2,
   MessageSquare,
   Package,
   Pencil,
@@ -86,6 +88,7 @@ const PARAM_LABELS: Record<string, string> = {
   platform: "市场范围",
   days: "观察天数",
   limit: "样本数量",
+  data_source: "数据来源",
   top_k: "对比数量",
   focus: "分析侧重",
   price_tier: "价格定位",
@@ -418,58 +421,13 @@ function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActio
 const smallAction = "rounded border border-[#D5D2C9] px-3 py-1.5 text-xs hover:bg-[#F8F7F4] disabled:opacity-50";
 
 function WatchHistory({ item, actions }: { item: MonitorItem; actions: ItemActions }) {
-  const history = item.history;
-  const [report, setReport] = React.useState("");
-  const [notice, setNotice] = React.useState("");
-  async function run(action: "collect" | "report") {
-    actions.setBusy(true);
-    setNotice(action === "collect" ? "正在采集…" : "正在生成报告…");
-    try {
-      if (action === "collect") {
-        const result = await workbenchApi.collectWatch(item.watch_id);
-        if (result.history) {
-          actions.updateHistory(item.watch_id, result.history);
-          setReport("");
-        }
-        setNotice(result.detail);
-      } else {
-        const result = await workbenchApi.watchReport(item.watch_id);
-        setReport(result.report);
-        setNotice("");
-      }
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : "请求失败，请稍后重试");
-    } finally {
-      actions.setBusy(false);
-    }
-  }
   return (
-    <section className="min-w-0 space-y-3 border-b border-[#E6E4DD] py-4 text-xs leading-relaxed">
-      <p className="text-[#5C5B56]">{PLATFORM_LABELS[item.platform] || "其他平台"}{!item.active && " · 已暂停巡检"}</p>
-      <h4 className="break-words text-sm font-medium">{item.name}</h4>
-      {history.length ? <div className="overflow-x-auto">
-        <table className="w-full text-left tabular-nums">
-          <thead className="border-y border-[#D5D2C9] text-[#5C5B56]"><tr>
-            {["采集时间", "价格", "店铺", "已售", "款式", "库存", "促销"].map(label =>
-              <th key={label} className="whitespace-nowrap py-2 pr-4 font-medium">{label}</th>)}
-          </tr></thead>
-          <tbody>{history.map(({ id, captured_at, fields }) => (
-            <tr key={id} className="border-b border-[#E6E4DD]">
-              <td className="whitespace-nowrap py-2 pr-4">{new Date(captured_at).toLocaleString("zh-CN", { hour12: false })}</td>
-              {[fields.price == null ? null : "¥" + fields.price, fields.shop_name, fields.sales,
-                fields.sku_summary, fields.stock, fields.promotion].map((value, i) =>
-                <td key={i} className="min-w-16 py-2 pr-4">{value ?? "—"}</td>)}
-            </tr>
-          ))}</tbody>
-        </table>
-      </div> : <p>暂无快照，可立即采集或等待定时巡检。</p>}
-      <div className="flex flex-wrap gap-2">
-        <button type="button" className={smallAction} disabled={actions.busy} onClick={() => run("collect")}>立即采集</button>
-        <button type="button" className={smallAction} disabled={actions.busy || !history.length} onClick={() => run("report")}>生成变动报告</button>
-      </div>
-      {notice && <p role="status">{notice}</p>}
-      {report && <p className="whitespace-pre-wrap break-words text-[13px]">{report}</p>}
-    </section>
+    <WatchMonitorItemCard
+      item={item}
+      busy={actions.busy}
+      setBusy={actions.setBusy}
+      onUpdateHistory={actions.updateHistory}
+    />
   );
 }
 
@@ -662,11 +620,15 @@ function OutputBody({ viewingInstance, onMetric, output, block, actions, stores,
         </div>
       )}
 
-      {/* 3. 热销商品列表 */}
+      {/* 3. 单品监控与变动报告 */}
       {cardType === "watch_monitor" && (
         Array.isArray(data.items) && data.items.length
           ? (data.items as MonitorItem[]).map(item => <WatchHistory key={item.watch_id} item={item} actions={actions} />)
-          : <p className="text-[13px]">暂无关注商品，请在热销商品列表展开商品，点击「加入监控」。</p>
+          : <p className="text-[13px] text-[#5C5B56]">
+              {typeof data.note === "string" && data.note
+                ? data.note
+                : "未匹配到监控清单中的商品，请展开上方「参数」填写已监控的商品关键词后重跑。"}
+            </p>
       )}
       {cardType === "product_list" && (
         <div>
@@ -755,39 +717,66 @@ function OutputBody({ viewingInstance, onMetric, output, block, actions, stores,
 
       {/* 6. 实时商品动向 */}
       {cardType === "price_trend" && (
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-          <div className="space-y-1.5">
-            {typeof data.price === "number" ? (
-              <div className="flex items-baseline gap-2.5">
-                <span className="font-mono tabular-nums text-[28px] font-semibold tracking-tight leading-snug text-[#161614]">
-                  ¥{data.price.toFixed(2)}
-                </span>
-                {typeof data.delta_pct === "number" && (
-                  <span
-                    className={`font-mono tabular-nums text-xs font-medium px-2 py-0.5 rounded ${
-                      data.delta_pct < 0
-                        ? "bg-[#FBECE9] text-[#B83B2A]"
-                        : "bg-[#EBF4F0] text-[#0F5C43]"
-                    }`}
-                  >
-                    {data.delta_pct > 0 ? `+${data.delta_pct}%` : `${data.delta_pct}%`}
-                  </span>
+        <div className="space-y-3">
+          {typeof data.data_source_label === "string" && data.data_source_label && (
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span
+                className={`inline-flex items-center rounded border px-2 py-0.5 font-medium ${
+                  data.data_source_type === "watch"
+                    ? "border-[#B8DACB] bg-[#EBF4F0] text-[#0F5C43]"
+                    : data.data_source_type === "store"
+                      ? "border-[#DFD8C8] bg-[#F5F2EA] text-[#6B5A3E]"
+                      : data.data_source_type === "ambiguous"
+                        ? "border-[#F0D7A7] bg-[#FDF6E7] text-[#8C5A00]"
+                        : "border-[#E6E4DD] bg-[#F8F7F4] text-[#8A8882]"
+                }`}
+              >
+                当前来源：{data.data_source_label}
+              </span>
+            </div>
+          )}
+          {data.needs_source_choice === true ? (
+            <div className="rounded-md border border-[#F0D7A7] bg-[#FDF6E7] px-3.5 py-3 text-xs leading-relaxed text-[#6E4700]">
+              {typeof data.fallback_note === "string" && data.fallback_note
+                ? data.fallback_note
+                : "本地同时存在竞品监控快照与店铺经营数据，请在左侧 AI 对话中选择要使用的数据源。"}
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+              <div className="space-y-1.5">
+                {typeof data.price === "number" ? (
+                  <div className="flex items-baseline gap-2.5">
+                    <span className="font-mono tabular-nums text-[28px] font-semibold tracking-tight leading-snug text-[#161614]">
+                      ¥{data.price.toFixed(2)}
+                    </span>
+                    {typeof data.delta_pct === "number" && (
+                      <span
+                        className={`font-mono tabular-nums text-xs font-medium px-2 py-0.5 rounded ${
+                          data.delta_pct < 0
+                            ? "bg-[#FBECE9] text-[#B83B2A]"
+                            : "bg-[#EBF4F0] text-[#0F5C43]"
+                        }`}
+                      >
+                        {data.delta_pct > 0 ? `+${data.delta_pct}%` : `${data.delta_pct}%`}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-sm font-medium text-[#161614]">暂无价格记录</div>
+                )}
+                {typeof data.fallback_note === "string" && data.fallback_note && (
+                  <div className="text-xs text-[#5C5B56]">{data.fallback_note}</div>
                 )}
               </div>
-            ) : (
-              <div className="text-sm font-medium text-[#161614]">暂未取到最新价格</div>
-            )}
-            {typeof data.fallback_note === "string" && data.fallback_note && (
-              <div className="text-xs text-[#5C5B56]">{data.fallback_note}</div>
-            )}
-          </div>
-          <Sparkline
-            points={
-              Array.isArray(data.series)
-                ? (data.series as Array<{ date: string; value: number | null }>)
-                : []
-            }
-          />
+              <Sparkline
+                points={
+                  Array.isArray(data.series)
+                    ? (data.series as Array<{ date: string; value: number | null }>)
+                    : []
+                }
+              />
+            </div>
+          )}
         </div>
       )}
 
@@ -829,49 +818,16 @@ function OutputBody({ viewingInstance, onMetric, output, block, actions, stores,
       {cardType === "compare_table" && (
         <div>
           {Array.isArray(data.rows) && data.rows.length > 0 ? (
-            <table className="w-full text-[13px] border-collapse">
-              <tbody>
-                {(
-                  data.rows as Array<{
-                    name: string;
-                    platform: string;
-                    price: number | null;
-                    delta_pct: number | null;
-                    promo: string;
-                  }>
-                ).map((row, i) => (
-                  <tr
-                    key={`${row.name}-${i}`}
-                    className={
-                      i < (data.rows as unknown[]).length - 1 ? "border-b border-[#E6E4DD]" : ""
-                    }
-                  >
-                    <td className="py-2.5 pr-3 font-medium text-[#161614]">{row.name}</td>
-                    <td className="py-2.5 px-2 font-mono tabular-nums text-right text-[#161614]">
-                      {typeof row.price === "number" ? `¥${row.price.toFixed(2)}` : "未标价"}
-                    </td>
-                    <td className="py-2.5 px-2 font-mono tabular-nums text-right text-xs">
-                      {typeof row.delta_pct === "number" ? (
-                        <span className={row.delta_pct < 0 ? "text-[#B83B2A]" : "text-[#0F5C43]"}>
-                          {row.delta_pct > 0 ? `+${row.delta_pct}%` : `${row.delta_pct}%`}
-                        </span>
-                      ) : (
-                        <span className="text-[#8A8882]">持平</span>
-                      )}
-                    </td>
-                    <td className="py-2.5 px-2 text-right text-xs text-[#5C5B56] hidden sm:table-cell">
-                      {row.promo}
-                    </td>
-                    <td className="py-2.5 pl-2 text-right text-xs text-[#8A8882]">
-                      {PLATFORM_LABELS[row.platform] || "其他平台"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <CompareItemList
+              rows={data.rows as CompareRowItem[]}
+              keyword={String(data.keyword || block.params?.keyword || actions.target.keyword || "")}
+              watches={actions.watches}
+              busy={actions.busy}
+              onRememberWatch={actions.rememberWatch}
+            />
           ) : (
             <div className="text-xs text-[#8A8882]">
-              暂无同品类关注商品，你可以补充商品链接或勾选联网实时抓取。
+              暂无同品类关注商品，你可以补充关键词或开启外部行情联网抓取自动补齐竞品样本。
             </div>
           )}
         </div>
@@ -1053,19 +1009,20 @@ const localOnly: RunPermissions = {
 
 function missingSearch(plan: Playbook) {
   const kinds = new Set(plan.blocks.map(b => b.type));
-  const storeOnly = !kinds.has("market_trend") && (plan.target.store || (kinds.has("trend") && !kinds.has("fetch")));
-  return plan.blocks.filter(b => (["market_trend", "fetch"].includes(b.type) ||
+  const hasKeywordRequired = ["market_trend", "fetch", "watch_monitor", "compare"].some(t => kinds.has(t as ModuleType));
+  const storeOnly = !hasKeywordRequired && (Boolean(plan.target.store) || kinds.has("trend"));
+  return plan.blocks.filter(b => (["market_trend", "fetch", "watch_monitor", "compare"].includes(b.type) ||
     (!storeOnly && ["product_list", "review"].includes(b.type))) &&
     !plan.target.keyword?.trim() && !String(b.params?.keyword ?? "").trim());
 }
 
 function isWholeStore(plan: Playbook) {
   return !plan.target.keyword?.trim() && !plan.target.sku?.trim() && !missingSearch(plan).length &&
-    !plan.blocks.some(b => ["market_trend", "fetch", "product_list", "review"].includes(b.type) && String(b.params?.keyword ?? "").trim());
+    !plan.blocks.some(b => ["market_trend", "fetch", "watch_monitor", "compare", "product_list", "review"].includes(b.type) && String(b.params?.keyword ?? "").trim());
 }
 
 function hasExternalBlocks(plan: Playbook) {
-  return plan.blocks.some(b => ["market_trend", "fetch", "product_list"].includes(b.type));
+  return plan.blocks.some(b => ["market_trend", "compare", "product_list"].includes(b.type));
 }
 
 function highlight(node: HTMLElement | null) {
@@ -1141,9 +1098,11 @@ interface ToolboxProps {
   busy: boolean;
   setBusy: (value: boolean) => void;
   onRemove: (id: number) => void;
+  reportStates: Record<number, WatchReportState>;
+  setReportStates: React.Dispatch<React.SetStateAction<Record<number, WatchReportState>>>;
 }
 
-function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
+function Toolbox({ initial, busy, setBusy, onRemove, reportStates, setReportStates }: ToolboxProps) {
   const confirm = useConfirm();
   const [tab, setTab] = React.useState(initial);
   const [page, setPage] = React.useState(1);
@@ -1156,6 +1115,8 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
   const [failed, setFailed] = React.useState(false);
   const [acting, setActing] = React.useState(false);
   const [snapshotVersions, setSnapshotVersions] = React.useState<Record<number, number>>({});
+  const [selectedWatch, setSelectedWatch] = React.useState<WatchItem | null>(null);
+  const [reportModalWatch, setReportModalWatch] = React.useState<WatchItem | null>(null);
   const pageSize = 8;
   const taskPage = tab === "经营任务" ? page : 1;
 
@@ -1199,6 +1160,45 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
     }
   }
 
+  async function handleCollectWatch(row: WatchItem) {
+    await perform(async () => {
+      const result = await workbenchApi.collectWatch(row.id);
+      if (result.status === "completed") {
+        setSnapshotVersions(prev => ({ ...prev, [row.id]: (prev[row.id] ?? 0) + 1 }));
+      }
+      return result.detail;
+    });
+  }
+
+  async function handleGenerateReport(row: WatchItem) {
+    const prevState = reportStates[row.id];
+    setReportStates(prev => ({
+      ...prev,
+      [row.id]: { status: "generating", content: prev[row.id]?.content, generatedAt: prev[row.id]?.generatedAt },
+    }));
+    setMessage(`正在生成「${row.name}」的监控分析报告…`);
+    try {
+      const res = await workbenchApi.watchReport(row.id);
+      const generatedAt = new Date().toLocaleString("zh-CN", { hour12: false });
+      setReportStates(prev => ({
+        ...prev,
+        [row.id]: { status: "ready", content: res.report, generatedAt },
+      }));
+      setMessage(`已生成「${row.name}」的监控分析报告`);
+    } catch (error) {
+      setReportStates(prev => {
+        const next = { ...prev };
+        if (prevState?.content) {
+          next[row.id] = { status: "ready", content: prevState.content, generatedAt: prevState.generatedAt };
+        } else {
+          delete next[row.id];
+        }
+        return next;
+      });
+      setMessage(error instanceof Error ? error.message : "生成报告失败，请重试");
+    }
+  }
+
   const total = tab === "监控清单" ? watches.length : tab === "经营任务" ? tasks?.total ?? 0 : drafts.length;
   const size = tab === "经营任务" ? tasks?.page_size ?? 20 : pageSize;
   const start = (page - 1) * size;
@@ -1217,37 +1217,137 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
       {loading ? <p role="status" className="py-4">正在读取…</p> : failed ?
         <p role="alert" className="py-4">读取失败。<button className="underline" onClick={refresh}>重新加载</button></p> :
         !total ? <p className="py-4">{tab === "监控清单" ? "还没有关注商品" : "暂无" + tab}</p> : <>
-          {tab === "监控清单" && watches.slice(start, start + size).map(row =>
+          {tab === "监控清单" && watches.slice(start, start + size).map(row => {
+            const reportState = reportStates[row.id];
+            const isGeneratingReport = reportState?.status === "generating";
+            const hasReadyReport = reportState?.status === "ready" && Boolean(reportState.content);
+            return (
             <article key={row.id} className={rowStyle}>
-              <h3 className={titleStyle}>{row.name}</h3>
-              <p>{PLATFORM_LABELS[row.platform] || "其他平台"}　<SnapshotSummary key={snapshotVersions[row.id] ?? 0} id={row.id} /></p>
-              <div className="flex gap-4">
-                <button className={smallAction} disabled={busy} onClick={() => perform(async () => {
-                  const result = await workbenchApi.collectWatch(row.id);
-                  if (result.status === "completed") {
-                    setSnapshotVersions(prev => ({ ...prev, [row.id]: (prev[row.id] ?? 0) + 1 }));
-                  }
-                  return result.detail;
-                })}>立即采集</button>
-                <button disabled={busy} onClick={async () => {
+              <button
+                type="button"
+                onClick={() => setSelectedWatch(row)}
+                className="group -mx-2 block w-[calc(100%+1rem)] rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[#F8F7F4]"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className={`${titleStyle} group-hover:text-[#0F5C43]`}>{row.name}</h3>
+                  <span className="shrink-0 text-[11px] text-[#8A8882] group-hover:text-[#0F5C43]">查看详情</span>
+                </div>
+                <p className="mt-1">{PLATFORM_LABELS[row.platform] || "其他平台"}　<SnapshotSummary key={snapshotVersions[row.id] ?? 0} id={row.id} /></p>
+              </button>
+              <div className="flex flex-wrap items-center gap-2.5 pt-0.5">
+                <button type="button" className={smallAction} disabled={busy} onClick={() => void handleCollectWatch(row)}>立即采集</button>
+                <button
+                  type="button"
+                  className={smallAction}
+                  disabled={busy || isGeneratingReport}
+                  onClick={() => void handleGenerateReport(row)}
+                >
+                  {hasReadyReport ? "重新生成" : "生成报告"}
+                </button>
+                {reportState && (
+                  <button
+                    type="button"
+                    disabled={isGeneratingReport}
+                    onClick={() => setReportModalWatch(row)}
+                    className={
+                      isGeneratingReport
+                        ? "inline-flex cursor-not-allowed items-center gap-1.5 rounded border border-[#E0DDD4] bg-[#F2F1EC] px-3 py-1.5 text-xs text-[#8A8882]"
+                        : "inline-flex items-center gap-1.5 rounded border border-[#0F5C43] bg-[#EBF4F0] px-3 py-1.5 text-xs font-medium text-[#0F5C43] hover:bg-[#DFEFE8]"
+                    }
+                  >
+                    {isGeneratingReport && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    查看报告
+                  </button>
+                )}
+                <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={async () => {
                   if (!await confirm({ title: `移除「${row.name}」？`, description: "该监控的全部快照也会删除。" })) return;
                   void perform(async () => {
                     await workbenchApi.deleteWatch(row.id);
                     onRemove(row.id);
                     setWatches(rows => rows.filter(item => item.id !== row.id));
+                    setReportStates(prev => {
+                      const next = { ...prev };
+                      delete next[row.id];
+                      return next;
+                    });
+                    if (selectedWatch?.id === row.id) setSelectedWatch(null);
+                    if (reportModalWatch?.id === row.id) setReportModalWatch(null);
                     if (start && total === start + 1) setPage(page - 1);
                     return "已移除监控";
                   });
                 }}>移除</button>
               </div>
-            </article>)}
-          {tab === "经营任务" && tasks?.items.map(task =>
-            <article key={task.case_id} className={rowStyle}>
-              <h3 className={titleStyle}>{task.goal || task.summary || "经营任务"}</h3>
-              <p>店铺　{task.store}</p>
-              <p>商品　{task.sku}</p>
-              <p className="text-[#0F5C43]">{task.approval_expired ? "审批已过期" : taskLabels[task.status]}</p>
-            </article>)}
+            </article>);
+          })}
+          {tab === "经营任务" && tasks?.items.map(task => {
+            const taskActionFeedback: Record<"approve" | "renew" | "deny" | "pause" | "resume" | "cancel" | "retry", string> = {
+              approve: "已批准执行",
+              renew: "已重新发起审批请求",
+              deny: "已拒绝该经营任务",
+              pause: "已暂停执行",
+              resume: "已恢复执行",
+              cancel: "已取消该经营任务",
+              retry: "已重新提交执行",
+            };
+            const runTaskAction = async (action: "approve" | "renew" | "deny" | "pause" | "resume" | "cancel" | "retry") => {
+              if ((action === "deny" || action === "cancel") && !await confirm({ title: `确认${action === "deny" ? "拒绝" : "取消"}「${task.goal || task.sku}」？` })) {
+                return;
+              }
+              void perform(async () => {
+                await workbenchApi.actBusinessTask(task.case_id, { version: task.version, action });
+                refresh();
+                return taskActionFeedback[action];
+              });
+            };
+            const primaryAction = "rounded border border-[#0F5C43] bg-[#EBF4F0] px-3 py-1.5 text-xs font-medium text-[#0F5C43] hover:bg-[#DFEFE8] disabled:opacity-50";
+            const statusTone =
+              task.approval_expired || task.status === "blocked" || task.status === "denied"
+                ? "text-[#B83B2A]"
+                : task.status === "cancelled" || task.status === "paused"
+                  ? "text-[#8A8882]"
+                  : "text-[#0F5C43]";
+            return <article key={task.case_id} className={rowStyle}>
+              <div className="flex items-start justify-between gap-2">
+                <h3 className={titleStyle}>{task.goal || task.summary || "经营任务"}</h3>
+                <span className={`shrink-0 font-medium ${statusTone}`}>
+                  {task.approval_expired ? "审批已过期" : taskLabels[task.status]}
+                </span>
+              </div>
+              <p>店铺　{task.store}　·　商品　{task.sku}</p>
+              <p className="text-[#8A8882] tabular-nums">
+                进度 {task.completed_steps}/4 步 · 观察期 {task.days} 天
+                {task.message ? ` · ${task.message}` : ""}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                {task.status === "waiting_approval" && !task.approval_expired && <>
+                  <button type="button" className={primaryAction} disabled={busy} onClick={() => runTaskAction("approve")}>批准执行</button>
+                  <button type="button" className={smallAction} disabled={busy} onClick={() => runTaskAction("deny")}>拒绝</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+                {task.status === "waiting_approval" && task.approval_expired && <>
+                  <button type="button" className={primaryAction} disabled={busy} onClick={() => runTaskAction("renew")}>重新发起审批</button>
+                  <button type="button" className={smallAction} disabled={busy} onClick={() => runTaskAction("deny")}>拒绝</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+                {task.status === "waiting_scope" && <>
+                  <button type="button" className={smallAction} disabled={busy} onClick={() => runTaskAction("deny")}>拒绝</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+                {(task.status === "ready" || task.status === "running" || task.status === "waiting_review") && <>
+                  <button type="button" className={smallAction} disabled={busy} onClick={() => runTaskAction("pause")}>暂停</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+                {task.status === "paused" && <>
+                  <button type="button" className={primaryAction} disabled={busy} onClick={() => runTaskAction("resume")}>恢复执行</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+                {task.status === "blocked" && <>
+                  <button type="button" className={primaryAction} disabled={busy} onClick={() => runTaskAction("retry")}>重试</button>
+                  <button type="button" className="ml-auto text-[#934D39] hover:underline disabled:opacity-50" disabled={busy} onClick={() => runTaskAction("cancel")}>取消</button>
+                </>}
+              </div>
+            </article>;
+          })}
           {tab === "文案历史" && drafts.slice(start, start + size).map(draft => {
             const bullets = Array.isArray(draft.bullets) ? draft.bullets : [draft.bullets];
             const text = [draft.title, ...bullets, draft.description].filter(Boolean).join("\n");
@@ -1282,6 +1382,24 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
           </div>}
         </>}
     </Tabs.Content>
+    <WatchDetailModal
+      watch={selectedWatch}
+      open={Boolean(selectedWatch)}
+      onOpenChange={open => { if (!open) setSelectedWatch(null); }}
+      snapshotVersion={selectedWatch ? (snapshotVersions[selectedWatch.id] ?? 0) : 0}
+      busy={busy}
+      reportState={selectedWatch ? reportStates[selectedWatch.id] : undefined}
+      onCollect={row => void handleCollectWatch(row)}
+      onGenerateReport={row => void handleGenerateReport(row)}
+      onOpenReport={row => setReportModalWatch(row)}
+    />
+    <WatchReportModal
+      watch={reportModalWatch}
+      open={Boolean(reportModalWatch)}
+      onOpenChange={open => { if (!open) setReportModalWatch(null); }}
+      reportState={reportModalWatch ? reportStates[reportModalWatch.id] : undefined}
+      onRegenerate={row => void handleGenerateReport(row)}
+    />
   </Tabs.Root>;
 }
 
@@ -1450,6 +1568,7 @@ function WorkbenchContent() {
   const messages = React.useRef<HTMLDivElement>(null);
   const canvas = React.useRef<HTMLElement>(null);
   const [itemBusy, setItemBusy] = React.useState(false);
+  const [watchReportStates, setWatchReportStates] = React.useState<Record<number, WatchReportState>>({});
   const [live, setLive] = React.useState(false);
 
   const [gate, setGate] = React.useState<Confirmation>();
@@ -1705,6 +1824,7 @@ function WorkbenchContent() {
     markAdded(playbook, plan);
     recordEdit(playbook, { ...next, id: plan.id });
     queueSave(plan);
+    return plan;
   }
 
   function pickUp(e: React.PointerEvent<HTMLButtonElement>, block: PlaybookBlock) {
@@ -1933,7 +2053,7 @@ function WorkbenchContent() {
     const prevKw = (gate.originalKeyword || plan.target.keyword || "").trim();
     if (!nextKw || nextKw === prevKw) return plan.blocks;
     return plan.blocks.map(b => {
-      if (!["market_trend", "product_list", "fetch"].includes(b.type)) return b;
+      if (!["market_trend", "product_list", "fetch", "compare", "watch_monitor"].includes(b.type)) return b;
       const cur = String(b.params?.keyword ?? "").trim();
       if (!cur || cur === prevKw) return { ...b, params: { ...b.params, keyword: nextKw } };
       return b;
@@ -2236,7 +2356,14 @@ function WorkbenchContent() {
       if (samePlan && !next.is_new) next.permissions = playbook.permissions;
       next.last_outputs = samePlan && next.target.keyword === playbook.target.keyword &&
         next.target.platform === playbook.target.platform && next.target.store === playbook.target.store &&
-        next.target.sku === playbook.target.sku ? playbook.last_outputs : {};
+        next.target.sku === playbook.target.sku ? { ...playbook.last_outputs } : {};
+      for (const block of next.blocks) {
+        if (block.type !== "fetch") continue;
+        const previous = playbook.blocks.find(b => b.id === block.id);
+        if ((previous?.params?.data_source ?? "auto") !== (block.params?.data_source ?? "auto")) {
+          delete next.last_outputs[block.id];
+        }
+      }
       setDrafts(prev => ({
         ...prev,
         [reply.id]: {
@@ -2569,6 +2696,75 @@ function WorkbenchContent() {
                 </ol>}
               </section>
             )}
+            {!viewingInstance && !runningAll && (() => {
+              const ambiguousBlock = playbook.blocks.find(
+                b => b.type === "fetch" && outputs[b.id]?.data?.needs_source_choice === true,
+              );
+              if (!ambiguousBlock) return null;
+              const avail = (outputs[ambiguousBlock.id]?.data?.available_sources || {}) as {
+                watch?: { name?: string; platform?: string; price?: number | null; points?: number };
+                store?: { store?: string; price?: number | null; days?: number };
+              };
+              const kw = String(ambiguousBlock.params?.keyword || playbook.target.keyword || "当前商品");
+              const chooseSource = (choice: "watch" | "store") => {
+                if (busy) return;
+                const label = choice === "watch" ? "竞品监控快照" : "店铺经营数据";
+                const updatedBlock: PlaybookBlock = {
+                  ...ambiguousBlock,
+                  params: { ...ambiguousBlock.params, data_source: choice },
+                };
+                const nextBlocks = playbook.blocks.map(b => (b.id === ambiguousBlock.id ? updatedBlock : b));
+                const nextChat: ChatItem[] = [
+                  ...chat,
+                  { id: crypto.randomUUID(), role: "user", text: `「实时商品动向」使用${label}` },
+                  { id: crypto.randomUUID(), role: "assistant", text: `好的，已切换为使用${label}并重新加载「${kw}」的价格走势。` },
+                ];
+                const nextPlan: Playbook = { ...playbook, blocks: nextBlocks, chat_history: nextChat };
+                const savedPlan = persistPlaybook(nextPlan);
+                if (savedPlan) void executePlan(savedPlan, localOnly, [updatedBlock], false, updatedBlock.id);
+              };
+              return (
+                <div className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
+                  <div className="space-y-1.5">
+                    <div className="text-[13px] font-medium text-[#161614]">
+                      「{kw}」同时存在两份本地数据，你想用哪一份？
+                    </div>
+                    <div className="text-xs leading-relaxed text-[#5C5B56] space-y-1">
+                      {avail.watch && (
+                        <div>
+                          · <span className="font-medium text-[#161614]">竞品监控快照</span>：{avail.watch.name}
+                          {typeof avail.watch.price === "number" ? `（最新 ¥${avail.watch.price.toFixed(2)}，${avail.watch.points ?? 0} 条快照）` : `（${avail.watch.points ?? 0} 条快照）`}
+                        </div>
+                      )}
+                      {avail.store && (
+                        <div>
+                          · <span className="font-medium text-[#161614]">店铺经营数据</span>：{avail.store.store}
+                          {typeof avail.store.price === "number" ? `（最新均价 ¥${avail.store.price.toFixed(2)}，近 ${avail.store.days ?? 0} 天）` : `（近 ${avail.store.days ?? 0} 天）`}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => chooseSource("watch")}
+                      className="active:scale-[0.98] text-xs font-medium px-3.5 py-2 rounded-md border border-[#0F5C43] bg-[#EBF4F0] text-[#0F5C43] hover:bg-[#DFEFE8] cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      使用竞品监控快照
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => chooseSource("store")}
+                      className="active:scale-[0.98] text-xs font-medium px-3.5 py-2 rounded-md border border-[#D5D2C9] bg-[#FFFFFF] text-[#161614] hover:bg-[#F8F7F4] cursor-pointer transition-colors disabled:opacity-50"
+                    >
+                      使用店铺经营数据
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
             {!viewingInstance && pendingLiveConfirm && !isWholeStore(playbook) && hasExternalBlocks(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
               <div ref={liveConfirmation} tabIndex={-1} className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
                 <div>
@@ -2687,11 +2883,6 @@ function WorkbenchContent() {
                     <div className="wb-scroll absolute right-0 top-10 z-30 max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[#E6E4DD] bg-white text-xs shadow-[0_12px_32px_rgba(22,22,20,0.10)]">
                       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E6E4DD] bg-white px-4 py-3">
                         <span className="font-semibold">选择模块加入方案</span>
-                        <button type="button" className="font-medium text-[#0F5C43] hover:underline" onClick={() => {
-                          setAddMenuOpen(false);
-                          setCustomError("");
-                          setCustomModalOpen(true);
-                        }}>+ 新建自定义模块</button>
                       </div>
                       {(["data", "analysis", "action", "custom"] as const).map(category => {
                         const items = category === "custom"
@@ -2854,13 +3045,13 @@ function WorkbenchContent() {
                         const fields = {
                           market_trend: { keyword, platform, metric, days: values.days },
                           product_list: { keyword, platform, limit: values.limit },
-                          fetch: { keyword, platform, days: values.days, limit: values.limit },
+                          fetch: { keyword, platform, days: values.days, limit: values.limit, data_source: values.data_source || "auto" },
                           review: { keyword, platform, limit: values.limit, xhs_include_details: values.xhs_include_details },
                           market_insight: { focus: values.focus, metric: params.metric ? normalizeMetric(params.metric) : "" },
-                          compare: { keyword, top_k: values.top_k },
+                          compare: { keyword, platform, top_k: values.top_k },
                           trend: { days: values.days, store: params.store ?? playbook.target.store, sku: params.sku ?? playbook.target.sku },
                           product_design: { price_tier: values.price_tier, style_note: values.style_note },
-                          advice: {}, watch_monitor: { limit: values.limit }, custom: params,
+                          advice: {}, watch_monitor: { keyword, platform, limit: values.limit }, custom: params,
                         }[blk.type] ?? {};
                         const raw = outputs[blk.id];
                         const out = raw?.card_type === "market_trend" ? rankMarkets(raw, metric) : raw;
@@ -3031,6 +3222,18 @@ function WorkbenchContent() {
                                             <option value="douyin">抖音</option>
                                             <option value="xiaohongshu">小红书</option>
                                           </select>
+                                        ) : k === "data_source" && blk.type === "fetch" ? (
+                                          <select
+                                            value={String(v || "auto")}
+                                            onChange={(e) =>
+                                              handleUpdateBlockParam(blk.id, k, e.target.value)
+                                            }
+                                            className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none"
+                                          >
+                                            <option value="auto">自动识别（同时存在时询问）</option>
+                                            <option value="watch">竞品监控快照</option>
+                                            <option value="store">店铺经营数据</option>
+                                          </select>
                                         ) : k === "metric" && blk.type !== "custom" ? (
                                           <select
                                             value={String(v)}
@@ -3043,21 +3246,36 @@ function WorkbenchContent() {
                                             {metrics.map(m => <option key={m}>{m}</option>)}
                                           </select>
                                         ) : (
-                                          <input
-                                            type={typeof v === "number" ? "number" : "text"}
-                                            data-keyword={k === "keyword" ? true : undefined}
-                                            value={String(v ?? "")}
-                                            onChange={(e) =>
-                                              handleUpdateBlockParam(
-                                                blk.id,
-                                                k,
-                                                typeof v === "number"
-                                                  ? Number(e.target.value)
-                                                  : e.target.value,
-                                              )
-                                            }
-                                            className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
-                                          />
+                                          <>
+                                            <input
+                                              type={typeof v === "number" ? "number" : "text"}
+                                              data-keyword={k === "keyword" ? true : undefined}
+                                              list={blk.type === "watch_monitor" && k === "keyword" ? `watch-opts-${blk.id}` : undefined}
+                                              placeholder={blk.type === "watch_monitor" && k === "keyword" ? "输入或选择监控清单中的商品" : undefined}
+                                              value={String(v ?? "")}
+                                              onChange={(e) =>
+                                                handleUpdateBlockParam(
+                                                  blk.id,
+                                                  k,
+                                                  typeof v === "number"
+                                                    ? Number(e.target.value)
+                                                    : e.target.value,
+                                                )
+                                              }
+                                              className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none focus:border-[#161614]"
+                                            />
+                                            {blk.type === "watch_monitor" && k === "keyword" && (boot.watches?.length ?? 0) > 0 && (
+                                              <datalist id={`watch-opts-${blk.id}`}>
+                                                {Array.from(
+                                                  new Set(
+                                                    (boot.watches ?? []).flatMap(w => [w.product_type, w.name]).filter(Boolean),
+                                                  ),
+                                                ).map(opt => (
+                                                  <option key={opt} value={opt} />
+                                                ))}
+                                              </datalist>
+                                            )}
+                                          </>
                                         )}
                                       </label>
                                     ))
@@ -3436,6 +3654,7 @@ function WorkbenchContent() {
                 </article>
               ))}
             </div> : <Toolbox initial={drawer} busy={itemBusy || executing} setBusy={setItemBusy}
+              reportStates={watchReportStates} setReportStates={setWatchReportStates}
               onRemove={id => setBoot(prev => prev && { ...prev, watches: prev.watches.filter(row => row.id !== id) })} />}
           </Dialog.Content>
         </Dialog.Portal>

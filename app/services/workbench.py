@@ -38,7 +38,14 @@ from app.db.models import (
     WatchSnapshot,
     utc_now,
 )
-from app.services.competitors import WATCH_PRODUCT_URLS, history_items, product_identity, save_watch
+from app.services.competitors import (
+    WATCH_PRODUCT_URLS,
+    detail_snapshot,
+    history_items,
+    product_identity,
+    save_watch,
+    snapshot_data,
+)
 from app.analysis.research import native_detail, social_posts
 from app.env import Settings
 from app.integrations.kleardata import (
@@ -168,10 +175,10 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
         "category": "data",
         "category_label": "取数",
         "title": "实时商品动向",
-        "description": "抓取外部最新价格与促销动态，缺价时保留上次快照",
+        "description": "查看本地竞品监控快照或店铺经营数据的价格走势（纯本地，不联网）",
         "card_type": "price_trend",
-        "needs_approval": True,
-        "default_params": {"days": 7, "limit": 5},
+        "needs_approval": False,
+        "default_params": {"days": 7, "limit": 5, "data_source": "auto"},
     },
     {
         "type": "product_list",
@@ -221,7 +228,7 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
         "category": "analysis",
         "category_label": "分析",
         "title": "竞品横向对比",
-        "description": "对照同品类关注商品的价格、涨跌幅与促销活动",
+        "description": "优先展示本地监控快照完整商品信息，样本不足时自动通过 MCP 补齐外部竞品详情并支持加入监控",
         "card_type": "compare_table",
         "needs_approval": False,
         "default_params": {"top_k": 5},
@@ -271,7 +278,7 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
         "category": "data",
         "category_label": "取数",
         "title": "单品监控与变动报告",
-        "description": "查看已关注商品的历史采集快照（价格、销量、款式库存、促销），支持立即采集并生成单品变动报告",
+        "description": "按商品关键词检索监控清单中已关注商品的历史快照（价格、销量、款式库存、促销），支持立即采集并生成单品变动报告",
         "card_type": "watch_monitor",
         "produces": ["watch_history", "snapshot"],
         "requires_any": [],
@@ -285,14 +292,14 @@ REGISTRY_MAP = {item["type"]: item for item in MODULE_REGISTRY}
 ALLOWED_BLOCK_PARAMS: dict[str, set[str]] = {
     "market_trend": {"keyword", "platform", "metric", "days"},
     "product_list": {"keyword", "platform", "limit"},
-    "fetch": {"keyword", "platform", "days", "limit"},
+    "fetch": {"keyword", "platform", "days", "limit", "data_source"},
     "review": {"keyword", "platform", "limit", "xhs_include_details"},
     "market_insight": {"focus", "metric"},
-    "compare": {"keyword", "top_k"},
+    "compare": {"keyword", "platform", "top_k"},
     "trend": {"days", "store", "sku"},
     "product_design": {"price_tier", "style_note"},
     "advice": set(),
-    "watch_monitor": {"limit"},
+    "watch_monitor": {"keyword", "platform", "limit"},
 }
 
 
@@ -348,7 +355,7 @@ PRESET_PLAYBOOKS: list[dict[str, Any]] = [
         "name": "竞品价格盯盘",
         "target": {"keyword": "便携制冷小风扇", "platform": "tmall", "metric": "价格", "store": "", "sku": ""},
         "blocks": [
-            {"id": "b1", "type": "fetch", "title": "实时商品动向", "params": {"days": 7, "limit": 5}, "needs_approval": True},
+            {"id": "b1", "type": "fetch", "title": "实时商品动向", "params": {"days": 7, "limit": 5, "data_source": "auto"}, "needs_approval": False},
             {"id": "b2", "type": "compare", "title": "竞品横向对比", "params": {"top_k": 5}, "needs_approval": False},
             {"id": "b3", "type": "advice", "title": "应对建议与毛利测算", "params": {}, "needs_approval": False},
         ],
@@ -393,6 +400,10 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
                 params.pop("platform")
         if kind in REGISTRY_MAP and params.get("metric"):
             params["metric"] = _normalize_metric(params["metric"])
+        if kind == "fetch":
+            block["needs_approval"] = False
+            if params.get("data_source") not in ("auto", "watch", "store"):
+                params["data_source"] = "auto"
         stage = block.get("stage")
         if type(stage) is not int or stage < 1:
             if kind in ("market_trend", "fetch", "trend", "watch_monitor"):
@@ -412,8 +423,11 @@ def validate_playbook_composition(playbook: dict[str, Any]) -> dict[str, Any]:
     target = playbook.get("target") or {}
     blocks = _normalize_plan({"blocks": deepcopy(playbook.get("blocks", [])), "target": target})["blocks"]
     kinds = {b.get("type") for b in blocks}
-    store_only = "market_trend" not in kinds and (bool(target.get("store")) or ("trend" in kinds and "fetch" not in kinds))
-    searches = {"market_trend", "fetch"}
+    store_only = (
+        not (kinds & {"market_trend", "fetch", "watch_monitor", "compare"})
+        and (bool(target.get("store")) or "trend" in kinds)
+    )
+    searches = {"market_trend", "fetch", "watch_monitor", "compare"}
     if not store_only:
         searches.update(("product_list", "review"))
     issues = []
@@ -1153,6 +1167,33 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
     else:
         effective_message = raw_message
 
+    # 若方案中存在「实时商品动向」模块，且用户直接回复选择竞品监控快照或店铺经营数据，优先直接切换来源。
+    fetch_blocks = [b for b in (current_playbook.get("blocks") or []) if b.get("type") == "fetch"]
+    if fetch_blocks and chat_mode != "chat" and not images:
+        outputs = current_playbook.get("last_outputs") or {}
+        has_ambiguous = any(
+            isinstance(outputs.get(b.get("id")), dict)
+            and (outputs[b["id"]].get("data") or {}).get("needs_source_choice") is True
+            for b in fetch_blocks
+        )
+        wants_watch = bool(re.search(r"竞品监控|竞品快照|监控快照|用快照|选快照|用竞品", raw_message))
+        wants_store = bool(re.search(r"店铺经营|经营数据|经营日报|用经营|选经营|用日报", raw_message))
+        if (wants_watch ^ wants_store) and (has_ambiguous or re.search(r"^(用|选|切换|改用|使用)", raw_message)):
+            chosen = "watch" if wants_watch else "store"
+            label = "竞品监控快照" if chosen == "watch" else "店铺经营数据"
+            updated_plan = _normalize_plan(deepcopy(current_playbook))
+            for b in updated_plan.get("blocks", []):
+                if b.get("type") == "fetch":
+                    b.setdefault("params", {})["data_source"] = chosen
+            reply = f"已生成使用{label}的方案草稿，确认后重跑即可查看价格走势。"
+            return {
+                "mode": "plan",
+                "reply": reply,
+                "assistant_reply": reply,
+                "playbook": updated_plan,
+                "needs_approval": any(b.get("needs_approval") for b in updated_plan.get("blocks", [])),
+            }
+
     history = sanitize_chat_history(current_playbook.get("chat_history"))
     store = resolve_store_from_message(effective_message, available_stores)
     scope = store or (current_playbook.get("target") or {}).get("store", "")
@@ -1362,6 +1403,7 @@ def _compose(
             json.dumps({k: sorted(v) for k, v in ALLOWED_BLOCK_PARAMS.items()}),
             bool(brief), bool(kb_context), has_kb_tool=has_kb_tool,
         )
+        + "\nwatch_monitor、compare 也必须在 params 或 target 提供具体商品或品类关键词。fetch 只读取本地数据。"
     )
     user_payload_dict = {
         "user_message": message,
@@ -1750,7 +1792,7 @@ def _detail_platform(platform, url):
 
 
 async def item_detail(db, platform, product_id, url, name, *, pending_task=None, tasks=None, owner=None,
-                      prefer_official=True,
+                      prefer_official=True, poll_attempts=8,
                       list_title=None, list_price=None, force_refresh=False, on_live=None):
     platform = platform.strip().lower()
     url = _web_url(url)
@@ -1814,7 +1856,7 @@ async def item_detail(db, platform, product_id, url, name, *, pending_task=None,
                         return hit
                 provider, payload, _ = await run_detail_with_escalation(
                     market_providers(db), platform, product_id, key=f"wb-detail-{uuid4().hex}",
-                    poll_attempts=8, poll_interval=2.5,
+                    poll_attempts=poll_attempts, poll_interval=2.5,
                 )
         problem = _problem(payload)
         if problem == "任务未完成":
@@ -1834,16 +1876,41 @@ async def item_detail(db, platform, product_id, url, name, *, pending_task=None,
             if isinstance(raw.get(key), dict):
                 raw = {**raw, **raw[key]}
         fields = _product_fields(raw)
+        try:
+            snap_fields = {} if problem else detail_snapshot(payload)
+        except Exception:
+            snap_fields = {}
     except Exception as exc:
         return {"status": "error", "message": _collection_error(exc, DETAIL_OPERATIONS[platform]), "pending_task": pending_task}
     if fields["product_id"] and fields["product_id"] != product_id:
         return {"status": "error", "message": "返回商品编号不匹配"}
-    if not any(fields[k] is not None for k in ("price", "sales_volume", "image", "promo", "shop_name")):
+    if not any(fields[k] is not None for k in ("price", "sales_volume", "image", "promo", "shop_name")) and not snap_fields:
         return {"status": "error", "message": problem or "未返回有效商品详情"}
+    merged_image = fields["image"] or _web_url(snap_fields.get("main_image"))
+    merged_price = fields["price"] if fields["price"] is not None else _to_float(snap_fields.get("price"))
+    merged_promo = fields["promo"] or snap_fields.get("promotion") or None
+    merged_shop = fields["shop_name"] or snap_fields.get("shop_name") or None
+    merged_url = fields["url"] or url or (
+        WATCH_PRODUCT_URLS[platform].format(product_id) if platform in WATCH_PRODUCT_URLS and product_id else None
+    )
     data = {
-        **fields, "image_url": fields["image"], "detail_source": "官方详情接口",
-        "platform": platform, "product_id": product_id, "url": fields["url"] or url,
-        "name": name or raw.get("title") or raw.get("name") or "商品",
+        **fields,
+        "image": merged_image,
+        "image_url": merged_image,
+        "main_image": merged_image,
+        "price": merged_price,
+        "promo": merged_promo,
+        "promotion": merged_promo,
+        "shop_name": merged_shop,
+        "selling_points": snap_fields.get("selling_points") or None,
+        "sku_summary": snap_fields.get("sku_summary") or None,
+        "stock": snap_fields.get("stock") or None,
+        "sales": snap_fields.get("sales") or None,
+        "good_ratio": snap_fields.get("good_ratio") or None,
+        "delivery_from": snap_fields.get("delivery_from") or None,
+        "detail_source": "官方详情接口",
+        "platform": platform, "product_id": product_id, "url": merged_url,
+        "name": name or snap_fields.get("title") or raw.get("title") or raw.get("name") or "商品",
     }
     return {"status": "done", "data": data,
             **_store_cache(db, platform, product_id, "detail", data, reason, **observed)}
@@ -2221,7 +2288,21 @@ def _query_store_series(db: Session, target: dict[str, Any], days: int) -> list[
     return series
 
 
-def add_watch(db: Session, *, name, platform, url, product_id, product_type):
+def add_watch(db: Session, *, name, platform, url, product_id, product_type, initial_snapshot=None):
+    def _save_initial_snapshot(watch_id: int) -> None:
+        if not isinstance(initial_snapshot, dict) or not initial_snapshot:
+            return
+        clean = snapshot_data(initial_snapshot)
+        if not clean:
+            return
+        db.add(WatchSnapshot(
+            watch_id=watch_id,
+            source="kleardata",
+            source_ref=f"wb-compare-{uuid4().hex[:12]}",
+            data=clean,
+        ))
+        db.commit()
+
     if platform and product_id:
         existing = db.scalar(select(Watch).filter_by(platform=platform, product_id=product_id))
         if existing:
@@ -2244,6 +2325,8 @@ def add_watch(db: Session, *, name, platform, url, product_id, product_type):
     row, duplicate = save_watch(
         db, name=name, platform=source, product_id=pid, url=url, product_type=product_type
     )
+    if not duplicate:
+        _save_initial_snapshot(row.id)
     return {"watch_id": row.id, "already_watched": duplicate}
 
 
@@ -2255,20 +2338,41 @@ def watch_snapshots(db, watch_id):
 
 
 def _watch_monitor(db, keyword, platform, limit):
-    rows = db.scalars(_watch_query(keyword, platform).limit(limit)).all()
-    fallback = not rows and bool(keyword or platform not in ("all", "auto", ""))
-    if fallback:
-        rows = db.scalars(_watch_query("", None).limit(limit)).all()
+    clean_kw = str(keyword or "").strip()
+    if not clean_kw:
+        note = "请先填写商品关键词，再检索监控清单中已关注的商品"
+        return {
+            "status": "done",
+            "card_type": "watch_monitor",
+            "has_data": False,
+            "data": {"items": [], "note": note, "keyword": ""},
+            "meta": "未填写商品关键词",
+            "source_detail": {"搜索关键词": "未填写", "匹配监控商品数": 0},
+        }
+    rows = db.scalars(_watch_query(clean_kw, platform).limit(limit)).all()
     items = []
     for row in rows:
         items.append({
             "watch_id": row.id, "name": row.name, "platform": row.platform,
             "url": row.url, "active": row.active, "history": watch_snapshots(db, row.id),
         })
-    note = "未匹配当前范围，显示最近关注的商品" if fallback and items else ""
+    if not items:
+        note = f"监控清单中未找到「{clean_kw}」相关商品，请先在工具箱监控清单或竞品横向对比中加入监控"
+        return {
+            "status": "done",
+            "card_type": "watch_monitor",
+            "has_data": False,
+            "data": {"items": [], "note": note, "keyword": clean_kw},
+            "meta": f"未找到「{clean_kw}」的监控商品",
+            "source_detail": {"搜索关键词": clean_kw, "匹配监控商品数": 0},
+        }
     return {
-        "status": "done", "card_type": "watch_monitor", "has_data": any(i["history"] for i in items),
-        "data": {"items": items, "note": note}, "meta": note or f"已关注 {len(items)} 件商品",
+        "status": "done",
+        "card_type": "watch_monitor",
+        "has_data": any(i["history"] for i in items),
+        "data": {"items": items, "note": "", "keyword": clean_kw},
+        "meta": f"已匹配 {len(items)} 件监控商品",
+        "source_detail": {"搜索关键词": clean_kw, "匹配监控商品数": len(items)},
     }
 
 
@@ -2282,6 +2386,62 @@ def _watch_query(keyword: str, platform: str | None):
             | Watch.product_type.icontains(keyword, autoescape=True)
         )
     return stmt.order_by(Watch.id.desc())
+
+
+def _snapshot_data(snap: Any) -> dict[str, Any]:
+    data = getattr(snap, "data", None)
+    return data if isinstance(data, dict) else {}
+
+
+def _snapshot_price(snap: Any) -> float | None:
+    if not snap:
+        return None
+    data = _snapshot_data(snap)
+    raw = data.get("price")
+    if raw is None:
+        raw = getattr(snap, "price", None)
+    return _to_float(raw)
+
+
+def _snapshot_promo(snap: Any) -> str:
+    if not snap:
+        return "暂无活动"
+    data = _snapshot_data(snap)
+    raw = data.get("promotion") or data.get("promo") or data.get("promotions")
+    if not raw:
+        raw = getattr(snap, "promo", None) or getattr(snap, "promotion", None)
+    if isinstance(raw, list):
+        parts = [
+            p.get("title") or p.get("text") or p.get("name") if isinstance(p, dict) else str(p)
+            for p in raw
+            if p
+        ]
+        raw = "、".join(p.strip() for p in parts if isinstance(p, str) and p.strip())
+    elif isinstance(raw, dict):
+        raw = raw.get("title") or raw.get("text") or raw.get("name") or ""
+    text = str(raw).strip() if raw else ""
+    return text or "暂无活动"
+
+
+def _watch_price_series(db: Session, watch_id: int, days: int = 7) -> list[dict[str, Any]]:
+    limit = max(30, min(days * 6, 120))
+    snaps = list(reversed(db.scalars(
+        select(WatchSnapshot)
+        .where(WatchSnapshot.watch_id == watch_id)
+        .order_by(WatchSnapshot.captured_at.desc(), WatchSnapshot.id.desc())
+        .limit(limit)
+    ).all()))
+    raw_points: list[tuple[str, str, float]] = []
+    for snap in snaps:
+        price = _snapshot_price(snap)
+        if price is None or not snap.captured_at:
+            continue
+        day_str = snap.captured_at.strftime("%m-%d")
+        time_str = snap.captured_at.strftime("%m-%d %H:%M")
+        raw_points.append((day_str, time_str, price))
+    unique_days = {day_str for day_str, _, _ in raw_points}
+    use_time = len(unique_days) <= 1 and len(raw_points) > 1
+    return [{"date": time_str if use_time else day_str, "value": price} for day_str, time_str, price in raw_points]
 
 
 def _match_watches(db: Session, target: dict[str, Any], limit: int = 5) -> list[dict[str, Any]]:
@@ -2298,24 +2458,39 @@ def _match_watches(db: Session, target: dict[str, Any], limit: int = 5) -> list[
         ).all()
         latest = snaps[0] if snaps else None
         prev = snaps[1] if len(snaps) > 1 else None
-        latest_price = _to_float(latest.price) if latest else None
-        prev_price = _to_float(prev.price) if prev else None
+        latest_data = _snapshot_data(latest)
+        latest_price = _snapshot_price(latest)
+        prev_price = _snapshot_price(prev)
         delta_pct = None
         if latest_price is not None and prev_price and prev_price > 0:
             delta_pct = round((latest_price - prev_price) / prev_price * 100, 1)
+        main_image = _web_url(latest_data.get("main_image") or latest_data.get("image"))
         results.append(
             {
                 "id": w.id,
+                "watch_id": w.id,
                 "name": w.name,
+                "product_type": w.product_type,
                 "platform": w.platform,
                 "url": _web_url(w.url),
-                "product_id": _item_id(_web_url(w.url)),
+                "product_id": w.product_id or _item_id(_web_url(w.url)),
                 "price": latest_price,
                 "prev_price": prev_price,
                 "delta_pct": delta_pct,
-                "promo": (latest.promo if latest and latest.promo else "暂无活动"),
+                "promo": _snapshot_promo(latest),
+                "main_image": main_image,
+                "image": main_image,
+                "shop_name": str(latest_data.get("shop_name") or "").strip() or None,
+                "selling_points": str(latest_data.get("selling_points") or "").strip() or None,
+                "sku_summary": str(latest_data.get("sku_summary") or "").strip() or None,
+                "stock": latest_data.get("stock"),
+                "sales": str(latest_data.get("sales") or "").strip() or None,
+                "good_ratio": str(latest_data.get("good_ratio") or "").strip() or None,
+                "delivery_from": str(latest_data.get("delivery_from") or "").strip() or None,
                 "updated_at": _fmt_time(latest.captured_at if latest else None),
-                "source": "关注商品快照",
+                "source": "本地监控快照",
+                "origin_type": "local_watch",
+                "is_external": False,
             }
         )
     return results
@@ -2937,61 +3112,159 @@ async def execute_block(
             "source_detail": {"自定义模块": _source_text(custom_title, "见模块名称"), "实时样本数": len(live_rows)},
         }
 
-    # 6. 实时商品动向（fetch）
+    # 6. 实时商品动向（fetch，纯本地：竞品监控快照 / 店铺经营数据，不调用外部联网）
     if btype == "fetch":
-        fetch_platform = platform if platform in ("tmall", "jd", "douyin") else "jd"
-        live_rows = await _kleardata_search_products(db, keyword, fetch_platform, limit) if (allow_live_mcp and keyword) else []
+        requested_source = str(params.get("data_source") or "auto").strip().lower()
+        if requested_source not in ("auto", "watch", "store"):
+            requested_source = "auto"
+
         watch_rows = _match_watches(db, target, limit)
-        series = _query_store_series(db, target, days)
+        primary_watch = watch_rows[0] if watch_rows else None
+        watch_series = _watch_price_series(db, primary_watch["id"], days) if primary_watch else []
+        has_watch = bool(primary_watch and (primary_watch.get("price") is not None or watch_series))
+
+        store_series = _query_store_series(db, target, days)
+        store_chart_points = [
+            {"date": s["date"][5:], "value": s["price"] if s["price"] is not None else s["sales"]}
+            for s in store_series
+        ]
+        has_store = bool(store_series)
+
+        available_sources: dict[str, Any] = {}
+        if has_watch and primary_watch:
+            available_sources["watch"] = {
+                "label": "竞品监控快照",
+                "name": primary_watch["name"],
+                "platform": PLATFORM_NAMES.get(primary_watch["platform"], primary_watch["platform"]),
+                "price": primary_watch.get("price"),
+                "points": len(watch_series),
+                "updated_at": primary_watch.get("updated_at") or "",
+            }
+        if has_store:
+            available_sources["store"] = {
+                "label": "店铺经营数据",
+                "store": store_series[-1]["store"],
+                "price": store_series[-1].get("price"),
+                "days": len(store_series),
+                "latest_day": store_series[-1]["date"],
+            }
+
+        # 同时命中竞品监控快照与店铺经营数据，且未指定来源时，交由 AI 对话向用户确认
+        if requested_source == "auto" and has_watch and has_store:
+            return {
+                "status": "done",
+                "card_type": "price_trend",
+                "has_data": True,
+                "meta": "同时命中竞品监控快照与店铺经营数据 · 待选择数据源",
+                "data": {
+                    "price": None,
+                    "delta_pct": None,
+                    "days": days,
+                    "needs_source_choice": True,
+                    "data_source_type": "ambiguous",
+                    "data_source_label": "待选择数据源",
+                    "available_sources": available_sources,
+                    "fallback_note": "本地同时存在「竞品监控快照」与「店铺经营数据」，请在左侧 AI 对话中选择要使用的数据源",
+                    "series": [],
+                    "keyword": keyword,
+                    "platform": platform,
+                    "live_count": 0,
+                    "live_items": [],
+                },
+                "source_detail": {
+                    "数据来源类型": "待用户选择（同时存在竞品监控快照与店铺经营数据）",
+                    "竞品监控快照": f"{available_sources['watch']['name']}（{available_sources['watch']['points']} 条快照）",
+                    "店铺经营数据": f"{available_sources['store']['store']}（近 {available_sources['store']['days']} 天）",
+                },
+            }
+
+        chosen_source = "none"
+        if requested_source == "watch":
+            chosen_source = "watch" if has_watch else "none"
+        elif requested_source == "store":
+            chosen_source = "store" if has_store else "none"
+        elif has_watch:
+            chosen_source = "watch"
+        elif has_store:
+            chosen_source = "store"
 
         primary_price = None
         delta_pct = None
-        source_label = "店内成交均价"
-        updated_label = "来自最近经营日报"
+        source_label = "暂无本地数据"
+        data_source_label = "暂无本地数据"
+        updated_label = "未匹配到记录"
         fallback_note = ""
+        chart_points: list[dict[str, Any]] = []
+        source_detail: dict[str, Any] = {}
 
-        if live_rows and live_rows[0].get("price") is not None:
-            primary_price = live_rows[0]["price"]
-            source_label = live_rows[0]["source"]
-            updated_label = live_rows[0]["updated_at"]
-        elif watch_rows and watch_rows[0].get("price") is not None:
-            primary_price = watch_rows[0]["price"]
-            delta_pct = watch_rows[0].get("delta_pct")
-            source_label = f"{PLATFORM_NAMES.get(watch_rows[0]['platform'], watch_rows[0]['platform'])} 关注快照"
-            updated_label = watch_rows[0]["updated_at"]
-        elif series and series[-1].get("price") is not None:
-            primary_price = series[-1]["price"]
-            if len(series) >= 2 and series[0].get("price"):
-                delta_pct = round((primary_price - series[0]["price"]) / series[0]["price"] * 100, 1)
-            source_label = f"{series[-1]['store']} 日报均价"
-            updated_label = f"截至 {series[-1]['date']}"
+        if chosen_source == "watch" and primary_watch:
+            data_source_label = "竞品监控快照"
+            primary_price = primary_watch.get("price")
+            if primary_price is None and watch_series:
+                primary_price = watch_series[-1]["value"]
+            delta_pct = primary_watch.get("delta_pct")
+            if len(watch_series) >= 2 and watch_series[0]["value"]:
+                span_delta = round((watch_series[-1]["value"] - watch_series[0]["value"]) / watch_series[0]["value"] * 100, 1)
+                if span_delta != 0 or delta_pct is None:
+                    delta_pct = span_delta
+            source_label = f"{PLATFORM_NAMES.get(primary_watch['platform'], primary_watch['platform'])} · 竞品监控快照"
+            updated_label = primary_watch.get("updated_at") or "来自关注快照"
+            chart_points = watch_series
+            source_detail = {
+                "数据来源类型": "竞品监控快照",
+                "关注商品": primary_watch["name"],
+                "历史快照点数": len(watch_series),
+                "更新时间": updated_label,
+                "匹配关注数": len(watch_rows),
+            }
+        elif chosen_source == "store":
+            data_source_label = "店铺经营数据"
+            primary_price = store_series[-1].get("price")
+            if primary_price is not None and len(store_series) >= 2 and store_series[0].get("price"):
+                delta_pct = round((primary_price - store_series[0]["price"]) / store_series[0]["price"] * 100, 1)
+            source_label = f"{store_series[-1]['store']} · 店铺经营数据"
+            updated_label = f"截至 {store_series[-1]['date']}"
+            chart_points = store_chart_points
+            source_detail = {
+                "数据来源类型": "店铺经营数据",
+                "店铺": store_series[-1]["store"],
+                "有效天数": len(store_series),
+                "最新日期": store_series[-1]["date"],
+            }
+        else:
+            if requested_source == "watch":
+                fallback_note = "本地竞品监控快照中暂无该商品记录，可在「工具箱 → 监控清单」添加并采集"
+            elif requested_source == "store":
+                fallback_note = "本地店铺经营数据中暂无该商品记录，可先导入店铺经营日报"
+            else:
+                fallback_note = "本地竞品监控快照与店铺经营数据均未匹配到该商品，可先在「监控清单」采集或导入经营日报"
+            source_detail = {
+                "数据来源类型": "暂无本地数据",
+                "匹配关注数": len(watch_rows),
+                "经营日报天数": len(store_series),
+            }
 
-        if live_rows and live_rows[0].get("price") is None:
-            fallback_note = f"实时源返回了 {len(live_rows)} 条候选，暂未提供最新到手价，已保留可用历史基准"
-
-        chart_points = [{"date": s["date"][5:], "value": s["price"] if s["price"] is not None else s["sales"]} for s in series]
         return {
             "status": "done",
             "card_type": "price_trend",
-            "has_data": bool(live_rows or series or primary_price is not None),
+            "has_data": chosen_source != "none",
             "meta": f"{source_label}  {updated_label}",
             "data": {
                 "price": primary_price,
                 "delta_pct": delta_pct,
                 "days": days,
+                "needs_source_choice": False,
+                "data_source_type": chosen_source,
+                "data_source_label": data_source_label,
+                "available_sources": available_sources,
                 "fallback_note": fallback_note,
-                "live_count": len(live_rows),
+                "live_count": 0,
                 "series": chart_points,
                 "keyword": keyword,
-                "platform": fetch_platform,
-                "live_items": live_rows[:3],
+                "platform": primary_watch["platform"] if chosen_source == "watch" and primary_watch else platform,
+                "live_items": [],
             },
-            "source_detail": {
-                "数据来源": _source_text(source_label, "店铺经营数据"),
-                "更新时间": updated_label,
-                "请求联网": "是" if allow_live_mcp else "否",
-                "匹配关注数": len(watch_rows),
-            },
+            "source_detail": source_detail,
         }
 
     # 7. 店内销量与转化走势（trend）
@@ -3018,40 +3291,206 @@ async def execute_block(
             "source_detail": {"店铺": _source_text(store_name, "见方案店铺"), "有效天数": len(series), "最新日期": latest_day},
         }
 
-    # 8. 竞品横向对比（compare）
+    # 8. 竞品横向对比（compare）：优先本地监控快照，联网且样本不足时通过 MCP 补齐并抓取完整详情
     if btype == "compare":
-        rows = _match_watches(db, target, limit) if keyword else []
-        for kind, field, origin in (("product_list", "items", "前序商品列表"), ("fetch", "live_items", "前序实时商品动向")):
-            if rows:
-                break
-            products = next((
-                data for key, data in ctx.items()
-                if (key == kind or key.startswith(f"{kind}:"))
-                and data.get(field)
-                and data.get("keyword", keyword) == keyword
-                and (kind != "product_list" or keyword or data.get("store_ranking"))
-            ), {})
-            for item in products.get(field) or []:
-                if len(rows) >= limit:
+        target_count = max(1, min(limit, 12))
+        rows = _match_watches(db, target, target_count) if keyword else []
+        local_count = len(rows)
+
+        def _row_identity(item: dict[str, Any]) -> tuple[str, ...]:
+            plat = str(item.get("platform") or "").strip().lower()
+            pid = str(item.get("product_id") or "").strip()
+            url_val = _web_url(item.get("url")) or ""
+            if plat and pid:
+                return ("pid", plat, pid)
+            if url_val:
+                return ("url", url_val)
+            return ("name", plat, str(item.get("name") or item.get("title") or "").strip().lower())
+
+        seen = {_row_identity(r) for r in rows}
+        compare_detail: dict[str, Any] = {}
+
+        def _build_external_row(item: dict[str, Any], default_platform: str, origin: str, is_mcp: bool) -> dict[str, Any]:
+            item_plat = str(item.get("platform") or default_platform or platform or "jd").strip().lower()
+            pid = str(item.get("product_id") or "").strip()
+            raw_url = _web_url(item.get("url"))
+            if not raw_url and pid and item_plat in WATCH_PRODUCT_URLS:
+                raw_url = WATCH_PRODUCT_URLS[item_plat].format(pid)
+            img = _web_url(item.get("main_image") or item.get("image") or item.get("image_url"))
+            promo_val = item.get("promo") or item.get("promotion") or ""
+            price_val = _to_float(item.get("price"))
+            sales_val = item.get("sales") or (
+                f"{int(item['sales_volume'])}" if isinstance(item.get("sales_volume"), (int, float)) else None
+            )
+            title_val = str(item.get("name") or item.get("title") or "").strip()
+            snap_payload = {
+                "title": title_val,
+                "price": price_val,
+                "promotion": promo_val or None,
+                "main_image": img,
+                "shop_name": item.get("shop_name"),
+                "selling_points": item.get("selling_points"),
+                "sku_summary": item.get("sku_summary"),
+                "stock": item.get("stock"),
+                "sales": sales_val,
+                "good_ratio": item.get("good_ratio"),
+                "delivery_from": item.get("delivery_from"),
+            }
+            return {
+                "name": title_val,
+                "platform": item_plat,
+                "product_id": pid,
+                "url": raw_url,
+                "price": price_val,
+                "delta_pct": item.get("delta_pct"),
+                "promo": promo_val,
+                "main_image": img,
+                "image": img,
+                "shop_name": item.get("shop_name") or None,
+                "selling_points": item.get("selling_points") or None,
+                "sku_summary": item.get("sku_summary") or None,
+                "stock": item.get("stock"),
+                "sales": sales_val,
+                "good_ratio": item.get("good_ratio") or None,
+                "delivery_from": item.get("delivery_from") or None,
+                "updated_at": item.get("updated_at") or ("刚刚采集" if is_mcp else None),
+                "source": item.get("source") or origin,
+                "origin_type": "external_mcp" if is_mcp else "upstream",
+                "is_external": True,
+                "snapshot_fields": {k: v for k, v in snap_payload.items() if v not in (None, "")},
+            }
+
+        # 本地模式：无本地监控命中时沿用前序商品列表/实时动向；联网模式：无论本地有几条，只要未满样本数就补齐。
+        if not rows or (allow_live_mcp and len(rows) < target_count):
+            for kind, field, origin in (("product_list", "items", "前序商品列表"), ("fetch", "live_items", "前序实时商品动向")):
+                if not allow_live_mcp and rows:
                     break
-                if not isinstance(item, dict) or not (item.get("name") or item.get("title")):
+                if len(rows) >= target_count:
+                    break
+                products = next((
+                    data for key, data in ctx.items()
+                    if (key == kind or key.startswith(f"{kind}:"))
+                    and data.get(field)
+                    and data.get("keyword", keyword) == keyword
+                    and (kind != "product_list" or keyword or data.get("store_ranking"))
+                ), {})
+                for item in products.get(field) or []:
+                    if len(rows) >= target_count:
+                        break
+                    if not isinstance(item, dict) or not (item.get("name") or item.get("title")):
+                        continue
+                    built = _build_external_row(item, str(products.get("platform") or platform), origin, is_mcp=False)
+                    ident = _row_identity(built)
+                    if ident in seen:
+                        continue
+                    seen.add(ident)
+                    rows.append(built)
+
+        # 联网模式下本地+前序仍不足样本数，调用外部 MCP 检索并补抓完整单品详情（对齐快照字段）
+        external_enriched = 0
+        if allow_live_mcp and keyword and len(rows) < target_count:
+            remaining = target_count - len(rows)
+            search_platforms = (
+                [platform] if platform in ("tmall", "jd", "douyin") else ["tmall", "jd", "douyin"]
+            )
+            candidates: list[dict[str, Any]] = []
+            per_plat_limit = remaining if len(search_platforms) == 1 else max(2, min(remaining, 4))
+            per_plat_buckets: list[list[dict[str, Any]]] = []
+            for p in search_platforms:
+                found = await _search_range(db, keyword, p, per_plat_limit, terms, compare_detail)
+                per_plat_buckets.append(found)
+                if "额度不足" in compare_detail.values() or "待审批" in compare_detail.values():
+                    break
+            # 跨平台轮询交错取样，保证多平台覆盖
+            max_len = max((len(b) for b in per_plat_buckets), default=0)
+            for idx in range(max_len):
+                for bucket in per_plat_buckets:
+                    if idx < len(bucket):
+                        candidates.append(bucket[idx])
+            selected_ext: list[dict[str, Any]] = []
+            for cand in candidates:
+                if len(rows) + len(selected_ext) >= target_count:
+                    break
+                built = _build_external_row(cand, str(cand.get("platform") or platform), "外部 MCP 实时", is_mcp=True)
+                ident = _row_identity(built)
+                if ident in seen:
                     continue
-                rows.append({
-                    "name": item.get("name") or item["title"],
-                    "platform": item.get("platform") or products.get("platform") or platform,
-                    "price": _to_float(item.get("price")),
-                    "delta_pct": item.get("delta_pct"),
-                    "promo": item.get("promo") or "",
-                    "updated_at": item.get("updated_at"),
-                    "source": item.get("source") or origin,
-                })
+                seen.add(ident)
+                selected_ext.append(built)
+
+            for idx, ext_row in enumerate(selected_ext, 1):
+                pid = str(ext_row.get("product_id") or "").strip()
+                item_plat = _detail_platform(str(ext_row.get("platform") or ""), ext_row.get("url"))
+                plat_label = PLATFORM_NAMES.get(item_plat, item_plat or "外部")
+                needs_detail = any(
+                    ext_row.get(k) in (None, "")
+                    for k in ("price", "main_image", "shop_name", "selling_points")
+                )
+                if needs_detail and pid and item_plat in DETAIL_OPERATIONS:
+                    await report("compare_detail", f"正在补抓第 {idx}/{len(selected_ext)} 款外部竞品完整详情")
+                    try:
+                        detail_res = await item_detail(
+                            db, item_plat, pid, ext_row.get("url") or "", ext_row["name"],
+                            tasks=tasks, owner=owner, prefer_official=True, poll_attempts=14,
+                            list_title=ext_row["name"], list_price=ext_row.get("price"),
+                        )
+                        if detail_res.get("status") == "pending" and detail_res.get("pending_task"):
+                            await report("compare_detail", f"第 {idx}/{len(selected_ext)} 款外部竞品仍在采集中，自动续查一次（0 额外积分）")
+                            await asyncio.sleep(3.0)
+                            detail_res = await item_detail(
+                                db, item_plat, pid, ext_row.get("url") or "", ext_row["name"],
+                                pending_task=detail_res["pending_task"],
+                                tasks=tasks, owner=owner, prefer_official=True,
+                                list_title=ext_row["name"], list_price=ext_row.get("price"),
+                            )
+                    except Exception as exc:
+                        logger.warning("竞品横向对比补抓详情异常 %s/%s: %s", item_plat, pid, exc)
+                        detail_res = {"status": "error", "message": _collection_error(exc, DETAIL_OPERATIONS[item_plat])}
+                    if detail_res.get("status") == "done" and isinstance(detail_res.get("data"), dict):
+                        d = detail_res["data"]
+                        merged = _build_external_row({**ext_row, **d}, item_plat, "外部 MCP 实时", is_mcp=True)
+                        ext_row.update(merged)
+                        ext_row.pop("detail_pending_task", None)
+                        ext_row.pop("detail_message", None)
+                        external_enriched += 1
+                        compare_detail[f"外部详情 {idx}（{plat_label}）"] = (
+                            "命中缓存" if detail_res.get("from_cache") else "已补齐完整详情"
+                        )
+                        await report("compare_detail", f"已补齐第 {idx}/{len(selected_ext)} 款外部竞品详情", True)
+                    else:
+                        msg = str(detail_res.get("message") or "详情暂缺，保留检索信息")
+                        ext_row["detail_message"] = msg
+                        if detail_res.get("pending_task"):
+                            ext_row["detail_pending_task"] = detail_res["pending_task"]
+                        compare_detail[f"外部详情 {idx}（{plat_label}）"] = msg
+                        await report("compare_detail", msg, False)
+                        if msg in ("额度不足", "待审批"):
+                            rows.append(ext_row)
+                            rows.extend(selected_ext[idx:])
+                            break
+                rows.append(ext_row)
+
+        external_count = sum(1 for r in rows if r.get("is_external"))
+        meta_parts = [f"已对照 {len(rows)} 个同品类样本"]
+        if local_count and external_count:
+            meta_parts.append(f"本地监控 {local_count} · 外部补齐 {external_count}")
+        elif external_count:
+            meta_parts.append(f"外部来源 {external_count}")
+        elif local_count:
+            meta_parts.append(f"本地监控 {local_count}")
         return {
             "status": "done",
             "card_type": "compare_table",
             "has_data": bool(rows),
-            "meta": f"已对照 {len(rows)} 个同品类样本",
-            "data": {"rows": rows},
-            "source_detail": {"样本数": len(rows)},
+            "meta": "  ".join(meta_parts),
+            "data": {"rows": rows, "local_count": local_count, "external_count": external_count, "keyword": keyword},
+            "source_detail": {
+                **compare_detail,
+                "样本数": len(rows),
+                "本地监控数": local_count,
+                "外部补齐数": external_count,
+                **({"详情补抓款数": external_enriched} if external_enriched else {}),
+            },
         }
 
     # 9. 差评与消费者偏好提取（review）

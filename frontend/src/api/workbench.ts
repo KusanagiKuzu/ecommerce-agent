@@ -1,7 +1,7 @@
 import { settingsApi } from "./settings";
 import { competitorsApi } from "./competitors";
 import { aiWorkspaceApi } from "./aiWorkspace";
-import { listTasks } from "./taskCenter";
+import type { TaskList } from "./taskCenter";
 import { apiFetch, getToken } from "./client";
 
 export type ModuleType =
@@ -338,13 +338,16 @@ export function validateWorkbenchPlaybook(playbook: Playbook) {
 export interface WatchSnapshot {
   id: number;
   captured_at: string;
+  source?: string;
   fields: Record<string, string | number | undefined>;
+  changes?: Record<string, { before?: unknown; after?: unknown }>;
 }
 
 export interface MonitorItem {
   watch_id: number;
   name: string;
   platform: string;
+  url?: string;
   active: boolean;
   history: WatchSnapshot[];
 }
@@ -361,7 +364,15 @@ export const workbenchApi = {
   watchHistory: (id: number, signal: AbortSignal) =>
     apiFetch<{ history: WatchSnapshot[] }>("/api/competitors/" + id + "/history", { signal }),
   listBusinessTasks: (page: number, signal: AbortSignal) =>
-    listTasks({ status: "all", store: "", q: "", page }, signal),
+    apiFetch<TaskList>(`/api/workbench/tasks?status=all&page=${page}&page_size=20`, { signal }),
+  actBusinessTask: (
+    caseId: number,
+    payload: { version: number; action: "approve" | "renew" | "deny" | "pause" | "resume" | "cancel" | "retry" },
+  ) =>
+    apiFetch<{ status: string; version: number; message?: string }>(`/api/workbench/tasks/${caseId}/action`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   listCopyHistory: aiWorkspaceApi.listCopyHistory,
   deleteCopyHistory: aiWorkspaceApi.deleteCopyHistory,
   createTask: (payload: {
@@ -369,7 +380,14 @@ export const workbenchApi = {
   }) => apiFetch<{ task_id: number; status: string; path: "/tasks" }>("/api/workbench/create-task", {
     method: "POST", body: JSON.stringify(payload),
   }),
-  addWatch: (payload: { name: string; platform: string; product_id: string; url: string; product_type: string }) =>
+  addWatch: (payload: {
+    name: string;
+    platform: string;
+    product_id: string;
+    url: string;
+    product_type: string;
+    initial_snapshot?: Record<string, unknown>;
+  }) =>
     apiFetch<{ watch_id: number; already_watched: boolean }>("/api/workbench/watches", {
       method: "POST", body: JSON.stringify(payload),
     }),

@@ -2865,11 +2865,6 @@ function WorkbenchContent() {
                     <div className="wb-scroll absolute right-0 top-10 z-30 max-h-[min(420px,60vh)] w-[340px] max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-[#E6E4DD] bg-white text-xs shadow-[0_12px_32px_rgba(22,22,20,0.10)]">
                       <div className="sticky top-0 z-10 flex items-center justify-between border-b border-[#E6E4DD] bg-white px-4 py-3">
                         <span className="font-semibold">选择模块加入方案</span>
-                        <button type="button" className="font-medium text-[#0F5C43] hover:underline" onClick={() => {
-                          setAddMenuOpen(false);
-                          setCustomError("");
-                          setCustomModalOpen(true);
-                        }}>+ 新建自定义模块</button>
                       </div>
                       {(["data", "analysis", "action", "custom"] as const).map(category => {
                         const items = category === "custom"

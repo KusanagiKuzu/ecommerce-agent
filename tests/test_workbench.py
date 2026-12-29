@@ -1764,7 +1764,7 @@ class WorkbenchApiTests(unittest.TestCase):
         self.assertFalse(empty["has_data"])
         self.assertIsNone(empty["data"]["top_platform"])
         self.assertEqual(empty["data"]["keyword"], target["keyword"])
-        self.assertEqual(empty["data"]["metric"], "销量")
+        self.assertEqual(empty["data"]["metric"], "月销量")
         self.assertEqual([m["platform"] for m in empty["data"]["markets"]], ["jd"])
         ctx = {"market_trend": empty, "product_list": {"has_data": False}}
         model = Mock()

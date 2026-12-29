@@ -263,6 +263,29 @@ MODULE_REGISTRY: list[dict[str, Any]] = [
 ]
 
 REGISTRY_MAP = {item["type"]: item for item in MODULE_REGISTRY}
+ALLOWED_BLOCK_PARAMS: dict[str, set[str]] = {
+    "market_trend": {"keyword", "platform", "metric", "days"},
+    "product_list": {"keyword", "platform", "limit"},
+    "fetch": {"keyword", "platform", "days", "limit"},
+    "review": {"keyword", "platform", "limit", "xhs_include_details"},
+    "market_insight": {"focus", "metric"},
+    "compare": {"keyword", "top_k"},
+    "trend": {"days", "store", "sku"},
+    "product_design": {"price_tier", "style_note"},
+    "advice": set(),
+    "watch_monitor": {"limit"},
+}
+
+
+def _normalize_metric(value):
+    name = str(value or "").strip().lower()
+    if name in ("销售额", "月销售额", "gmv"):
+        return "月销售额"
+    if name in ("价格", "均价", "平均成交价", "asp"):
+        return "平均成交价"
+    return "月销量"
+
+
 
 PRESET_PLAYBOOKS: list[dict[str, Any]] = [
     {
@@ -336,6 +359,10 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
         if kind == "market_insight" and block.get("title") == "AI 市场解析与评价":
             block["title"] = "市场解析与评价"
         params = block.get("params") or {}
+        if kind in REGISTRY_MAP:
+            params = block["params"] = {
+                k: v for k, v in params.items() if k in ALLOWED_BLOCK_PARAMS[kind]
+            } if isinstance(params, dict) else {}
         if "stage" not in block:
             # 旧版会把预设目标复制到参数，保留其他手填值。
             defaults = {"keyword": "新中式女装", "metric": "搜索量", "platform": "all"}
@@ -345,6 +372,8 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
                         params.pop(key, None)
             if kind == "product_list" and params.get("platform") == "auto":
                 params.pop("platform")
+        if kind in REGISTRY_MAP and params.get("metric"):
+            params["metric"] = _normalize_metric(params["metric"])
         stage = block.get("stage")
         if type(stage) is not int or stage < 1:
             if kind in ("market_trend", "fetch", "trend", "watch_monitor"):
@@ -361,10 +390,23 @@ def _normalize_plan(plan: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_playbook_composition(playbook: dict[str, Any]) -> dict[str, Any]:
-    blocks = _normalize_plan(deepcopy(playbook)).get("blocks", [])
+    target = playbook.get("target") or {}
+    blocks = _normalize_plan({"blocks": deepcopy(playbook.get("blocks", [])), "target": target})["blocks"]
+    kinds = {b.get("type") for b in blocks}
+    store_only = "market_trend" not in kinds and (bool(target.get("store")) or ("trend" in kinds and "fetch" not in kinds))
+    searches = {"market_trend", "fetch"}
+    if not store_only:
+        searches.update(("product_list", "review"))
     issues = []
     for block in blocks:
         module = REGISTRY_MAP.get(block.get("type"))
+        if (block.get("type") in searches and not str(target.get("keyword") or "").strip()
+                and not str(block["params"].get("keyword") or "").strip()):
+            issues.append({
+                "block_id": block.get("id"), "severity": "error", "code": "missing_param",
+                "param": "keyword", "message": f"「{module['title']}」缺少品类或商品关键词。",
+                "suggested_modules": [], "suggested_stage": block["stage"],
+            })
         if not module or not module["requires_any"]:
             continue
         required = set(module["requires_any"])
@@ -811,6 +853,33 @@ def bootstrap_data(db: Session, owner: str) -> dict[str, Any]:
     }
 
 
+_SCOPE_QUESTION = "你想分析哪个品类或商品？如果要看全店，请告诉我店铺名称。"
+
+
+def _repair_structure(plan):
+    blocks = plan.get("blocks", [])
+    for issue in validate_playbook_composition(plan)["issues"]:
+        kinds = issue["suggested_modules"]
+        if not kinds:
+            continue
+        consumer = next(b for b in blocks if b.get("id") == issue["block_id"])
+        provider = next((b for b in blocks if b["type"] in kinds), None)
+        if provider and provider["stage"] < consumer["stage"]:
+            continue
+        if not provider:
+            kind = "product_list" if "product_list" in kinds and plan.get("target", {}).get("store") else kinds[0]
+            module = REGISTRY_MAP[kind]
+            provider = {"id": uuid4().hex, "type": kind, "title": module["title"],
+                        "params": deepcopy(module["default_params"]), "needs_approval": module["needs_approval"]}
+            blocks.append(provider)
+        if consumer["stage"] == 1:
+            for b in blocks:
+                b["stage"] = b.get("stage", 1) + 1
+        provider["stage"] = consumer["stage"] - 1
+    blocks.sort(key=lambda b: b["stage"])
+    return _normalize_plan(plan)
+
+
 def _heuristic_compose(message: str, current: dict[str, Any]) -> dict[str, Any]:
     plan = deepcopy(current)
     text = message.strip()
@@ -823,7 +892,9 @@ def _heuristic_compose(message: str, current: dict[str, Any]) -> dict[str, Any]:
         if m_kw:
             kw = m_kw.group(1).strip()
         if not kw:
-            kw = plan.get("target", {}).get("keyword") or "新中式女装"
+            kw = plan.get("target", {}).get("keyword")
+            if not kw:
+                return {"mode": "chat", "reply": _SCOPE_QUESTION}
         metric = "搜索量" if "搜索量" in text else ("销量" if "销量" in text else "热度")
         plan = deepcopy(PRESET_PLAYBOOKS[0])
         plan["name"] = f"{kw}选品与新品开发"
@@ -919,17 +990,25 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
     products = _store_products(db, scope, "all", 30) if db is not None else []
     context = {"products": products, "last_outputs": _output_summaries(current_playbook.get("last_outputs"))}
     plan_input = {k: v for k, v in current_playbook.items() if k not in ("last_outputs", "chat_history")}
-    result = _compose(llm, message, plan_input, available_stores, custom_modules, context, store)
+    current_validation = validate_playbook_composition(plan_input)
+    result = _compose(llm, message, plan_input, current_validation, available_stores,
+                      custom_modules, context, store)
     result.setdefault("mode", "plan")
     result["assistant_reply"] = result["reply"]
     if result["mode"] == "chat":
         return {**result, "playbook": current_playbook, "needs_approval": False}
-    plan = result["playbook"]
+    plan = _normalize_plan(result["playbook"])
+    if not validate_playbook_composition(plan)["ok"]:
+        return {"mode": "chat", "reply": _SCOPE_QUESTION, "assistant_reply": _SCOPE_QUESTION,
+                "playbook": current_playbook, "needs_approval": False}
     old = current_playbook.get("target", {})
     target = plan.setdefault("target", {})
     changed = old.get("keyword") != target.get("keyword") or old.get("store", "") != target.get("store", "")
     explicit = re.search(r"新建|另做|新方案|新开|创建.*方案|做一[个套份].*方案", message)
     create = explicit or changed or re.search(r"重新设计|设计新品|开发新品|开发商品|哪个市场", message)
+    if (not explicit and current_validation["issues"] and old.get("store", "") == target.get("store", "")
+            and not str(old.get("keyword") or "").strip() and not re.search(r"新建|创建|做.*方案", message)):
+        create = False
     draft = current_playbook.get("is_new") is True
     plan["is_new"] = draft or bool(create)
     if explicit or (create and not draft) or not current_playbook.get("id"):
@@ -956,6 +1035,7 @@ def _compose(
     llm: Any,
     message: str,
     current_playbook: dict[str, Any],
+    current_validation: dict[str, Any],
     available_stores: list[str],
     custom_modules: list[dict[str, Any]] | None,
     context: dict[str, Any],
@@ -968,6 +1048,21 @@ def _compose(
     )
 
     def fallback():
+        if not store and re.fullmatch(r"(?:请)?(?:帮我)?(?:做|创建|新建|设计)(?:一?[个份套])?(?:选品|商品分析|市场分析)?方案[。]?", message.strip()):
+            return {"mode": "chat", "reply": _SCOPE_QUESTION}
+        missing = any(i["code"] == "missing_param" for i in current_validation["issues"])
+        plain = missing and not edit and not listing and re.fullmatch(r"[\w-]{2,24}", message.strip())
+        repair = re.search(r"补齐|补全|修复|调整顺序|完善", message)
+        match = re.search(r"(?:就查|关键词(?:是|为)?[：:]?)\s*([^，。！？,?]+)", message)
+        if current_validation["issues"] and (repair or plain or match):
+            plan = _normalize_plan(deepcopy(current_playbook))
+            if match:
+                plan.setdefault("target", {})["keyword"] = match[1].strip()
+            elif plain and not repair and not re.search(r"怎么|什么|为什么|如何|吗$|方案|谢谢", message):
+                plan.setdefault("target", {})["keyword"] = message.strip()
+            _repair_structure(plan)
+            return {"reply": "已调整当前方案。", "playbook": plan,
+                    "needs_approval": any(b.get("needs_approval") for b in plan["blocks"])}
         if listing:
             return {"mode": "chat", "reply": _product_reply(context["products"])}
         if not edit and re.search(r"为什么|怎么|含义|意思|解释|思路|如何|吗[？?。]?$|[？?]$", message):
@@ -998,12 +1093,19 @@ def _compose(
         "trend（店内销量与转化走势）、market_insight（市场解析与评价）、compare（竞品横向对比）、review（差评与消费者偏好提取）、"
         "product_design（新品设计与开发方案）、advice（应对建议与毛利测算）；也可使用 custom 类型（需带 custom_module_id）。\n"
         "单品详情抓取和主图识图由 product_list 自带，禁止为此另建 price_trend 或自定义模块。price_trend 仅用于自有店铺或已关注竞品的历史价格曲线。\n"
-        "保留已有阶段，新模块按取数、分析、产出分为 1 至 3 阶段，同阶段并行。关键词、平台和指标只写入 target。\n"
-        "用户要求分析自己店铺全部商品时，保留指定店铺和平台，清空关键词和单品编号，直接编排 trend + product_list（全店热销榜）+ review + advice，不要编排外部 market_trend。仅 market_trend 需要关键词。\n"
+        "保留已有阶段，新模块按取数、分析、产出分为 1 至 3 阶段，同阶段并行。共用关键词写入 target，模块可单独覆盖。\n"
+        "用户要求分析自己店铺全部商品时，保留指定店铺和平台，清空关键词和单品编号，直接编排 trend + product_list（全店热销榜）+ review + advice，不要编排外部 market_trend。全店必须指定 store。"
+        "market_insight 必须有更早阶段的 market_trend，product_design 必须有更早阶段的 market_trend 或 product_list，其他模块无硬性依赖。"
+        "market_trend、fetch 及非全店的 product_list、review 必须在 params 或 target 提供具体商品或品类关键词。"
+        "新建时未提供具体商品、品类或目标店铺，返回 mode=chat，简短追问一到两个问题，不得编造占位词。"
+        "current_validation.issues 非空时，用户补充信息或要求补齐即视为修改指令，返回 mode=plan 的完整有效方案。仍缺信息则追问。"
+        "仅 market_trend 和 market_insight 使用指标，可选月销量、月销售额、平均成交价。未指定的 market_insight 指标跟随上游。"
+        "标准模块 params 只能包含下列键。"
+        + json.dumps({k: sorted(v) for k, v in ALLOWED_BLOCK_PARAMS.items()}) + "\n"
         "只返回严格 JSON：\n"
         "{\n"
         '  "mode": "chat|plan", "assistant_reply": "直接回答问题或说明方案改动",\n'
-        '  "playbook": { "id": "...", "name": "...", "target": {"keyword": "...", "platform": "all|tmall|jd|douyin|xiaohongshu|taobao", "metric": "搜索量|销量|价格|热度", "store": "...", "sku": "..."}, '
+        '  "playbook": { "id": "...", "name": "...", "target": {"keyword": "...", "platform": "all|tmall|jd|douyin|xiaohongshu|taobao", "metric": "月销量|月销售额|平均成交价", "store": "...", "sku": "..."}, '
         '"blocks": [{"id": "b1", "stage": 1, "type": "...", "title": "...", "params": {}, "needs_approval": false}], '
         '"schedule": {"enabled": false, "interval_minutes": 60, "threshold_pct": 5} }\n'
         "}"
@@ -1012,6 +1114,7 @@ def _compose(
         {
             "user_message": message,
             "current_playbook": current_playbook,
+            "current_validation": current_validation,
             "available_stores": available_stores,
             "readonly_context": context,
             "custom_modules": [{"id": c["id"], "name": c["name"], "description": c["description"]} for c in (custom_modules or [])],
@@ -1072,8 +1175,7 @@ def _compose(
                 b["param_labels"] = old.get("param_labels", {})
             else:
                 for key in ("keyword", "platform", "metric"):
-                    b["params"].pop(key, None)
-                    if key in (old.get("params") or {}):
+                    if key not in b["params"] and key in (old.get("params") or {}):
                         b["params"][key] = old["params"][key]
         pb["blocks"] = valid_blocks
         pb["id"] = str(pb.get("id") or current_playbook.get("id") or "custom")
@@ -1082,8 +1184,9 @@ def _compose(
         pb.setdefault("schedule", current_playbook.get("schedule", {"enabled": False, "interval_minutes": 60, "threshold_pct": 5}))
 
         reply = reply or "已按你的要求更新右侧模块。"
+        _repair_structure(_normalize_plan(pb))
         needs_approval = any(b.get("needs_approval") for b in valid_blocks)
-        return {"reply": reply, "playbook": _normalize_plan(pb), "needs_approval": needs_approval}
+        return {"reply": reply, "playbook": pb, "needs_approval": needs_approval}
     except Exception as exc:
         logger.warning("compose_playbook fallback: %s", type(exc).__name__)
         return fallback()
@@ -2302,7 +2405,10 @@ async def execute_block(
     if btype == "market_trend" and not keyword:
         return {"status": "error", "error": "请先输入品类或商品关键词，或移除外部行情模块后分析全店"}
     platform = str(params.get("platform") or target.get("platform") or "all").strip()
-    metric = str(params.get("metric") or target.get("metric") or "搜索量").strip()
+    upstream_metric = ctx.get("market_trend", {}).get("metric") if btype == "market_insight" else None
+    metric = _normalize_metric(params.get("metric") or upstream_metric or target.get("metric"))
+    if btype == "trend":
+        target = {**target, **{key: params[key] for key in ("store", "sku") if params.get(key)}}
     target = {**target, "keyword": keyword, "platform": platform, "metric": metric}
     if btype == "watch_monitor":
         return _watch_monitor(db, keyword, platform, max(1, min(30, int(params.get("limit") or 10))))
@@ -2364,32 +2470,39 @@ async def execute_block(
                 hits.append(label)
             else:
                 count = len(db.scalars(_watch_query(keyword, p).limit(20)).all())
-            avg = monthly.get("avg_price")
+            asp = monthly.get("asp", monthly.get("avg_price"))
+            avg = asp
             if avg is None and prices:
                 avg = round(sum(prices) / len(prices), 2)
-            units = monthly.get("monthly_sales")
+            units = monthly.get("units", monthly.get("monthly_sales"))
             status = ("月度成交" if monthly else "在售样本" if items else
                       "本地快照" if count else "暂无数据" if allow_live_mcp else "未联网采集")
-            if monthly and monthly.get("avg_price") is None and prices:
+            if monthly and asp is None and prices:
                 status += "，均价取样本标价"
             market_rows.append({
                 "platform": p, "platform_label": label, "sample_count": count,
                 "items": items[:5],
-                "monthly_sales": units, "gmv": monthly.get("gmv"), "avg_price": avg,
+                "units": units, "asp": asp, "monthly_sales": units, "gmv": monthly.get("gmv"), "avg_price": avg,
                 "sample_sales": sum(sales) if sales else None,
                 "status": status, "has_data": bool(monthly or count),
             })
             if "额度不足" in detail.values() or "待审批" in detail.values():
                 break
 
-        # 所有平台使用同一量纲，不把样本数和成交件数混排。
-        indicator = next((key for key in ("monthly_sales", "sample_sales", "sample_count")
-                          if any(row[key] is not None for row in market_rows)), "sample_count")
-        basis = {"monthly_sales": "月销量", "sample_sales": "样本销量", "sample_count": "样本数"}[indicator]
+        candidates = {
+            "月销量": ("units", "sample_sales", "sample_count"),
+            "月销售额": ("gmv",),
+            "平均成交价": ("asp", "avg_price"),
+        }[metric]
+        indicator = next((key for key in candidates if any(row[key] is not None for row in market_rows)),
+                         candidates[-1])
+        basis = {"sample_sales": "样本销量", "sample_count": "样本数", "avg_price": "样本均价"}.get(indicator, metric)
+        market_rows.sort(key=lambda row: (row[indicator] is not None, row[indicator] or 0), reverse=True)
+        maximum = market_rows[0][indicator] or 0
         for row in market_rows:
             row["heat_score"] = row[indicator] or 0
             row["indicator"] = basis
-        market_rows.sort(key=lambda row: row["heat_score"], reverse=True)
+            row["progress"] = round(100 * row["heat_score"] / maximum) if maximum > 0 else 0
         top = market_rows[0]
         if not top["heat_score"] or sum(row["heat_score"] == top["heat_score"] for row in market_rows) > 1:
             top = None
@@ -2403,7 +2516,7 @@ async def execute_block(
                 "keyword": keyword, "metric": metric, "sub_keywords": terms,
                 "top_platform": top["platform"] if top else None,
                 "top_platform_label": top["platform_label"] if top else "暂无领先平台",
-                "proxy_note": f"进度条按{basis}对比，不能代表关键词搜索量。月度数据取最近完整月。",
+                "proxy_note": f"按{basis}排名。月度数据取最近完整月。",
                 "live_hit": bool(hits), "markets": market_rows,
             },
             "source_detail": detail,

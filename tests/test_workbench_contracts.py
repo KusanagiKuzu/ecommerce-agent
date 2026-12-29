@@ -754,5 +754,209 @@ class WorkbenchTechDebtTests(unittest.TestCase):
             self.assertEqual(ok_del.status_code, 200)
 
 
+class WorkbenchPhase4ContractsTests(unittest.TestCase):
+    """Independent QA tests for Phase 4: param scoping, real metrics, missing_param, and AI follow-up."""
+
+    def test_stray_llm_params_stripped_on_standard_blocks_but_preserved_on_custom(self):
+        plan = {
+            "id": "p4-strip",
+            "name": "测试过滤多余参数",
+            "target": {"keyword": "加湿器", "platform": "all", "metric": "搜索量"},
+            "blocks": [
+                {
+                    "id": "b1",
+                    "type": "market_trend",
+                    "stage": 1,
+                    "title": "跨市场热度与搜索量",
+                    "params": {
+                        "days": 30,
+                        "metric": "搜索量",
+                        "platforms": "tmall,jd,douyin",
+                        "note": "无原生搜索量接口，以平台月销量替代",
+                    },
+                },
+                {
+                    "id": "c1",
+                    "type": "custom",
+                    "stage": 2,
+                    "title": "自定义规则块",
+                    "params": {"my_custom_key": "保留我", "threshold": 5},
+                },
+            ],
+        }
+        normalized = workbench._normalize_plan(plan)
+        b1_params = normalized["blocks"][0]["params"]
+        self.assertNotIn("platforms", b1_params)
+        self.assertNotIn("note", b1_params)
+        self.assertEqual(b1_params.get("days"), 30)
+        self.assertEqual(b1_params.get("metric"), "月销量")
+        c1_params = normalized["blocks"][1]["params"]
+        self.assertEqual(c1_params, {"my_custom_key": "保留我", "threshold": 5})
+
+    def test_validate_flags_missing_keyword_on_external_blocks_but_allows_store_only(self):
+        missing_plan = {
+            "id": "p4-missing-kw",
+            "name": "空关键词外部方案",
+            "target": {"keyword": "", "platform": "all", "store": ""},
+            "blocks": [
+                {"id": "b1", "type": "market_trend", "stage": 1, "title": "跨市场热度与搜索量", "params": {}},
+                {"id": "b2", "type": "product_list", "stage": 2, "title": "热销商品列表分析", "params": {}},
+            ],
+        }
+        res = workbench.validate_playbook_composition(missing_plan)
+        self.assertFalse(res["ok"])
+        missing_issues = [i for i in res["issues"] if i["code"] == "missing_param"]
+        self.assertEqual(len(missing_issues), 2)
+        self.assertTrue(all(i["param"] == "keyword" for i in missing_issues))
+
+        # Providing block-level keyword satisfies validation even if target.keyword is empty
+        block_kw_plan = {
+            "id": "p4-block-kw",
+            "name": "模块级关键词",
+            "target": {"keyword": "", "platform": "all", "store": ""},
+            "blocks": [
+                {"id": "b1", "type": "market_trend", "stage": 1, "title": "跨市场热度与搜索量", "params": {"keyword": "加湿器"}},
+            ],
+        }
+        self.assertTrue(workbench.validate_playbook_composition(block_kw_plan)["ok"])
+
+        # Store-only analysis without keyword passes cleanly
+        store_only_plan = {
+            "id": "p4-store-only",
+            "name": "全店分析",
+            "target": {"keyword": "", "platform": "all", "store": "旗舰店"},
+            "blocks": [
+                {"id": "b1", "type": "trend", "stage": 1, "title": "店内销量与转化走势", "params": {"days": 7}},
+                {"id": "b2", "type": "product_list", "stage": 1, "title": "热销商品列表分析", "params": {}},
+                {"id": "b3", "type": "review", "stage": 2, "title": "差评与消费者偏好提取", "params": {}},
+                {"id": "b4", "type": "advice", "stage": 3, "title": "应对建议与毛利测算", "params": {}},
+            ],
+        }
+        store_res = workbench.validate_playbook_composition(store_only_plan)
+        self.assertTrue(store_res["ok"], f"Store-only plan should pass: {store_res}")
+
+    def test_market_trend_ranks_by_real_metrics_units_gmv_asp(self):
+        db = _make_memory_db()
+        try:
+            async def fake_failover(providers, operation, inputs, **kwargs):
+                dataset = inputs["dataset"]
+                if operation == "search_products":
+                    return providers[0], {"result_pages": [{"results": []}]}
+                # Tmall: highest ASP; Douyin: highest units; JD: highest GMV
+                rows_by_platform = {
+                    "tmall": [{"units": 100, "gmv": 50000.0, "asp": 500.0}],
+                    "jd": [{"units": 400, "gmv": 120000.0, "asp": 300.0}],
+                    "douyin": [{"units": 1000, "gmv": 80000.0, "asp": 80.0}],
+                }
+                return providers[0], {"rows": rows_by_platform[dataset]}
+
+            with patch("app.services.workbench.market_providers", return_value=[object()]), \
+                    patch("app.services.workbench.run_with_failover", side_effect=fake_failover):
+                for metric_in, expected_metric, expected_top in [
+                    ("月销量", "月销量", "douyin"),
+                    ("搜索量", "月销量", "douyin"),
+                    ("月销售额", "月销售额", "jd"),
+                    ("平均成交价", "平均成交价", "tmall"),
+                    ("价格", "平均成交价", "tmall"),
+                ]:
+                    with self.subTest(metric_in=metric_in):
+                        out = asyncio.run(
+                            workbench.execute_block(
+                                db=db,
+                                llm=None,
+                                block={"id": "b1", "type": "market_trend", "params": {"metric": metric_in}},
+                                target={"keyword": "加湿器", "platform": "all"},
+                                context_outputs={},
+                                allow_live_mcp=True,
+                            )
+                        )
+                        self.assertEqual(out["status"], "done")
+                        self.assertEqual(out["data"]["metric"], expected_metric)
+                        self.assertEqual(out["data"]["top_platform"], expected_top)
+                        self.assertEqual(out["data"]["markets"][0]["platform"], expected_top)
+                        self.assertEqual(out["data"]["markets"][0]["progress"], 100)
+        finally:
+            db.close()
+
+    def test_market_insight_inherits_upstream_metric_when_unspecified(self):
+        db = _make_memory_db()
+        try:
+            captured_payload = {}
+
+            class CapturingLLM:
+                api_key = "test"
+
+                def generate(self, system, user, structured=False):
+                    captured_payload["user"] = user
+                    return '{"headline": "京东销售额领先", "summary": "中高端需求强", "segments": ["办公人群"], "risks": ["同质化"]}'
+
+            out = asyncio.run(
+                workbench.execute_block(
+                    db=db,
+                    llm=CapturingLLM(),
+                    block={"id": "b2", "type": "market_insight", "params": {"focus": "客单价与销售额"}},
+                    target={"keyword": "加湿器", "platform": "all", "metric": "月销量"},
+                    context_outputs={
+                        "market_trend": {
+                            "has_data": True,
+                            "data": {
+                                "metric": "月销售额",
+                                "top_platform_label": "京东",
+                                "markets": [{"platform": "jd", "gmv": 120000, "units": 400, "asp": 300}],
+                            },
+                        }
+                    },
+                    allow_live_mcp=False,
+                )
+            )
+            self.assertEqual(out["status"], "done")
+            self.assertIn("月销售额", captured_payload.get("user", ""))
+        finally:
+            db.close()
+
+    def test_compose_passes_current_validation_and_asks_followup_when_underspecified(self):
+        # 1. Heuristic mode: underspecified "帮我做个选品方案" without keyword -> asks follow-up question
+        blank_plan = {
+            "id": "p4-blank",
+            "name": "新方案",
+            "target": {"keyword": "", "platform": "all", "metric": "月销量"},
+            "blocks": [{"id": "b1", "type": "market_trend", "stage": 1, "title": "跨市场热度与搜索量", "params": {}}],
+        }
+        res_chat = workbench.compose_playbook(None, "帮我做个选品方案", blank_plan, [])
+        self.assertEqual(res_chat["mode"], "chat")
+        self.assertIn("品类或商品", res_chat["assistant_reply"])
+
+        # 2. LLM mode receives current_validation in user_payload
+        seen_payload = {}
+
+        class InspectLLM:
+            api_key = "test"
+
+            def generate(self, system, user, structured=False):
+                seen_payload["user"] = user
+                return '{"mode": "chat", "assistant_reply": "请告诉我你想分析哪个具体品类或商品？"}'
+
+        res_llm = workbench.compose_playbook(InspectLLM(), "帮我看看哪里缺东西", blank_plan, [])
+        self.assertEqual(res_llm["mode"], "chat")
+        self.assertIn("current_validation", seen_payload["user"])
+        self.assertIn("missing_param", seen_payload["user"])
+
+    def test_compose_heuristic_repairs_missing_keyword_and_wrong_order(self):
+        broken_plan = {
+            "id": "p4-broken",
+            "name": "缺损方案",
+            "target": {"keyword": "", "platform": "all", "metric": "月销量"},
+            "blocks": [
+                {"id": "b1", "type": "market_insight", "stage": 1, "title": "市场解析与评价", "params": {}},
+            ],
+        }
+        # User supplies keyword and asks to fix
+        repaired = workbench.compose_playbook(None, "就查桌面加湿器，帮我补齐", broken_plan, [])
+        self.assertEqual(repaired["mode"], "plan")
+        plan = repaired["playbook"]
+        self.assertEqual(plan["target"]["keyword"], "桌面加湿器")
+        self.assertTrue(workbench.validate_playbook_composition(plan)["ok"], f"Repaired plan invalid: {plan}")
+
+
 if __name__ == "__main__":
     unittest.main()

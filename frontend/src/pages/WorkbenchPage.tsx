@@ -556,7 +556,48 @@ function AdviceTask({ title, summary, target, stores, openTasks }: {
   </fieldset>;
 }
 
-function OutputBody({ output, block, actions, stores, hasOfficialReviews }: {
+const metrics = ["月销量", "月销售额", "平均成交价"] as const;
+type Metric = typeof metrics[number];
+
+function normalizeMetric(value: unknown): Metric {
+  const name = String(value).trim().toLowerCase();
+  if (["销售额", "月销售额", "gmv"].includes(name)) return "月销售额";
+  if (["价格", "均价", "平均成交价", "asp"].includes(name)) return "平均成交价";
+  return "月销量";
+}
+
+function rankMarkets(output: BlockOutput, metric: Metric): BlockOutput {
+  const data = output.data;
+  if (!Array.isArray(data?.markets)) return output;
+  const rows = data.markets.map(row => ({
+    ...row,
+    units: "units" in row ? row.units : row.monthly_sales,
+    asp: "asp" in row ? row.asp : row.status?.includes("样本") ? null : row.avg_price,
+  }));
+  const candidates = {
+    "月销量": ["units", "sample_sales", "sample_count"],
+    "月销售额": ["gmv"],
+    "平均成交价": ["asp", "avg_price"],
+  }[metric];
+  const key = candidates.find(k => rows.some(row => row[k] != null)) ?? candidates[candidates.length - 1];
+  const labels: Record<string, string> = { sample_sales: "样本销量", sample_count: "样本数", avg_price: "样本均价" };
+  const basis = labels[key] ?? metric;
+  const markets = rows.map(row => ({
+    ...row, monthly_sales: row.units, avg_price: row.asp ?? row.avg_price,
+    indicator: basis, heat_score: row[key] ?? 0,
+  })).sort((a, b) => Number(b[key] != null) - Number(a[key] != null) || b.heat_score - a.heat_score);
+  const max = markets[0]?.heat_score;
+  const top = max > 0 && markets[1]?.heat_score !== max ? markets[0] : undefined;
+  for (const row of markets) row.progress = max > 0 ? Math.round(row.heat_score * 100 / max) : 0;
+  return { ...output, meta: output.meta?.replace(/\S+$/, metric),
+    source_detail: { ...output.source_detail, "查询指标": metric, "热度依据": basis },
+    data: { ...data, markets, metric, top_platform: top?.platform ?? null,
+      top_platform_label: top?.platform_label ?? "暂无领先平台",
+      proxy_note: `按${basis}排名。切换指标不消耗积分。` } };
+}
+
+function OutputBody({ onMetric, output, block, actions, stores, hasOfficialReviews }: {
+  onMetric: (value: Metric) => void;
   stores: BootstrapResponse["stores"]; hasOfficialReviews: boolean;
   output?: BlockOutput; block: PlaybookBlock; actions: ItemActions;
 }) {
@@ -598,6 +639,13 @@ function OutputBody({ output, block, actions, stores, hasOfficialReviews }: {
       {/* 1. 跨市场热度与搜索量 */}
       {cardType === "market_trend" && (
         <div className="space-y-3">
+          <div className="flex flex-wrap gap-1" role="group" aria-label="排名指标">
+            {metrics.map(m => <button key={m} type="button" disabled={actions.busy}
+              aria-pressed={data.metric === m} onClick={() => onMetric(m)}
+              className="rounded-md bg-[#F8F7F4] px-3 py-1 text-xs text-[#161614] aria-pressed:bg-[#0F5C43] aria-pressed:text-white">
+              {m}
+            </button>)}
+          </div>
           {typeof data.proxy_note === "string" && (
             <div className="text-xs px-3 py-2 rounded bg-[#F8F7F4] border border-[#E6E4DD] text-[#5C5B56]">
               {data.proxy_note}
@@ -614,17 +662,12 @@ function OutputBody({ output, block, actions, stores, hasOfficialReviews }: {
                 monthly_sales: number | null;
                 sample_sales: number | null;
                 gmv: number | null;
-                heat_score: number;
+                progress: number;
                 status: string;
               }>) || []
             ).map((m) => {
-              const allScores = ((data.markets as Array<{ heat_score: number }>) || []).map(
-                (x) => x.heat_score,
-              );
-              const maxScore = Math.max(1, ...allScores);
-              const leading = allScores.length > 1 && m.platform === data.top_platform &&
-                allScores.filter(score => score === m.heat_score).length === 1;
-              const pct = Math.max(0, Math.round((m.heat_score / maxScore) * 100));
+              const leading = m.platform === data.top_platform;
+              const pct = m.progress;
               return (
                 <div key={m.platform} className="space-y-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs tabular-nums">
@@ -1035,7 +1078,7 @@ function compactStages(blocks: PlaybookBlock[]) {
 function newPlan(boot: BootstrapResponse): Playbook {
   return ordered({
     ...boot.presets[0], id: crypto.randomUUID(), is_new: true, name: "新方案",
-    chat_history: [], last_outputs: {}, target: { keyword: "", platform: "all", metric: "销量" },
+    chat_history: [], last_outputs: {}, target: { keyword: "", platform: "all", metric: "月销量" },
   });
 }
 
@@ -1055,12 +1098,17 @@ const localOnly: RunPermissions = {
   allow_live_mcp: false, allow_browser_detail: false, allow_browser_reviews: false, allow_vision: false,
 };
 
-function needsSearch(block: PlaybookBlock) {
-  return block.type === "market_trend";
+function missingSearch(plan: Playbook) {
+  const kinds = new Set(plan.blocks.map(b => b.type));
+  const storeOnly = !kinds.has("market_trend") && (plan.target.store || (kinds.has("trend") && !kinds.has("fetch")));
+  return plan.blocks.filter(b => (["market_trend", "fetch"].includes(b.type) ||
+    (!storeOnly && ["product_list", "review"].includes(b.type))) &&
+    !plan.target.keyword?.trim() && !String(b.params?.keyword ?? "").trim());
 }
 
 function isWholeStore(plan: Playbook) {
-  return !plan.target.keyword?.trim() && !plan.target.sku?.trim() && !plan.blocks.some(needsSearch);
+  return !plan.target.keyword?.trim() && !plan.target.sku?.trim() && !missingSearch(plan).length &&
+    !plan.blocks.some(b => ["market_trend", "fetch", "product_list", "review"].includes(b.type) && String(b.params?.keyword ?? "").trim());
 }
 
 function highlight(node: HTMLElement | null) {
@@ -1444,7 +1492,6 @@ export function WorkbenchPage() {
   const [hint, setHint] = React.useState("");
   const [typing, setTyping] = React.useState<{ id: string; text: string }>();
   const confirmation = React.useRef<HTMLElement>(null);
-  const keywordInput = React.useRef<HTMLInputElement>(null);
   const liveConfirmation = React.useRef<HTMLDivElement>(null);
   const [customSaving, setCustomSaving] = React.useState(false);
   const [customError, setCustomError] = React.useState("");
@@ -1471,7 +1518,22 @@ export function WorkbenchPage() {
   const [composing, setComposing] = React.useState(false);
   const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
 
-  const [issue] = compositionIssues(playbook?.blocks ?? [], boot?.modules ?? boot?.registry ?? []);
+  const structural = compositionIssues(playbook?.blocks ?? [], boot?.modules ?? boot?.registry ?? []);
+  const [issue] = structural;
+  const missing = playbook ? missingSearch(playbook) : [];
+  const warning = missing.length ? missing.map(b => "「" + b.title + "」").join("、") + "缺少品类或商品关键词。" : "";
+  const summary = warning + structural.slice(0, 2).map(i => i.message).join("");
+  const signature = JSON.stringify([playbook?.id, summary, missing.map(b => b.id), structural.map(i => [i.block.id, i.code])]);
+  const [autoCheck, setAutoCheck] = React.useState("");
+  React.useEffect(() => {
+    setAutoCheck("");
+    if (!summary) return;
+    const timer = window.setTimeout(() => setAutoCheck(signature), 500);
+    return () => window.clearTimeout(timer);
+  }, [signature, summary]);
+  React.useLayoutEffect(() => {
+    if (autoCheck && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
+  }, [autoCheck]);
   const stages = Array.from(new Set(playbook?.blocks.map(b => b.stage) ?? []))
     .sort((a, b) => a - b);
   const nextStage = 1 + Math.max(0, ...(playbook?.blocks.map(b => b.stage) ?? []));
@@ -1620,7 +1682,7 @@ export function WorkbenchPage() {
     return () => window.removeEventListener("keydown", undo);
   });
 
-  function persistPlaybook(next: Playbook) {
+  function persistPlaybook(next: Playbook, ranked?: { id: string; output: BlockOutput }) {
     if (busy || !playbook) return;
     const plan = ordered(next);
     if (boot?.presets.some(p => p.id === plan.id)) plan.id = crypto.randomUUID();
@@ -1629,6 +1691,7 @@ export function WorkbenchPage() {
     else if (next.blocks !== playbook.blocks) {
       plan.last_outputs = retainedOutputs(playbook, next.blocks);
     }
+    if (ranked) plan.last_outputs = { ...plan.last_outputs, [ranked.id]: ranked.output };
     recordEdit(playbook, { ...next, id: plan.id });
     queueSave(plan);
   }
@@ -1740,10 +1803,12 @@ export function WorkbenchPage() {
   };
 
   function missingKeyword(plan: Playbook) {
-    if (plan.target.keyword?.trim() || plan.target.sku?.trim() ||
-        !plan.blocks.some(b => needsSearch(b) && !String(b.params?.keyword ?? "").trim())) return false;
-    setNotice("外部行情需要关键词。请输入品类或商品关键词，或移除外部行情模块后分析全店。");
-    highlight(keywordInput.current);
+    const [block] = missingSearch(plan);
+    if (!block) return false;
+    setCollapsed(prev => { const next = new Set(prev); next.delete(block.id); return next; });
+    setExpandedParams(prev => ({ ...prev, [block.id]: true }));
+    requestAnimationFrame(() => highlight(rail.current?.querySelector<HTMLInputElement>(
+      '[data-card="' + CSS.escape(block.id) + '"] input[data-keyword]') ?? null));
     return true;
   }
 
@@ -2134,14 +2199,20 @@ export function WorkbenchPage() {
 
   const handleUpdateBlockParam = (blockId: string, key: string, value: string | number | boolean) => {
     if (!playbook) return;
-    const nextBlocks = playbook.blocks.map((b) => {
-      if (b.id !== blockId) return b;
-      const params = { ...b.params, [key]: value };
-      if (b.type !== "custom" && (key === "keyword" || key === "platform" || key === "metric") &&
-          (!value || value === playbook.target[key])) delete params[key];
-      return { ...b, params };
-    });
-    persistPlaybook({ ...playbook, blocks: nextBlocks });
+    const block = playbook.blocks.find(b => b.id === blockId);
+    if (!block) return;
+    const params = { ...block.params, [key]: value };
+    let target = playbook.target;
+    if (block.type !== "custom" && key === "keyword" &&
+        (!target.keyword?.trim() || target.keyword === (block.params.keyword ?? target.keyword))) {
+      target = { ...target, keyword: String(value), sub_keywords: [], preferences: [], auto_enrich_top: 0 };
+    }
+    if (block.type === "market_insight" && key === "metric" && !value) delete params.metric;
+    const blocks = playbook.blocks.map(b => b === block ? { ...b, params } : b);
+    const output = playbook.last_outputs?.[blockId];
+    const ranked = block.type === "market_trend" && key === "metric" && output?.card_type === "market_trend"
+      ? { id: blockId, output: rankMarkets(output, normalizeMetric(value)) } : undefined;
+    persistPlaybook({ ...playbook, blocks, target }, ranked);
   };
 
   const handleRemoveBlock = (id: string) => {
@@ -2340,6 +2411,11 @@ export function WorkbenchPage() {
               </div>
             ))}
 
+            {summary && autoCheck === signature && (
+              <p key="autoCheck" role="status" className="text-[13.5px] leading-[1.65] text-[#161614]">
+                {summary}{warning ? "你可以直接在下方告诉我关键词，例如「就查桌面加湿器」。" : "你可以直接回复「帮我补齐」，我会调整方案。"}
+              </p>
+            )}
             {hint && <p role="status" className="text-[13px] leading-[1.65] text-[#5C5B56]">{hint}</p>}
             {(runningAll || steps.length > 0 || interrupted) && (
               <section className="rounded-lg border border-[#E6E4DD] bg-white p-3 text-[13px] leading-[1.65]">
@@ -2457,7 +2533,7 @@ export function WorkbenchPage() {
             </div>
           ) : <>
           <div>
-            {/* 方案标题与目标参数快速编辑 */}
+            {/* 方案标题与操作 */}
             <div className="pb-5 mb-5 border-b border-[#E6E4DD] flex flex-wrap items-end justify-between gap-4">
               <div className="space-y-2 min-w-0 flex-1">
                 <PlaybookTitle
@@ -2466,53 +2542,7 @@ export function WorkbenchPage() {
                   disabled={busy}
                   onRename={trimmed => persistPlaybook({ ...playbook, name: trimmed })}
                 />
-                <div className="flex flex-wrap items-center gap-2">
-                  <select
-                    value={playbook.target.platform || "all"}
-                    onChange={(e) =>
-                      persistPlaybook({
-                        ...playbook,
-                        target: { ...playbook.target, platform: e.target.value },
-                      })
-                    }
-                    className="text-xs px-2.5 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none cursor-pointer"
-                  >
-                    <option value="all">不限市场（全平台）</option>
-                    <option value="tmall">天猫</option>
-                    <option value="jd">京东</option>
-                    <option value="douyin">抖音</option>
-                    <option value="xiaohongshu">小红书</option>
-                  </select>
-                  <select
-                    value={playbook.target.metric || "搜索量"}
-                    onChange={(e) =>
-                      persistPlaybook({
-                        ...playbook,
-                        target: { ...playbook.target, metric: e.target.value },
-                      })
-                    }
-                    className="text-xs px-2.5 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none cursor-pointer"
-                  >
-                    <option value="搜索量">指标：搜索量（热度替代）</option>
-                    <option value="销量">指标：销量</option>
-                    <option value="价格">指标：价格</option>
-                    <option value="热度">指标：讨论热度</option>
-                  </select>
-                  <input
-                    ref={keywordInput}
-                    aria-label="品类或商品关键词"
-                    type="text"
-                    value={playbook.target.keyword || ""}
-                    onChange={(e) =>
-                      persistPlaybook({
-                        ...playbook,
-                        target: { ...playbook.target, keyword: e.target.value, sub_keywords: [], preferences: [], auto_enrich_top: 0 },
-                      })
-                    }
-                    placeholder={playbook.blocks.some(needsSearch) ? "输入品类或商品关键词" : "留空分析全店商品"}
-                    className="text-xs px-3 py-1.5 rounded-md bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] w-48 max-w-full outline-none focus:border-[#161614]"
-                  />
-                </div>
+                {playbook.target.store && <span className="text-xs text-[#161614]">{playbook.target.store}</span>}
               </div>
 
               <div className="flex flex-wrap items-center gap-2 relative">
@@ -2641,6 +2671,7 @@ export function WorkbenchPage() {
             {!!playbook.target.preferences?.length && <p className="mb-3 text-xs text-[#5C5B56]">
               分析重点　{playbook.target.preferences.join("、")}
             </p>}
+            {!issue && warning && <p role="status" className="mb-4 text-sm text-[#B83B2A]">{warning}</p>}
             {issue && (
               <div role="status" className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-l-2 border-[#B83B2A] bg-[#F8F6F1] px-4 py-2 text-sm leading-6">
                 <span>{issue.message}</span>
@@ -2696,11 +2727,25 @@ export function WorkbenchPage() {
                             className="ml-10 rounded-lg border border-dashed border-[#0F5C43] bg-[#EBF4F0]" />
                         );
                         const idx = playbook.blocks.indexOf(blk);
-                        const fields = blk.type === "market_trend"
-                          ? { keyword: "", platform: "", metric: "", ...blk.params }
-                          : blk.type === "product_list" ? { keyword: "", platform: "", ...blk.params }
-                          : blk.type === "review" ? { xhs_include_details: false, ...blk.params } : blk.params;
-                        const out = outputs[blk.id];
+                        const defaults = boot.registry.find(m => m.type === blk.type)?.default_params ?? {};
+                        const params = blk.params ?? {};
+                        const keyword = params.keyword ?? playbook.target.keyword ?? "";
+                        const platform = params.platform || playbook.target.platform || "all";
+                        const metric = normalizeMetric(params.metric || playbook.target.metric);
+                        const values = { ...defaults, ...params };
+                        const fields = {
+                          market_trend: { keyword, platform, metric, days: values.days },
+                          product_list: { keyword, platform, limit: values.limit },
+                          fetch: { keyword, platform, days: values.days, limit: values.limit },
+                          review: { keyword, platform, limit: values.limit, xhs_include_details: values.xhs_include_details },
+                          market_insight: { focus: values.focus, metric: params.metric ? normalizeMetric(params.metric) : "" },
+                          compare: { keyword, top_k: values.top_k },
+                          trend: { days: values.days, store: params.store ?? playbook.target.store, sku: params.sku ?? playbook.target.sku },
+                          product_design: { price_tier: values.price_tier, style_note: values.style_note },
+                          advice: {}, watch_monitor: { limit: values.limit }, custom: params,
+                        }[blk.type] ?? {};
+                        const raw = outputs[blk.id];
+                        const out = raw?.card_type === "market_trend" ? rankMarkets(raw, metric) : raw;
                         const num = String(idx + 1).padStart(2, "0");
                         const isLast = idx === playbook.blocks.length - 1;
                         const isRunning = out?.status === "running";
@@ -2857,11 +2902,11 @@ export function WorkbenchPage() {
                                     ) : (
                                       <label key={k} className="space-y-1 block">
                                         <span className="text-[#5C5B56] block">
-                                          {blk.param_labels?.[k] || boot.custom_modules.find(mod => mod.id === blk.custom_module_id)
+                                          {blk.type !== "custom" ? PARAM_LABELS[k] : blk.param_labels?.[k] || boot.custom_modules.find(mod => mod.id === blk.custom_module_id)
                                             ?.params_schema.find(param => param.key === k)?.label ||
                                             PARAM_LABELS[k] || "自定义参数"}
                                         </span>
-                                        {k === "platform" ? (
+                                        {k === "platform" && blk.type !== "custom" ? (
                                           <select
                                             value={String(v)}
                                             onChange={(e) =>
@@ -2869,9 +2914,8 @@ export function WorkbenchPage() {
                                             }
                                             className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none"
                                           >
-                                            <option value="">跟随方案平台</option>
                                             <option value="all">不限市场（全平台）</option>
-                                            <option value="auto">自动锁定最高热平台</option>
+                                            {blk.type === "product_list" && <option value="auto">自动锁定最高热平台</option>}
                                             <option value="tmall">天猫</option>
                                             <option value="jd">京东</option>
                                             <option value="douyin">抖音</option>
@@ -2885,16 +2929,13 @@ export function WorkbenchPage() {
                                             }
                                             className="w-full px-2.5 py-1.5 rounded bg-[#FFFFFF] border border-[#E6E4DD] text-[#161614] outline-none"
                                           >
-                                            <option value="">跟随方案指标</option>
-                                            <option value="搜索量">搜索量（热度替代）</option>
-                                            <option value="销量">销量</option>
-                                            <option value="价格">价格</option>
-                                            <option value="热度">讨论热度</option>
+                                            {blk.type === "market_insight" && <option value="">跟随上游指标</option>}
+                                            {metrics.map(m => <option key={m}>{m}</option>)}
                                           </select>
                                         ) : (
                                           <input
                                             type={typeof v === "number" ? "number" : "text"}
-                                            placeholder={k === "keyword" ? playbook.target.keyword : undefined}
+                                            data-keyword={k === "keyword" ? true : undefined}
                                             value={String(v ?? "")}
                                             onChange={(e) =>
                                               handleUpdateBlockParam(
@@ -2931,7 +2972,7 @@ export function WorkbenchPage() {
                                     </button>
                                   </div>
                                 </div>
-                              ) : <OutputBody stores={boot.stores ?? []} hasOfficialReviews={hasOfficialReviews} key={playbook.id} output={out} block={blk}
+                              ) : <OutputBody onMetric={m => handleUpdateBlockParam(blk.id, "metric", m)} stores={boot.stores ?? []} hasOfficialReviews={hasOfficialReviews} key={playbook.id} output={out} block={blk}
                                 actions={{ busy, setBusy: setItemBusy, target: playbook.target, watches: boot.watches ?? [],
                                   openTasks: () => setDrawer("经营任务"),
                                   rememberWatch: row => setBoot(prev => prev && { ...prev, watches: [row, ...(prev.watches ?? [])] }),

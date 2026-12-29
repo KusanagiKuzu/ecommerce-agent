@@ -1,6 +1,6 @@
 # AURA 团队文档导航
 
-**当前交接**　[第 26 轮 · 混合检索与知识库隔离](handoff/2026-12-29/26-hybrid-rag.md)
+**当前交接**　[第 27 轮 · 工作台对话和方案接入知识库](handoff/2026-12-29/27-workbench-compose.md)
 
 [主持人匿名状态监控](verification/2026-12-25/jd-monitoring.md)
 

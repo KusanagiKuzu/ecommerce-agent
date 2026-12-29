@@ -227,6 +227,8 @@ def post_compose(
         chat_mode=payload.chat_mode,
         custom_modules=svc.list_custom_modules(db, user.username),
         db=db,
+        rag_engine=getattr(request.app.state, "rag_engine", None),
+        owner_id=user.username,
     )
 
 

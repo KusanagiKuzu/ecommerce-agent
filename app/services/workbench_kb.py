@@ -65,6 +65,9 @@ def sync_builtin_knowledge(engine, db):
             engine.index_document(db, row, chunks, replace=replacing)
 
 
+_BEGINNER = re.compile(r"怎么用|咋用|不会用|新手|啥是方案|什么是方案|怎么生成方案|对话模式|方案模式")
+
+
 def route_knowledge_namespaces(message: str, chat_mode: str) -> list[str]:
     text = re.sub(r"[\W_]+", "", message.lower())
     if not text or re.fullmatch(
@@ -72,6 +75,8 @@ def route_knowledge_namespaces(message: str, chat_mode: str) -> list[str]:
         text,
     ):
         return []
+    if _BEGINNER.search(text):
+        return ["system"]
     if chat_mode == "plan":
         return ["system", "domain", "user"]
     planning = re.search(r"模块|编排|规划|计划|方案|工作台", text)
@@ -103,6 +108,9 @@ def retrieve_workbench_knowledge(engine, db, message: str, *, chat_mode: str,
                "market_insight": "市场解析与评价", "product_design": "新品设计与开发方案",
                "market_trend": "跨市场热度与搜索量", "product_list": "热销商品列表分析"}
     query = re.sub(r"[a-zA-Z_]+", lambda m: aliases.get(m[0].lower(), m[0]), message)
+    # 口语短句在纯关键词检索下可能与章节没有重合字词。
+    if scopes == ["system"] and _BEGINNER.search(message):
+        query += " 什么是方案，对话模式和方案模式的区别" if "方案" in message or "模式" in message else " 新手怎么快速上手工作台"
     hits = engine.search(query, db=db, namespaces=tuple(scopes), owner_id=owner_id, top_k=top_k)
     labels = {"system": "使用说明", "domain": "经营方法", "user": "你的资料"}
     parts = []

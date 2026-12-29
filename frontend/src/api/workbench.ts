@@ -406,7 +406,7 @@ export const workbenchApi = {
   deleteMcp: settingsApi.deleteMcp,
   testMcp: settingsApi.testMcp,
   clarify: (playbook: Playbook) =>
-    apiFetch<{ questions: Clarification[] }>("/api/workbench/clarify", {
+    apiFetch<{ questions: Clarification[]; recommended_keyword?: string; stripped_model?: boolean }>("/api/workbench/clarify", {
       method: "POST", body: JSON.stringify({ playbook }),
     }),
 

@@ -419,6 +419,21 @@ class WorkbenchPhase2Tests(unittest.TestCase):
         self.assertIn("响应超时", res["reply"])
         self.assertNotIn("搜索量", res["reply"])
 
+    def test_clarify_strips_internal_sku_model_suffix_for_external_search(self) -> None:
+        from app.services.workbench import clarify
+
+        plan = {
+            "is_new": True,
+            "name": "连衣裙竞品价格监控",
+            "target": {"keyword": "法式印花修身连衣裙-1078", "platform": "all", "metric": "月销量"},
+            "chat_history": [{"role": "user", "text": "帮我盯这款连衣裙的竞品价格和销量"}],
+        }
+        res = clarify(None, plan)
+        self.assertTrue(res["stripped_model"])
+        self.assertEqual(res["recommended_keyword"], "法式印花修身连衣裙")
+        self.assertNotIn("1078", res["recommended_keyword"])
+        self.assertTrue(res["questions"])
+
 
 if __name__ == "__main__":
     unittest.main()

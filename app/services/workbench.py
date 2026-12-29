@@ -1514,45 +1514,71 @@ def clarify(llm, plan):
     from .workbench_prompts import build_clarify_system_prompt
 
     if plan.get("is_new") is not True:
-        return {"questions": []}
+        return {"questions": [], "recommended_keyword": "", "stripped_model": False}
     target = plan.get("target") or {}
     keyword = str(target.get("keyword") or target.get("sku") or "").strip()
     if not keyword:
-        return {"questions": []}
+        return {"questions": [], "recommended_keyword": "", "stripped_model": False}
     core = _strip_model_suffix(keyword)
+    stripped_model = core != keyword
+    recommended = core
     terms = (["新中式马甲", "改良旗袍", "新中式丝绒套装"] if "新中式女装" in keyword
              else [core + " 平价款", core + " 高端款"])
     focus = ["价格带与销量", "款式与工艺", "消费者偏好"]
+    recent_user = ""
+    for item in reversed(plan.get("chat_history") or []):
+        if isinstance(item, dict) and item.get("role") == "user":
+            txt = str(item.get("text") or item.get("content") or "").strip()
+            if txt:
+                recent_user = txt[:240]
+                break
     if getattr(llm, "api_key", None):
         try:
             raw = llm.generate(
                 build_clarify_system_prompt(),
-                json.dumps({"关键词": keyword, "指标": target.get("metric")}, ensure_ascii=False),
+                json.dumps(
+                    {
+                        "关键词": keyword,
+                        "指标": target.get("metric"),
+                        "方案名称": str(plan.get("name") or "")[:80],
+                        "用户近期诉求": recent_user,
+                    },
+                    ensure_ascii=False,
+                ),
                 structured=True,
             )
             parsed = _extract_json_object(raw) or {}
+            rec = str(parsed.get("recommended_keyword") or "").strip()
+            if rec and len(rec) <= 40:
+                cleaned_rec = _strip_model_suffix(rec)
+                if cleaned_rec:
+                    recommended = cleaned_rec
             choices = _terms(parsed.get("focus"), "")
             if len(choices) >= 2:
                 focus = choices
             if isinstance(parsed.get("sub_keywords"), list):
-                terms = _terms([_strip_model_suffix(s) for s in _terms(parsed["sub_keywords"], keyword)], keyword)
+                terms = _terms([_strip_model_suffix(s) for s in _terms(parsed["sub_keywords"], recommended)], recommended)
         except Exception:
             logger.info("追问生成失败，使用默认选项")
-    options = [{"label": f"只查主词「{keyword}」，节省额度", "sub_keywords": []}]
+    options = [{"label": f"只查主词「{recommended}」，节省额度", "sub_keywords": []}]
     if len(terms) >= 2:
         options.append({"label": f"加查{'、'.join(terms)}，联网时每个平台每次多查 {len(terms)} 次",
                         "sub_keywords": terms})
     else:
         options.append({"label": "加查平价款和高端款，联网时每个平台每次多查 2 次",
                         "sub_keywords": [core + " 平价款", core + " 高端款"]})
-    return {"questions": [
-        {"title": "怎样选择关键词范围和采集额度？", "options": options},
-        {"title": "你想重点分析什么？", "options": [{"label": v} for v in focus]},
-        {"title": "单品详情与识图", "options": [
-            {"label": "仅看热销商品列表（省额度、速度快）", "auto_enrich_top": 0},
-            {"label": "查询商品详情并识图（最多 10 款，按授权范围消耗额度）", "auto_enrich_top": MAX_AUTO_ENRICH},
-        ]},
-    ]}
+    return {
+        "recommended_keyword": recommended,
+        "stripped_model": stripped_model or recommended != keyword,
+        "questions": [
+            {"title": "怎样选择关键词范围和采集额度？", "options": options},
+            {"title": "你想重点分析什么？", "options": [{"label": v} for v in focus]},
+            {"title": "单品详情与识图", "options": [
+                {"label": "仅看热销商品列表（省额度、速度快）", "auto_enrich_top": 0},
+                {"label": "查询商品详情并识图（最多 10 款，按授权范围消耗额度）", "auto_enrich_top": MAX_AUTO_ENRICH},
+            ]},
+        ],
+    }
 
 
 VISION_FIELDS = {

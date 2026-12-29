@@ -1,4 +1,5 @@
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
+import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
 import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
 import * as React from "react";
 import { motion } from "motion/react";
@@ -1060,6 +1061,10 @@ function isWholeStore(plan: Playbook) {
     !plan.blocks.some(b => ["market_trend", "fetch", "product_list", "review"].includes(b.type) && String(b.params?.keyword ?? "").trim());
 }
 
+function hasExternalBlocks(plan: Playbook) {
+  return plan.blocks.some(b => ["market_trend", "fetch", "product_list"].includes(b.type));
+}
+
 function highlight(node: HTMLElement | null) {
   if (!node) return;
   node.scrollIntoView({ block: "center" });
@@ -1101,16 +1106,7 @@ interface PlanRun {
 
 const idleRun: PlanRun = { running: false, steps: [], expanded: false, interrupted: false, progress: {} };
 
-interface Confirmation {
-  custom: string[];
-  draft: string;
-  warning?: string;
-  terms: string[];
-  selected: string[];
-  focuses: string[];
-  focus: string;
-  permissions: RunPermissions;
-}
+type Confirmation = PlanGateState;
 
 const toolTabs = ["监控清单", "经营任务", "文案历史"] as const;
 type ToolTab = typeof toolTabs[number];
@@ -1821,21 +1817,27 @@ function WorkbenchContent() {
   }
 
   async function prepareGate(plan: Playbook) {
-    if (missingKeyword(plan) || isWholeStore(plan)) return;
+    if (missingKeyword(plan) || isWholeStore(plan) || !hasExternalBlocks(plan)) return;
     setSaving(true);
-    setHint("正在为你生成细分词与权限确认项……");
+    setHint("正在为你整理检索主词与采集权限……");
     setNotice("");
     try {
-      const { questions } = await workbenchApi.clarify(plan);
+      const { questions, recommended_keyword, stripped_model } = await workbenchApi.clarify(plan);
       const terms = [...new Set(questions.flatMap(q => q.options.flatMap(o => o.sub_keywords ?? [])))];
       const focuses = questions[1]?.options.map(o => o.label) ?? [];
       const online = Boolean(boot?.mcp_connected);
-      setNotice("请在确认卡片中核对并保存采集权限。");
-      setGate({ terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "",
+      const rawKw = (plan.target.keyword || plan.target.sku || "").trim();
+      const searchKeyword = (recommended_keyword || rawKw).trim();
+      setNotice("请在右侧顶部确认卡片中核对检索词与采集权限。");
+      setGate({
+        terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "",
         permissions: { ...localOnly, allow_live_mcp: online },
+        searchKeyword,
+        originalKeyword: rawKw,
+        strippedModel: Boolean(stripped_model && searchKeyword && searchKeyword !== rawKw),
       });
     } catch {
-      setNotice("暂时无法获取细分词，请点击运行方案重试");
+      setNotice("暂时无法获取检索建议，请点击运行方案重试");
     } finally {
       setHint("");
       setSaving(false);
@@ -1851,7 +1853,7 @@ function WorkbenchContent() {
     }
     if (!playbook || (busy && !editingSettings)) return;
     if (missingKeyword(playbook)) return;
-    if (isWholeStore(playbook)) {
+    if (isWholeStore(playbook) || !hasExternalBlocks(playbook)) {
       const plan = { ...playbook, is_new: false, permissions: localOnly };
       return executePlan(plan, localOnly, retry ? [retry] : plan.blocks, concept, retry?.id);
     }
@@ -1892,32 +1894,53 @@ function WorkbenchContent() {
   }
 
   function configuredTarget(playbook: Playbook, gate: Confirmation, permissions: RunPermissions) {
-    return { ...playbook.target,
+    const nextKw = gate.searchKeyword.trim() || playbook.target.keyword || "";
+    return {
+      ...playbook.target,
+      keyword: nextKw,
       sub_keywords: gate.selected,
       preferences: editingSettings ? playbook.target.preferences : gate.focus ? [gate.focus] : [],
       auto_enrich_top: permissions.allow_vision ? 2 : 0,
     };
   }
 
+  function syncedExternalBlocks(plan: Playbook, gate: Confirmation) {
+    const nextKw = gate.searchKeyword.trim();
+    const prevKw = (gate.originalKeyword || plan.target.keyword || "").trim();
+    if (!nextKw || nextKw === prevKw) return plan.blocks;
+    return plan.blocks.map(b => {
+      if (!["market_trend", "product_list", "fetch"].includes(b.type)) return b;
+      const cur = String(b.params?.keyword ?? "").trim();
+      if (!cur || cur === prevKw) return { ...b, params: { ...b.params, keyword: nextKw } };
+      return b;
+    });
+  }
+
   function updateGate(next: Confirmation) {
     setGate(next);
     if (!editingSettings || !playbook || !gate) return;
-    if (next.selected === gate.selected && next.permissions === gate.permissions) return;
+    if (next.selected === gate.selected && next.permissions === gate.permissions && next.searchKeyword === gate.searchKeyword) return;
     const permissions = next.permissions;
     setLive(permissions.allow_live_mcp);
-    queueSave({ ...playbook, permissions, target: configuredTarget(playbook, next, permissions) });
+    queueSave({
+      ...playbook,
+      permissions,
+      blocks: syncedExternalBlocks(playbook, next),
+      target: configuredTarget(playbook, next, permissions),
+    });
   }
 
   async function confirmRun(local: boolean) {
     if (!gate || !playbook || saving) return;
     const permissions = local ? localOnly : gate.permissions;
     const target = configuredTarget(playbook, gate, permissions);
+    const blocks = syncedExternalBlocks(playbook, gate);
     const name = playbook.name === "新方案" ? (target.keyword?.trim() || target.sku || "商品") + "选品方案" : playbook.name;
     setSaving(true);
     try {
       await saves.current;
       const saved = await workbenchApi.savePlaybook({
-        ...playbook, name, target, is_new: false,
+        ...playbook, name, target, blocks, is_new: false,
         permissions,
       });
       recordEdit(playbook, saved);
@@ -2324,103 +2347,23 @@ function WorkbenchContent() {
   const estimatePlatform = markets.size > 1 ? "all" : [...markets][0] || playbook.target.platform;
   const canCollect = boot.mcp_connected;
   const paid = playbook.permissions?.allow_paid_detail || playbook.permissions?.allow_paid_reviews;
-  const panelTitle = editingSettings ? "方案设置" : "新方案确认与权限设置";
-  const panel = gate && <section ref={confirmation} tabIndex={-1} aria-label={panelTitle}
-    className="@container space-y-4 rounded-xl border border-[#E6E4DD] bg-[#FFFFFF] p-5 text-[13px] leading-[1.65]">
-    <header className="flex flex-wrap items-center gap-2 border-b border-[#E6E4DD] pb-3">
-      <h2 className="mr-auto text-sm font-semibold">{panelTitle}</h2>
-      {editingSettings && <>
-        <p role="status" className="text-xs text-[#5C5B56]">
-          {writing === playbook.id ? "正在保存……" : unsaved.some(p => p.id === playbook.id) ? <>保存失败
-            <button type="button" className="ml-2 underline" onClick={() => retrySave(playbook.id)}>重试保存</button>
-          </> : "修改后自动保存，下次运行生效"}
-        </p>
-        <button type="button" aria-label="关闭方案设置" onClick={() => setGate(undefined)}
-          className="rounded-md p-1.5 text-[#5C5B56] hover:bg-[#F8F7F4]"><X className="size-4" /></button>
-      </>}
-    </header>
-    <div className="grid grid-cols-1 gap-5 xl:@xl:grid-cols-2">
-      <fieldset disabled={saving} className="min-w-0 space-y-2">
-        <legend className="mb-2 font-semibold">细分词与分析范围</legend>
-        <p className="text-xs leading-[1.65] text-[#5C5B56]">未选细分词时只查主词「{playbook.target.keyword || playbook.target.sku}」。联网时会额外消耗采集额度。</p>
-        {[...gate.terms, ...gate.custom].map(term => (
-          <div key={term} className="flex items-center gap-2 rounded-md border border-[#E6E4DD] bg-[#F8F7F4] px-2.5 py-1.5">
-            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
-              <input type="checkbox" className="accent-[#0F5C43]" checked={gate.selected.includes(term)}
-                disabled={gate.selected.length >= 3 && !gate.selected.includes(term)}
-                onChange={e => updateGate({ ...gate, warning: undefined, selected: e.target.checked
-                  ? [...gate.selected, term] : gate.selected.filter(t => t !== term) })} />
-              <span className="min-w-0 break-words">{term}</span>
-            </label>
-            {gate.custom.includes(term) && (
-              <button type="button" aria-label={"删除细分词" + term}
-                className="shrink-0 text-xs text-[#5C5B56] hover:text-[#B83B2A]"
-                onClick={() => updateGate({ ...gate, warning: undefined,
-                  custom: gate.custom.filter(t => t !== term), selected: gate.selected.filter(t => t !== term) })}>
-                删除
-              </button>
-            )}
-          </div>
-        ))}
-        <div className="flex items-center gap-2 pt-2">
-          <input aria-label="自定义细分词" placeholder="输入细分词，多个词用逗号分隔"
-            className="min-w-0 flex-1 rounded-md border border-[#E6E4DD] px-2 py-1.5 focus:border-[#D5D2C9]"
-            value={gate.draft} onChange={e => updateGate({ ...gate, draft: e.target.value, warning: undefined })}
-            onKeyDown={e => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                addKeywords();
-              }
-            }} />
-          <button type="button" disabled={!gate.draft.trim()} onClick={addKeywords}
-            className="rounded-md border border-[#D5D2C9] px-3 py-1.5 disabled:opacity-50">添加</button>
-        </div>
-        <p className="text-xs leading-[1.65] text-[#5C5B56]">最多选 3 个细分词，每个词最多 40 字</p>
-        {gate.warning && <p role="alert" className="text-xs text-[#B83B2A]">{gate.warning}</p>}
-        {gate.focuses.length > 0 && <label className="flex flex-wrap items-center justify-between gap-2 pt-2">分析重点
-          <select value={gate.focus} className="min-w-0 max-w-full rounded-md border border-[#E6E4DD] px-2 py-1.5"
-            onChange={e => updateGate({ ...gate, focus: e.target.value })}>
-            {gate.focuses.map(f => <option key={f}>{f}</option>)}
-          </select>
-        </label>}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-          核心单品数
-          <div className="inline-flex rounded-md border border-[#E6E4DD] bg-[#F8F7F4] p-0.5">
-            {([1, 2] as const).map(n => (
-              <button type="button" key={n} aria-pressed={(gate.permissions.paid_item_limit ?? 2) === n}
-                onClick={() => updateGate({ ...gate, permissions: { ...gate.permissions, paid_item_limit: n } })}
-                className="rounded px-3 py-1 aria-pressed:bg-[#161614] aria-pressed:text-white">
-                {n} 款
-              </button>
-            ))}
-          </div>
-        </div>
-      </fieldset>
-      <fieldset disabled={saving} className="min-w-0 space-y-2">
-        <legend className="mb-2 font-semibold">权限确认清单</legend>
-        {(Object.keys(permissionLabels) as PermissionKey[]).map(key => (
-          <label key={key} className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-[#E6E4DD] bg-[#F8F7F4]/50 px-3 py-2.5 hover:bg-[#F8F7F4]">
-            <input type="checkbox" className="mt-1 accent-[#0F5C43]" checked={gate.permissions[key] ?? false}
-              onChange={e => updateGate({ ...gate, permissions: { ...gate.permissions, [key]: e.target.checked } })} />
-            <span className="min-w-0">
-              <span className="font-medium">{permissionLabels[key].title}</span>
-              <span className="mt-0.5 block text-xs leading-relaxed text-[#5C5B56]">{permissionLabels[key].note}</span>
-            </span>
-          </label>
-        ))}
-        <p className="text-xs leading-relaxed text-[#5C5B56]">
-          {(gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews) && costEstimate(estimatePlatform, gate.permissions)}
-          复用本地缓存不扣积分。官方详情和评论权限随方案保存，重跑时可能再次扣费。列表检索和识图另计。
-        </p>
-      </fieldset>
-    </div>
-    {!editingSettings && <div className="flex flex-wrap items-center gap-3 border-t border-[#E6E4DD] pt-4">
-      <button disabled={saving} onClick={() => confirmRun(false)}
-        className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存……" : "确认权限并保存"}</button>
-      <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据（保存）</button>
-      <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
-    </div>}
-  </section>;
+  const panel = gate && (
+    <PlanConfirmBar
+      panelRef={confirmation}
+      playbook={playbook}
+      gate={gate}
+      editingSettings={editingSettings}
+      saving={saving}
+      writing={writing === playbook.id}
+      unsaved={unsaved.some(p => p.id === playbook.id)}
+      estimateText={costEstimate(estimatePlatform, gate.permissions)}
+      onUpdate={updateGate}
+      onAddKeywords={addKeywords}
+      onConfirm={confirmRun}
+      onClose={() => { setGate(undefined); setNotice(""); }}
+      onRetrySave={() => retrySave(playbook.id)}
+    />
+  );
   const customPlans = boot.saved_playbooks;
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden bg-[#F8F7F4] text-[#161614] flex flex-col">
@@ -2547,8 +2490,7 @@ function WorkbenchContent() {
                 </ol>}
               </section>
             )}
-            {!editingSettings && panel}
-            {!viewingInstance && pendingLiveConfirm && !isWholeStore(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
+            {!viewingInstance && pendingLiveConfirm && !isWholeStore(playbook) && hasExternalBlocks(playbook) && !runningAll && !Object.keys(outputs).length && !playbook.is_new && (
               <div ref={liveConfirmation} tabIndex={-1} className="rounded-lg px-4 py-3.5 bg-[#FFFFFF] border border-[#E6E4DD] space-y-3">
                 <div>
                   <div className="text-[13px] font-medium text-[#161614]">
@@ -2767,14 +2709,20 @@ function WorkbenchContent() {
                   外部行情联网抓取
                 </label>
                 {!canCollect && !isWholeStore(playbook) && <span className="text-xs text-[#5C5B56]">请先配置外部行情源</span>}
-                {!playbook.is_new && !isWholeStore(playbook) && (
+                {!playbook.is_new && !isWholeStore(playbook) && hasExternalBlocks(playbook) && (
                   <button type="button" aria-expanded={editingSettings} disabled={busy && !editingSettings}
                     className="rounded-md border border-[#D5D2C9] px-3 py-2 text-xs hover:bg-[#F2F0EB] disabled:opacity-50"
                     onClick={() => {
                       if (editingSettings) return setGate(undefined);
                       const selected = playbook.target.sub_keywords ?? [];
-                      setGate({ terms: [], custom: selected, selected, draft: "", focus: "", focuses: [],
-                        permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false } });
+                      const kw = (playbook.target.keyword || playbook.target.sku || "").trim();
+                      setGate({
+                        terms: [], custom: selected, selected, draft: "", focus: "", focuses: [],
+                        permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false },
+                        searchKeyword: kw,
+                        originalKeyword: kw,
+                        strippedModel: false,
+                      });
                     }}>方案设置</button>
                 )}
                 {runningAll ? (
@@ -2793,7 +2741,7 @@ function WorkbenchContent() {
             </div>
 
             {historyError && <p role="status" className="mb-3 text-xs text-[#B83B2A]">{historyError}</p>}
-            {editingSettings && <div className="mb-3">{panel}</div>}
+            {panel && <div className="mb-4">{panel}</div>}
             {!editingSettings && (paid || (playbook.permissions?.allow_vision && Boolean(playbook.target.auto_enrich_top))) && <p className="mb-3 text-xs text-[#5C5B56]">
               {paid && playbook.permissions ? "已开启官方查询，" + costEstimate(estimatePlatform, playbook.permissions)
                 : "按已确认权限处理最多 " + playbook.target.auto_enrich_top + " 款商品，识图可能消耗额度"}

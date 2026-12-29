@@ -1,36 +1,31 @@
-from app.agents.agent_status_agent import AGENT_REGISTRY, AgentStatusAgent
-from app.agents.chat_graph import ChatGraph
-from app.agents.graph import OperationsAgent, build_ops_graph
-from app.agents.llm import (
-    DeepSeekLLMClient,
-    LLMClient,
-    MissingLLMClient,
-    ModelError,
-    StaticLLMClient,
-    build_llm_client,
-)
-from app.agents.orchestrator_graph import OrchestratorGraph, classify_intent, extract_entities
-from app.agents.product_listing_agent import ProductListingAgent
-from app.agents.product_research_agent import ProductResearchAgent
-from app.agents.tools import ChatTools, create_chat_tools
+from importlib import import_module
 
-__all__ = [
-    "AGENT_REGISTRY",
-    "AgentStatusAgent",
-    "ChatGraph",
-    "ChatTools",
-    "DeepSeekLLMClient",
-    "LLMClient",
-    "MissingLLMClient",
-    "ModelError",
-    "OperationsAgent",
-    "OrchestratorGraph",
-    "ProductListingAgent",
-    "ProductResearchAgent",
-    "StaticLLMClient",
-    "build_llm_client",
-    "build_ops_graph",
-    "classify_intent",
-    "create_chat_tools",
-    "extract_entities",
-]
+_EXPORTS = {
+    "AGENT_REGISTRY": "agent_status_agent",
+    "AgentStatusAgent": "agent_status_agent",
+    "ChatGraph": "chat_graph",
+    "ChatTools": "tools",
+    "DeepSeekLLMClient": "llm",
+    "LLMClient": "llm",
+    "MissingLLMClient": "llm",
+    "ModelError": "llm",
+    "OperationsAgent": "graph",
+    "OrchestratorGraph": "orchestrator_graph",
+    "ProductListingAgent": "product_listing_agent",
+    "ProductResearchAgent": "product_research_agent",
+    "StaticLLMClient": "llm",
+    "build_llm_client": "llm",
+    "build_ops_graph": "graph",
+    "classify_intent": "orchestrator_graph",
+    "create_chat_tools": "tools",
+    "extract_entities": "orchestrator_graph",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    if name not in _EXPORTS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{_EXPORTS[name]}", __name__), name)
+    globals()[name] = value
+    return value

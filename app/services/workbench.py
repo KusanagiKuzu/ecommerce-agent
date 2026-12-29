@@ -24,9 +24,13 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakKeyDictionary, ref
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import JSON, Boolean, Column, DateTime, MetaData, String, Table, Text, delete, func, select
 from sqlalchemy.orm import Session
 
+from app.auth.schemas import UserInfo
+from app.db.session import dialect_insert
+from app.routes.investigations import allowed_stores
 from app.db.models import (
     WorkbenchItemCache,
     McpConnection,
@@ -476,25 +480,14 @@ def save_playbook(db: Session, owner: str, playbook_id: str, payload: dict[str, 
     clean["id"] = playbook_id
     playbook_id = _storage_id(owner, playbook_id)
     clean["name"] = str(clean.get("name") or "自定义方案")[:120]
-    now = utc_now()
-    exists = db.execute(
-        select(workbench_playbooks.c.id).where(
-            workbench_playbooks.c.id == playbook_id,
-            workbench_playbooks.c.owner == owner,
-        )
-    ).scalar_one_or_none()
-    if exists:
-        db.execute(
-            workbench_playbooks.update()
-            .where(workbench_playbooks.c.id == playbook_id, workbench_playbooks.c.owner == owner)
-            .values(name=clean["name"], payload=clean, updated_at=now)
-        )
-    else:
-        db.execute(
-            workbench_playbooks.insert().values(
-                id=playbook_id, owner=owner, name=clean["name"], payload=clean, updated_at=now
-            )
-        )
+    values = dict(name=clean["name"], payload=clean, updated_at=utc_now())
+    stmt = dialect_insert(db, workbench_playbooks).values(id=playbook_id, owner=owner, **values)
+    result = db.execute(stmt.on_conflict_do_update(
+        index_elements=[workbench_playbooks.c.id], set_=values, where=workbench_playbooks.c.owner == owner,
+    ))
+    if result.rowcount == 0:
+        db.rollback()
+        raise HTTPException(409, "方案编号已被占用")
     db.commit()
     return clean
 
@@ -685,16 +678,19 @@ def delete_custom_module(db: Session, owner: str, module_id: str) -> bool:
 # ==================== 工作台初始化与 AI 编排 ====================
 
 
-def list_stores(db: Session) -> list[dict[str, Any]]:
-    platforms: dict[str, list[str]] = {}
-    for store, platform in db.execute(
-        select(StoreDaily.store, StoreDaily.platform).distinct().order_by(StoreDaily.store, StoreDaily.platform)
-    ):
-        if platform:
-            platforms.setdefault(store, []).append(platform)
+def list_stores(db: Session, user: UserInfo) -> list[dict[str, Any]]:
+    sources = select(StoreDaily.store, StoreDaily.platform).distinct().order_by(StoreDaily.store, StoreDaily.platform)
     totals = select(
         StoreDaily.store, func.count(StoreDaily.sku.distinct()), func.count(), func.max(StoreDaily.day),
     ).group_by(StoreDaily.store).order_by(StoreDaily.store)
+    if user.role != "admin":
+        scope = StoreDaily.store.in_(allowed_stores(db, user).keys())
+        sources = sources.where(scope)
+        totals = totals.where(scope)
+    platforms: dict[str, list[str]] = {}
+    for store, platform in db.execute(sources):
+        if platform:
+            platforms.setdefault(store, []).append(platform)
     return [
         {"store": store, "platforms": platforms.get(store, []), "product_count": products,
          "row_count": rows, "latest_day": latest.isoformat()}
@@ -702,7 +698,9 @@ def list_stores(db: Session) -> list[dict[str, Any]]:
     ]
 
 
-def delete_store(db: Session, store_name: str) -> dict[str, Any]:
+def delete_store(db: Session, store_name: str, user: UserInfo) -> dict[str, Any]:
+    if user.role != "admin" and store_name not in allowed_stores(db, user):
+        raise HTTPException(403, "无权删除该店铺")
     result = db.execute(delete(StoreDaily).where(StoreDaily.store == store_name))
     db.commit()
     return {"deleted_rows": result.rowcount, "store": store_name}
@@ -1477,22 +1475,30 @@ async def item_detail(db, platform, product_id, url, name, *, pending_task=None,
         observed["last_list_title"] = title
     if price.is_finite() and price > 0:
         observed["last_list_price"] = float(price)
-    changed = row and (
-        (title and row.last_list_title and title != row.last_list_title.strip())
-        or ("last_list_price" in observed and row.last_list_price
-            and abs(price - Decimal(str(row.last_list_price))) > Decimal("0.01"))
-    )
-    reason = "检测到商品价格或标题变动，已自动更新" if changed else None
-    if (prefer_official and not pending_task and not force_refresh and not changed
-            and row and row.detail_json and _fresh(row.detail_updated_at, DETAIL_CACHE_TTL_HOURS)):
+
+    def cached_detail(row):
+        changed = row and (
+            (title and row.last_list_title and title != row.last_list_title.strip())
+            or ("last_list_price" in observed and row.last_list_price
+                and abs(price - Decimal(str(row.last_list_price))) > Decimal("0.01"))
+        )
+        if changed:
+            return None, "检测到商品价格或标题变动，已自动更新"
+        if (not prefer_official or pending_task or force_refresh or not row or not row.detail_json
+                or not _fresh(row.detail_updated_at, DETAIL_CACHE_TTL_HOURS)):
+            return None, None
         data, stamp = row.detail_json, row.detail_updated_at
         if any(getattr(row, key) != value for key, value in observed.items()):
             for key, value in observed.items():
                 setattr(row, key, value)
             db.commit()
-        return {"status": "done", "data": data, **_cache_meta(stamp, True)}
+        return {"status": "done", "data": data, "credits_used": 0, **_cache_meta(stamp, True)}, None
+
+    hit, reason = cached_detail(row)
+    if hit:
+        return hit
     if on_live:
-        await on_live(bool(changed))
+        await on_live(bool(reason))
     try:
         identity = (owner, platform, product_id)
         if pending_task:
@@ -1510,6 +1516,10 @@ async def item_detail(db, platform, product_id, url, name, *, pending_task=None,
                     break
         else:
             async with _kleardata_slot():
+                if not force_refresh and db is not None:
+                    hit, reason = cached_detail(_cache_row(db, platform, product_id))
+                    if hit:
+                        return hit
                 provider, payload, _ = await run_detail_with_escalation(
                     market_providers(db), platform, product_id, key=f"wb-detail-{uuid4().hex}",
                     poll_attempts=8, poll_interval=2.5,
@@ -1675,16 +1685,22 @@ async def fetch_official_reviews(db, platform: str, product_id: str, *, force_re
         return {"ok": False, "reviews": [], "message": "该平台暂不支持官方评论接口"}
     if not re.fullmatch(r"[\w-]{1,100}", product_id, re.ASCII):
         return {"ok": False, "reviews": [], "message": "请提供有效商品编号"}
-    row = _cache_row(db, platform, product_id)
-    if not force_refresh and row and row.reviews_json and _fresh(row.reviews_updated_at, REVIEWS_CACHE_TTL_HOURS):
-        return {**row.reviews_json, "credits_used": 0, **_cache_meta(row.reviews_updated_at, True)}
+
+    def cached_reviews(row):
+        if not force_refresh and row and row.reviews_json and _fresh(row.reviews_updated_at, REVIEWS_CACHE_TTL_HOURS):
+            return {**row.reviews_json, "credits_used": 0, **_cache_meta(row.reviews_updated_at, True)}
+
+    if hit := cached_reviews(_cache_row(db, platform, product_id)):
+        return hit
     inputs = {"sku_id" if platform == "jd" else "product_id": product_id}
     credits = None
     try:
-        providers = market_providers(db)
         async with _kleardata_slot():
+            if not force_refresh and db is not None:
+                if hit := cached_reviews(_cache_row(db, platform, product_id)):
+                    return hit
             _, payload = await run_with_failover(
-                providers, REVIEW_OPERATIONS[platform], inputs, key=f"wb-rev-{uuid4().hex[:10]}", pages=1,
+                market_providers(db), REVIEW_OPERATIONS[platform], inputs, key=f"wb-rev-{uuid4().hex[:10]}", pages=1,
             )
         settled = (payload.get("billing") or {}).get("settled_credits")
         if str(settled).isdecimal():

@@ -5,6 +5,8 @@ implementation on branch `feat/v2-module-contracts`.
 """
 import asyncio
 import os
+import subprocess
+import sys
 import unittest
 from datetime import date, timedelta
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,7 +23,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from app.db.models import Base, CopyDraft, StoreDaily, Watch, WatchSnapshot, utc_now
+from app.db.models import Base, CopyDraft, StoreDaily, StoreMembership, User, Watch, WatchSnapshot, utc_now
 from app.main import create_app
 from app.services import workbench
 
@@ -639,6 +641,117 @@ class WorkbenchPhase3IntegrationTests(unittest.TestCase):
         self.assertEqual(len(captured_prompts), 1)
         self.assertIn("1??", captured_prompts[0])
         self.assertIn("脱敏", captured_prompts[0])
+
+
+class WorkbenchTechDebtTests(unittest.TestCase):
+    """Independent QA tests for tech-debt fixes: circular import, double-checked cache, atomic save, store RBAC."""
+
+    def test_standalone_import_order_has_no_circular_import(self):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app.services.workbench; from app.agents import ChatGraph, ModelError, OrchestratorGraph; print('IMPORT_OK')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, f"Circular import failed:\n{proc.stderr}")
+        self.assertIn("IMPORT_OK", proc.stdout)
+
+    def test_concurrent_official_reviews_double_check_prevents_duplicate_billing(self):
+        db = _make_memory_db()
+        try:
+            async def fake_failover(*args, **kwargs):
+                await asyncio.sleep(0.05)
+                return None, {
+                    "billing": {"settled_credits": 48},
+                    "results": [{"data": {"source_data": {"comments": [
+                        {"content": "背带很软容量超大，通勤非常舒服"}
+                    ]}}}],
+                }
+
+            with patch.object(workbench, "market_providers", return_value=[object()]), patch.object(
+                workbench, "run_with_failover", new=AsyncMock(side_effect=fake_failover)
+            ) as mock_run:
+                async def run_two():
+                    return await asyncio.gather(
+                        workbench.fetch_official_reviews(db, "tmall", "999888777"),
+                        workbench.fetch_official_reviews(db, "tmall", "999888777"),
+                    )
+
+                r1, r2 = asyncio.run(run_two())
+            self.assertEqual(mock_run.await_count, 1, "Concurrent calls should only bill KlearData once")
+            self.assertTrue(r1["ok"] and r2["ok"])
+            self.assertEqual({r1["from_cache"], r2["from_cache"]}, {False, True})
+            self.assertEqual(min(r1["credits_used"] or 0, r2["credits_used"] or 0), 0)
+        finally:
+            db.close()
+
+    def test_save_playbook_atomic_upsert_and_update(self):
+        db = _make_memory_db()
+        try:
+            p1 = workbench.save_playbook(db, "alice", "pb-atomic", {"name": "初始名", "blocks": []})
+            self.assertEqual(p1["name"], "初始名")
+            p2 = workbench.save_playbook(db, "alice", "pb-atomic", {"name": "更新名", "blocks": []})
+            self.assertEqual(p2["name"], "更新名")
+            rows = workbench.list_saved_playbooks(db, "alice")
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "更新名")
+        finally:
+            db.close()
+
+    def test_non_admin_store_list_and_delete_enforces_membership_scope(self):
+        from app.auth.security import hash_password
+
+        app = create_app()
+        with TestClient(app) as client:
+            with client.app.state.sessions() as db:
+                member = User(
+                    username="operator1",
+                    display_name="运营一号",
+                    hashed_password=hash_password("op123456"),
+                    role="user",
+                    is_active=True,
+                )
+                db.add(member)
+                db.flush()
+                db.add(StoreMembership(user_id=member.id, store="授权店", platform="tmall"))
+                for store_name in ("授权店", "未授权店"):
+                    db.add(
+                        StoreDaily(
+                            day=date.today() - timedelta(days=1),
+                            store=store_name,
+                            platform="tmall",
+                            sku="测试SKU",
+                            units=5,
+                            sales=500.0,
+                        )
+                    )
+                db.commit()
+
+            op_login = client.post("/api/auth/login", json={"username": "operator1", "password": "op123456"})
+            self.assertEqual(op_login.status_code, 200, op_login.text)
+            op_headers = {"Authorization": f"Bearer {op_login.json()['access_token']}"}
+
+            # Non-admin only sees authorized store
+            stores_resp = client.get("/api/workbench/stores", headers=op_headers)
+            self.assertEqual(stores_resp.status_code, 200, stores_resp.text)
+            names = [s["store"] for s in stores_resp.json()]
+            self.assertEqual(names, ["授权店"])
+
+            # Non-admin attempting to delete unauthorized store gets 403
+            forbidden = client.delete("/api/workbench/stores/未授权店", headers=op_headers)
+            self.assertEqual(forbidden.status_code, 403)
+
+            # Admin still sees and can delete unauthorized store
+            admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+            admin_stores = [s["store"] for s in client.get("/api/workbench/stores", headers=admin_headers).json()]
+            self.assertIn("未授权店", admin_stores)
+            ok_del = client.delete("/api/workbench/stores/未授权店", headers=admin_headers)
+            self.assertEqual(ok_del.status_code, 200)
 
 
 if __name__ == "__main__":

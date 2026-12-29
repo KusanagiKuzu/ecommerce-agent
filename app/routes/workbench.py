@@ -122,16 +122,16 @@ class CustomModuleSaveRequest(CustomModuleCheckRequest):
 
 
 @router.get("/stores")
-def list_stores(db: Session = Depends(get_db)):
-    return svc.list_stores(db)
+def list_stores(user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    return svc.list_stores(db, user)
 
 
 @router.delete("/stores/{store_name:path}")
-def delete_store(store_name: str, db: Session = Depends(get_db)):
+def delete_store(store_name: str, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
     # Starlette already decoded the path, including literal percent escapes in names.
     if not store_name.strip():
         raise HTTPException(400, "店铺名不能为空")
-    return svc.delete_store(db, store_name)
+    return svc.delete_store(db, store_name, user)
 
 
 @router.get("/bootstrap")
@@ -209,7 +209,7 @@ def post_compose(
     user: UserInfo = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    stores = [row["store"] for row in svc.list_stores(db)]
+    stores = [row["store"] for row in svc.list_stores(db, user)]
     llm = getattr(request.app.state, "llm", None)
     return svc.compose_playbook(
         llm,

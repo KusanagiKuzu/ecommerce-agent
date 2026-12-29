@@ -2095,7 +2095,7 @@ export function WorkbenchPage() {
       }
       recordEdit(playbook, next);
       await showReply(next);
-      if (next.is_new) await prepareGate(next);
+      if (next.is_new && !missingSearch(next).length) await prepareGate(next);
       else setPendingLiveConfirm(res.needs_approval);
     } catch {
       queueSave({ ...playbook, chat_history: [...history, {

@@ -957,6 +957,39 @@ class WorkbenchPhase4ContractsTests(unittest.TestCase):
         self.assertEqual(plan["target"]["keyword"], "桌面加湿器")
         self.assertTrue(workbench.validate_playbook_composition(plan)["ok"], f"Repaired plan invalid: {plan}")
 
+    def test_compose_blocks_llm_borrowing_unmentioned_store_sku_as_keyword(self):
+        broken_plan = {
+            "id": "p4-no-kw",
+            "name": "新方案",
+            "target": {"keyword": "", "platform": "all", "metric": "月销量"},
+            "blocks": [
+                {"id": "b1", "type": "product_design", "stage": 1, "title": "新品设计与开发方案", "params": {}},
+            ],
+        }
+
+        class CheekyLLM:
+            api_key = "test"
+
+            def generate(self, system, user, structured=False):
+                # Simulates DeepSeek borrowing "便携制冷小风扇" from readonly_context.products
+                return (
+                    '{"mode": "plan", "assistant_reply": "已用店内销量最高的便携制冷小风扇补齐。", '
+                    '"playbook": {"id": "p4-no-kw", "name": "新方案", '
+                    '"target": {"keyword": "便携制冷小风扇", "platform": "all", "metric": "月销量"}, '
+                    '"blocks": ['
+                    '{"id": "m1", "stage": 1, "type": "market_trend", "title": "跨市场热度与搜索量", "params": {"keyword": "便携制冷小风扇"}},'
+                    '{"id": "b1", "stage": 2, "type": "product_design", "title": "新品设计与开发方案", "params": {}}'
+                    ']}}'
+                )
+
+        res = workbench.compose_playbook(CheekyLLM(), "那帮我补全", broken_plan, [])
+        # Structure is repaired, but unmentioned "便携制冷小风扇" is stripped and AI asks for keyword
+        self.assertEqual(res["mode"], "plan")
+        self.assertEqual(res["playbook"]["target"]["keyword"], "")
+        self.assertEqual(res["playbook"]["blocks"][0]["params"].get("keyword", ""), "")
+        self.assertEqual(len(res["playbook"]["blocks"]), 2)
+        self.assertIn("关键词", res["assistant_reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1099,11 +1099,14 @@ def _product_reply(products):
 
 def compose_playbook(llm, message, current_playbook, available_stores, custom_modules=None, *,
                      db=None, chat_mode: str = "auto", rag_engine=None, owner_id=""):
-    from .workbench_brief import normalize_plan_brief, sanitize_chat_history, should_run_brief_stage
+    from .workbench_brief import (
+        align_store_target, is_store_focused, normalize_plan_brief, resolve_store_from_message,
+        sanitize_chat_history, should_run_brief_stage,
+    )
     from .workbench_reply import sanitize_assistant_reply
 
     history = sanitize_chat_history(current_playbook.get("chat_history"))
-    store = max((name for name in available_stores if name and name in message), key=len, default=None)
+    store = resolve_store_from_message(message, available_stores)
     scope = store or (current_playbook.get("target") or {}).get("store", "")
     if "所有店铺" in message or "全部店铺" in message:
         scope = ""
@@ -1166,6 +1169,10 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
             ):
                 scope_params["keyword"] = ""
 
+    if store and is_store_focused(plan):
+        target["store"] = store
+    # 先拦截无来源的关键词，再用同店商品校正，避免新匹配的全名被清空。
+    align_store_target(plan, products)
     post_val = validate_playbook_composition(plan)
     if not post_val["ok"]:
         only_missing = all(i["code"] == "missing_param" for i in post_val["issues"])
@@ -1291,6 +1298,7 @@ def _compose(
             "current_playbook": current_playbook,
             "current_validation": current_validation,
             "available_stores": available_stores,
+            **({"resolved_store": store} if store else {}),
             "readonly_context": context,
             "custom_modules": [{"id": c["id"], "name": c["name"], "description": c.get("description", "")} for c in (custom_modules or [])],
             "capability_matrix": CAPABILITY_MATRIX,

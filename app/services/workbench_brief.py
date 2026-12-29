@@ -40,6 +40,68 @@ class PlanBrief(BaseModel):
     followup_question: str = ""
 
 
+def resolve_store_from_message(message: str, available_stores: list[str]) -> str | None:
+    exact = max((s for s in available_stores if s and s in message), key=len, default=None)
+    if exact:
+        return exact
+    platforms = set(re.findall(r"(天猫|抖音|京东|淘宝)\s*的?(?:这家|那家|店|旗舰店)", message))
+    if len(platforms) != 1:
+        return None
+    platform = platforms.pop()
+    matches = {s for s in available_stores if s and platform in s}
+    return matches.pop() if len(matches) == 1 else None
+
+
+def is_store_focused(plan: dict) -> bool:
+    kinds = {block.get("type") for block in plan.get("blocks", [])}
+    return bool(kinds & {"trend", "review"}) and not kinds & {"market_trend", "fetch"}
+
+
+def align_store_target(plan: dict, products: list[dict]) -> dict | None:
+    """仅用同店的商品全名校正筛选；候选没有共同品类词时保留原方案。"""
+    target = plan.get("target") or {}
+    store = target.get("store")
+    keyword = str(target.get("keyword") or "").strip()
+    if not store or not keyword or not is_store_focused(plan):
+        return None
+    names = {p["name"] for p in products if p.get("shop_name") == store and p.get("name")}
+    if not names or target.get("sku") in names or any(keyword in name for name in names):
+        return None
+
+    # 用分隔符保留泛词边界，避免把泛词两侧的字拼成新的品类词。
+    specific = re.sub(r"女装|男装|商品|产品|店内|本店|新款|热销|全部|所有", " ", keyword)
+    parts = re.findall(r"[\u4e00-\u9fff]{2,}", specific)
+    pairs = {part[i:i + 2] for part in parts for i in range(len(part) - 1)}
+    matched = {name for name in names if any(pair in name for pair in pairs)}
+    if not matched:
+        return None
+    if len(matched) == 1:
+        token = matched.pop()
+        target["sku"] = token
+        result = {"matched_sku": token, "original_keyword": keyword, "mode": "exact_sku"}
+    else:
+        token = ""
+        for part in parts:
+            for start in range(len(part) - 1):
+                for end in range(start + max(2, len(token) + 1), len(part) + 1):
+                    candidate = part[start:end]
+                    if not all(candidate in name for name in matched):
+                        break
+                    token = candidate
+        if not token:
+            return None
+        result = {"matched_keyword": token, "original_keyword": keyword,
+                  "count": len(matched), "mode": "narrowed_keyword"}
+
+    target["keyword"] = token
+    for block in plan["blocks"]:
+        if block["type"] == "review":
+            block.setdefault("params", {})["keyword"] = token
+        elif block["type"] == "trend" and result["mode"] == "exact_sku":
+            block.setdefault("params", {})["sku"] = token
+    return result
+
+
 def is_whole_store_request(message: str, store: str | None) -> bool:
     return bool(store and re.fullmatch(
         r"(?:请|帮我)?(?:对|分析|查看)?(?:我的)?" + re.escape(store)
@@ -50,7 +112,7 @@ def is_whole_store_request(message: str, store: str | None) -> bool:
 def should_run_brief_stage(message: str, history: list[dict], current_playbook: dict,
                            current_validation: dict, available_stores: list[str]) -> bool:
     text = message.strip()
-    store = max((s for s in available_stores if s and s in text), key=len, default="")
+    store = resolve_store_from_message(text, available_stores)
     if not text or is_whole_store_request(text, store) or text in ("补齐", "修复", "补全", "调整顺序"):
         return False
     if re.fullmatch(r"(?:请)?(?:帮我)?(?:做|创建|新建|设计)(?:一?[个份套])?(?:选品|商品分析|市场分析)?方案[。]?", text):

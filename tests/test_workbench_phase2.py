@@ -10,7 +10,9 @@ from app.db.session import build_session_factory, ensure_database_schema
 from app.rag.rag_engine import RAGEngine
 from app.services.workbench import compose_playbook
 from app.services.workbench_brief import (
+    align_store_target,
     normalize_plan_brief,
+    resolve_store_from_message,
     sanitize_chat_history,
     should_run_brief_stage,
 )
@@ -285,6 +287,44 @@ class WorkbenchPhase2Tests(unittest.TestCase):
         blk = res["playbook"]["blocks"][0]
         self.assertFalse(blk["allow_network"])
         self.assertEqual(blk["prompt_template"], "只分析本地已导入数据")
+
+    def test_store_shorthand_resolution_and_sku_auto_alignment(self) -> None:
+        stores = ["素雅女装天猫旗舰店", "素雅女装抖音旗舰店", "素雅女装京东官方店"]
+        self.assertEqual(resolve_store_from_message("天猫这家！", stores), "素雅女装天猫旗舰店")
+        self.assertEqual(resolve_store_from_message("帮我看抖音那家", stores), "素雅女装抖音旗舰店")
+        self.assertIsNone(resolve_store_from_message("天猫和京东两家都看", stores))
+
+        products = [
+            {"shop_name": "素雅女装天猫旗舰店", "name": "法式印花修身连衣裙-1078"},
+            {"shop_name": "素雅女装天猫旗舰店", "name": "通勤修身针织打底衫-862"},
+            {"shop_name": "素雅女装天猫旗舰店", "name": "高弹显瘦坑条针织衫-872"},
+        ]
+        # Exact single SKU match
+        plan1 = {
+            "target": {"store": "素雅女装天猫旗舰店", "keyword": "女装连衣裙", "sku": ""},
+            "blocks": [
+                {"id": "b1", "stage": 1, "type": "trend", "params": {"days": 30, "store": "素雅女装天猫旗舰店", "sku": ""}},
+                {"id": "b2", "stage": 2, "type": "review", "params": {"keyword": "女装连衣裙"}},
+            ],
+        }
+        aligned1 = align_store_target(plan1, products)
+        self.assertIsNotNone(aligned1)
+        self.assertEqual(plan1["target"]["sku"], "法式印花修身连衣裙-1078")
+        self.assertEqual(plan1["blocks"][0]["params"]["sku"], "法式印花修身连衣裙-1078")
+        self.assertEqual(plan1["blocks"][1]["params"]["keyword"], "法式印花修身连衣裙-1078")
+
+        # Multi-SKU narrowing
+        plan2 = {
+            "target": {"store": "素雅女装天猫旗舰店", "keyword": "女装针织", "sku": ""},
+            "blocks": [
+                {"id": "b1", "stage": 1, "type": "trend", "params": {"days": 30}},
+                {"id": "b2", "stage": 2, "type": "review", "params": {"keyword": "女装针织"}},
+            ],
+        }
+        aligned2 = align_store_target(plan2, products)
+        self.assertIsNotNone(aligned2)
+        self.assertEqual(plan2["target"]["keyword"], "针织")
+        self.assertEqual(plan2["blocks"][1]["params"]["keyword"], "针织")
 
 
 if __name__ == "__main__":

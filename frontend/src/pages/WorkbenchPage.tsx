@@ -1,5 +1,6 @@
 import { ChatComposer } from "@/components/workbench/ChatComposer";
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
+import { DragCardGhost } from "@/components/workbench/DragCardGhost";
 import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
 import { PlanDraftCard, type PlanDraftState } from "@/components/workbench/PlanDraftCard";
 import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
@@ -1509,6 +1510,9 @@ function WorkbenchContent() {
   const nextStage = 1 + Math.max(0, ...(playbook?.blocks.map(b => b.stage) ?? []));
   const rail = React.useRef<HTMLDivElement>(null);
   const [drag, setDrag] = React.useState<CardDrag | null>(null);
+  const [landedId, setLandedId] = React.useState<string | null>(null);
+  const ghostRef = React.useRef<HTMLDivElement | null>(null);
+  const dragMotion = React.useRef({ x: 0, y: 0, lastX: 0, tilt: 0 });
   const point = React.useRef({ x: 0, y: 0 });
   const positions = React.useRef(new Map<string, DOMRect>());
 
@@ -1711,6 +1715,7 @@ function WorkbenchContent() {
     rail.current.setPointerCapture(e.pointerId);
     const box = card.getBoundingClientRect();
     point.current = { x: e.clientX, y: e.clientY };
+    dragMotion.current = { x: e.clientX, y: e.clientY, lastX: e.clientX, tilt: 0 };
     setDrag({
       block, pointer: e.pointerId, box, slot: null,
       offsetX: e.clientX - box.left, offsetY: e.clientY - box.top,
@@ -1742,6 +1747,7 @@ function WorkbenchContent() {
     const escape = (e: KeyboardEvent) => { if (e.key === "Escape") cancel(); };
     let frame: number;
     let lastPoint: typeof point.current | undefined;
+    const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const pane = window.matchMedia("(min-width: 1024px)").matches ? canvas.current : null;
     const scrollTop = () => pane?.scrollTop ?? window.scrollY;
     let lastScroll = scrollTop();
@@ -1749,6 +1755,18 @@ function WorkbenchContent() {
       const root = rail.current;
       if (!root) return;
       const { x, y } = point.current;
+      const m = dragMotion.current;
+      const vx = x - m.lastX;
+      m.lastX = x;
+      const targetTilt = reduceMotion ? 0 : Math.max(-5.5, Math.min(5.5, vx * 0.24));
+      m.tilt += (targetTilt - m.tilt) * 0.22;
+      if (Math.abs(m.tilt) < 0.05) m.tilt = 0;
+      m.x = x;
+      m.y = y;
+      if (ghostRef.current) {
+        ghostRef.current.style.transform =
+          `translate3d(${x - 28}px, ${y - 26}px, 0) rotate(${m.tilt.toFixed(2)}deg)`;
+      }
       const edge = y < 72 ? y - 72 : Math.max(0, y - window.innerHeight + 56);
       if (edge) (pane ?? window).scrollBy(0, Math.max(-18, Math.min(18, edge / 3)));
       if (point.current !== lastPoint || scrollTop() !== lastScroll) {
@@ -1797,6 +1815,9 @@ function WorkbenchContent() {
     if (samePosition && (slot.stage === drag.block.stage ||
         (!Number.isInteger(slot.stage) && !blocks.some(b => b.stage === drag.block.stage)))) return;
     blocks.splice(index, 0, { ...drag.block, stage: slot.stage });
+    const droppedId = drag.block.id;
+    setLandedId(droppedId);
+    window.setTimeout(() => setLandedId(prev => prev === droppedId ? null : prev), 600);
     persistPlaybook({ ...playbook, blocks });
   }
 
@@ -2787,11 +2808,6 @@ function WorkbenchContent() {
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;
                 point.current = { x: e.clientX, y: e.clientY };
-                const floating = e.currentTarget.querySelector<HTMLElement>("[data-floating]");
-                if (floating) {
-                  floating.style.left = (e.clientX - drag.offsetX) + "px";
-                  floating.style.top = (e.clientY - drag.offsetY) + "px";
-                }
               }}
               onPointerUp={drop}
               onPointerCancel={e => { if (e.pointerId === pointer) setDrag(null); }}
@@ -2824,8 +2840,9 @@ function WorkbenchContent() {
                       {cells.map(blk => {
                         if (!blk) return (
                           <div key="preview" data-cell="gap" aria-hidden="true"
-                            style={{ minHeight: drag?.box.height }}
-                            className="ml-10 rounded-lg border border-dashed border-[#0F5C43] bg-[#EBF4F0]" />
+                            className="flex min-h-[76px] items-center justify-center rounded-lg border border-dashed border-[#0F5C43] bg-[#EBF4F0]/80 px-4 text-xs font-medium text-[#0F5C43]">
+                            松手放置到此位置
+                          </div>
                         );
                         const idx = playbook.blocks.indexOf(blk);
                         const defaults = boot.registry.find(m => m.type === blk.type)?.default_params ?? {};
@@ -2871,21 +2888,17 @@ function WorkbenchContent() {
                           <div key={blk.id} data-card={blk.id} data-cell={isDragging ? "gap" : "card"} className="flex min-w-0 items-stretch gap-3 sm:gap-4">
 
                             {isDragging && drag && (
-                              <div aria-hidden="true" style={{ minHeight: drag.box.height }}
-                                className={`flex-1 rounded-lg border border-dashed ${slot ? "border-[#0F5C43] bg-[#EBF4F0]" : "border-[#8A8882]"}`} />
+                              <div aria-hidden="true"
+                                className={`flex min-h-[76px] flex-1 items-center justify-center rounded-lg border border-dashed px-4 text-xs ${slot ? "border-[#0F5C43] bg-[#EBF4F0]/80 font-medium text-[#0F5C43]" : "border-[#C9C6BC] bg-[#F4F3EE]/60 text-[#8A8882]"}`}>
+                                {slot ? "松手放置到此位置" : "原位置"}
+                              </div>
                             )}
+                            {!isDragging && (
                             <article
                               inert={executing}
-                              data-floating={isDragging || undefined}
-                              style={isDragging && drag ? {
-                                position: "fixed", left: drag.box.left, top: drag.box.top,
-                                width: drag.box.width, height: drag.box.height,
-                                transformOrigin: `${drag.offsetX}px ${drag.offsetY}px`,
-                                transform: "scale(1.02)", zIndex: 60, pointerEvents: "none",
-                                boxShadow: "0 6px 18px rgba(22,22,20,0.10)",
-                              } : stagger === undefined ? undefined : { animationDelay: `${stagger * blockStaggerMs}ms` }}
-                              className={`${stagger === undefined ? "" : "wb-block-enter wb-block-fresh"} relative min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
-                                isDragging || isRunning ? "border-[#161614]!" : executing
+                              style={stagger === undefined ? undefined : { animationDelay: `${stagger * blockStaggerMs}ms` }}
+                              className={`${stagger === undefined ? "" : "wb-block-enter wb-block-fresh"} ${landedId === blk.id ? "wb-block-land" : ""} relative min-w-0 break-words flex-1 rounded-lg px-4 py-4 bg-[#FFFFFF] border transition-colors ${
+                                isRunning ? "border-[#161614]!" : executing
                                   ? "border-[#E6E4DD] opacity-100 pointer-events-none select-none" : "border-[#E6E4DD]"
                               }`}
                             >
@@ -3106,6 +3119,7 @@ function WorkbenchContent() {
                                 } }} />}
                               </div>
                             </article>
+                            )}
                           </div>
                         );
                       })}
@@ -3115,6 +3129,36 @@ function WorkbenchContent() {
                 );
               })}
               {insertionZone(nextStage)}
+              {drag && (() => {
+                const dragged = drag.block;
+                const reg = boot.registry.find(r => r.type === dragged.type);
+                const out = outputs[dragged.id];
+                const kw = String(dragged.params?.keyword || playbook.target.keyword || "").trim();
+                const plat = String(dragged.params?.platform || playbook.target.platform || "");
+                const metaTag = kw
+                  ? `${kw}${plat && plat !== "all" ? ` · ${PLATFORM_LABELS[plat] || plat}` : ""}`
+                  : visibleSource(out?.meta) || undefined;
+                const activeSlot = drag.slot;
+                const targetHint = !activeSlot
+                  ? "拖到阶段间或阶段内"
+                  : !Number.isInteger(activeSlot.stage)
+                    ? "松手新建独立阶段"
+                    : `并入阶段 ${stageLabel(activeSlot.stage)} 并行`;
+                return (
+                  <DragCardGhost
+                    ghostRef={ghostRef}
+                    icon={<ModuleIcon type={dragged.type} />}
+                    title={dragged.title}
+                    description={reg?.description || "自定义分析模块"}
+                    metaTag={metaTag}
+                    stageLabel={stageLabel(dragged.stage)}
+                    targetHint={targetHint}
+                    hasActiveTarget={Boolean(activeSlot)}
+                    initialX={dragMotion.current.x}
+                    initialY={dragMotion.current.y}
+                  />
+                );
+              })()}
             </div>
           </div>
 

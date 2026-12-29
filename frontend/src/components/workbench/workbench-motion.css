@@ -107,6 +107,15 @@
   from { border-color: #68A88E; }
   to { border-color: #E6E4DD; }
 }
+@keyframes wb-ghost-pop {
+  0% { opacity: 0.7; transform: scale(1.07); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes wb-block-land {
+  0% { transform: scale(0.985); border-color: #0F5C43; box-shadow: 0 0 0 2px rgba(15, 92, 67, 0.14); }
+  55% { transform: scale(1.006); border-color: #0F5C43; box-shadow: 0 4px 14px rgba(15, 92, 67, 0.10); }
+  100% { transform: scale(1); border-color: #E6E4DD; box-shadow: none; }
+}
 
 @media (prefers-reduced-motion: no-preference) {
   .wb-block-enter.wb-block-fresh {
@@ -115,10 +124,16 @@
     /* 仅在错峰等待时应用起始帧，结束后释放拖拽所需的变换。 */
     animation-fill-mode: backwards;
   }
+  .wb-ghost-pop {
+    animation: wb-ghost-pop 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .wb-block-land {
+    animation: wb-block-land 520ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .wb-scan-line::before, .wb-shimmer, .wb-dot { animation: none; }
+  .wb-scan-line::before, .wb-shimmer, .wb-dot, .wb-ghost-pop, .wb-block-land { animation: none; }
   .wb-scan-line::before { width: 100%; }
   :is(.wb-drawer-panel, .wb-drawer-overlay)[data-state] { animation: none; }
   :is(.wb-dialog-panel, .wb-dialog-overlay)[data-state] { animation: none; }

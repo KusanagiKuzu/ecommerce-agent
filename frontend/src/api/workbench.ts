@@ -448,10 +448,10 @@ export const workbenchApi = {
 
   bootstrap: () => apiFetch<BootstrapResponse>("/api/workbench/bootstrap"),
 
-  compose: (message: string, playbook: Playbook) =>
+  compose: (message: string, playbook: Playbook, chat_mode?: "plan" | "chat") =>
     apiFetch<ComposeResponse>("/api/workbench/compose", {
       method: "POST",
-      body: JSON.stringify({ message, playbook }),
+      body: JSON.stringify({ message, playbook, chat_mode }),
     }),
 
   runBlock: (payload: Partial<RunPermissions> & {

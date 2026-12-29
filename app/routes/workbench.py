@@ -85,6 +85,7 @@ def create_task(payload: CreateTaskRequest, user: UserInfo = Depends(get_current
 
 
 class ComposeRequest(BaseModel):
+    chat_mode: Literal["auto", "plan", "chat"] = "auto"
     message: str = Field(min_length=1, max_length=2000)
     playbook: dict[str, Any]
 
@@ -223,6 +224,7 @@ def post_compose(
         payload.message,
         payload.playbook,
         stores,
+        chat_mode=payload.chat_mode,
         custom_modules=svc.list_custom_modules(db, user.username),
         db=db,
     )

@@ -1,3 +1,4 @@
+import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
 import * as React from "react";
 import { motion } from "motion/react";
@@ -1144,6 +1145,7 @@ interface ToolboxProps {
 }
 
 function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
+  const confirm = useConfirm();
   const [tab, setTab] = React.useState(initial);
   const [page, setPage] = React.useState(1);
   const [watches, setWatches] = React.useState<WatchItem[]>([]);
@@ -1228,8 +1230,8 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
                   }
                   return result.detail;
                 })}>立即采集</button>
-                <button disabled={busy} onClick={() => {
-                  if (!window.confirm("移除「" + row.name + "」并删除它的全部快照？")) return;
+                <button disabled={busy} onClick={async () => {
+                  if (!await confirm({ title: `移除「${row.name}」？`, description: "该监控的全部快照也会删除。" })) return;
                   void perform(async () => {
                     await workbenchApi.deleteWatch(row.id);
                     onRemove(row.id);
@@ -1261,9 +1263,9 @@ function Toolbox({ initial, busy, setBusy, onRemove }: ToolboxProps) {
                   try { await navigator.clipboard.writeText(text); setMessage("已复制文案"); }
                   catch { setMessage("复制失败，请展开全文手动复制"); }
                 }}>一键复制</button>
-                <button disabled={busy} onClick={() => {
+                <button disabled={busy} onClick={async () => {
                   const id = draft.id;
-                  if (!id || !window.confirm("删除这条文案历史？")) return;
+                  if (!id || !await confirm({ title: "删除这条文案历史？" })) return;
                   void perform(async () => {
                     await workbenchApi.deleteCopyHistory(id);
                     setDrafts(rows => rows.filter(item => item.id !== id));
@@ -1401,10 +1403,11 @@ function useSidebarWidth() {
 }
 
 export function WorkbenchPage() {
-  return <WorkbenchMotionRoot><WorkbenchContent /></WorkbenchMotionRoot>;
+  return <WorkbenchMotionRoot><ConfirmDialog><WorkbenchContent /></ConfirmDialog></WorkbenchMotionRoot>;
 }
 
 function WorkbenchContent() {
+  const confirm = useConfirm();
   const sidebar = useSidebarWidth();
   const navigate = useNavigate();
   const user = getStoredUser();
@@ -1484,6 +1487,7 @@ function WorkbenchContent() {
     setPlaybook(plan);
   }
 
+  const [chatMode, setChatMode] = React.useState<"plan" | "chat">("plan");
   const [input, setInput] = React.useState("");
   const [composing, setComposing] = React.useState(false);
   const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
@@ -2020,7 +2024,7 @@ function WorkbenchContent() {
   }
 
   async function removeInstance(instance: RunInstance) {
-    if (!window.confirm("删除「" + instance.snapshot.name + "」的这份分析档案？")) return;
+    if (!await confirm({ title: `删除「${instance.snapshot.name}」的这份分析档案？` })) return;
     try {
       await workbenchApi.deleteRunInstance(instance.id);
       setRunInstances(rows => rows.filter(row => row.id !== instance.id));
@@ -2075,7 +2079,7 @@ function WorkbenchContent() {
   }
 
   async function removePlan(plan: Playbook) {
-    if (!boot || switchingBlocked || runsByPlan[plan.id]?.running || !window.confirm("删除「" + plan.name + "」？")) return;
+    if (!boot || switchingBlocked || runsByPlan[plan.id]?.running || !await confirm({ title: `删除「${plan.name}」？`, description: "已归档的分析结果会保留。" })) return;
     setSaving(true);
     try {
       await saves.current;
@@ -2102,14 +2106,15 @@ function WorkbenchContent() {
     if (!currentPlan || busy) return;
     const count = chat[idx].role === "user" && chat[idx + 1]?.role === "assistant" ? 2 : 1;
     setChatEdit(undefined);
-    queueSave({ ...currentPlan, chat_history: [...chat.slice(0, idx), ...chat.slice(idx + count)] });
+    const updateHistory = chatMode === "chat" || !currentPlan.id ? activate : queueSave;
+    updateHistory({ ...currentPlan, chat_history: [...chat.slice(0, idx), ...chat.slice(idx + count)] });
   }
 
   const handleSend = async (customText?: string, overrideHistory?: ChatItem[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
     const baseHistory = overrideHistory ?? chat;
-    const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
+    const playbook = { ...(current.id || chatMode === "chat" ? current : newPlan()), chat_history: baseHistory };
     const text = (customText ?? input).trim();
     if (!text || busy) return;
     setChatEdit(undefined);
@@ -2122,18 +2127,19 @@ function WorkbenchContent() {
       return { id, role, text };
     }
     const history = [...baseHistory, newMessage("user", text)];
-    if (current.id) queueSave({ ...playbook, chat_history: history });
+    const updateHistory = chatMode === "chat" ? activate : queueSave;
+    if (current.id) updateHistory({ ...playbook, chat_history: history });
     else activate({ ...playbook, chat_history: history });
     try {
       const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
         mode?: "chat" | "plan";
         assistant_reply?: string;
-      } = await workbenchApi.compose(text, playbook);
+      } = await workbenchApi.compose(text, playbook, chatMode);
       setHint("");
       const reply = newMessage("assistant", res.assistant_reply ?? res.reply);
       const showReply = async (plan: Playbook) => {
         setTyping({ id: reply.id, text: "" });
-        queueSave(plan);
+        updateHistory(plan);
         const chars = Array.from(reply.text);
         const stride = Math.max(4, Math.ceil(chars.length / 32));
         for (let i = stride; i < chars.length; i += stride) {
@@ -2142,7 +2148,7 @@ function WorkbenchContent() {
         }
         setTyping(undefined);
       };
-      if (res.mode === "chat") {
+      if (chatMode === "chat" || res.mode === "chat") {
         await showReply({ ...playbook, chat_history: [...history, reply] });
         return;
       }
@@ -2166,7 +2172,7 @@ function WorkbenchContent() {
       if (next.is_new && !missingSearch(next).length) await prepareGate(next);
       else setPendingLiveConfirm(res.needs_approval);
     } catch {
-      queueSave({ ...playbook, chat_history: [...history, newMessage("assistant", "暂时无法回复，请稍后重试。")] });
+      updateHistory({ ...playbook, chat_history: [...history, newMessage("assistant", "暂时无法回复，请稍后重试。")] });
     } finally {
       setHint("");
       setTyping(undefined);
@@ -2484,7 +2490,7 @@ function WorkbenchContent() {
             followChat.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 32;
           }} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
             {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
-              输入你想研究的品类和目标。
+              {chatMode === "chat" ? "你可以询问店铺数据，或结合已有结果继续讨论。" : "输入你想研究的品类和目标。"}
             </p>}
             {chat.map((item, idx) => {
               const userMessage = item.role === "user";
@@ -2581,13 +2587,25 @@ function WorkbenchContent() {
               <button type="button" disabled={switchingBlocked || writing === plan.id || runsByPlan[plan.id]?.running} className="active:scale-[0.98] ml-2 underline"
                 onClick={() => retrySave(plan.id)}>{writing === plan.id ? "正在保存……" : "重试保存"}</button>
             </p>)}
-            {!viewingInstance && summary && autoCheck === signature && (
+            {!viewingInstance && chatMode === "plan" && summary && autoCheck === signature && (
               <aside role="status" className="rounded-md border border-[#E6E4DD] border-l-2 border-l-[#B83B2A] bg-[#F8F6F1] px-3 py-2.5 text-xs leading-relaxed">
                 <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#973323]">
                   <AlertCircle aria-hidden="true" className="size-3.5" />方案待补充
                 </div>
                 <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
               </aside>
+            )}
+            {!viewingInstance && (
+              <div role="group" aria-label="交流模式" className="inline-flex gap-0.5 rounded-lg border border-[#E6E4DD] bg-[#F8F7F4] p-0.5">
+                {(["plan", "chat"] as const).map(mode => (
+                  <button key={mode} type="button" aria-pressed={chatMode === mode} disabled={composing}
+                    onClick={() => setChatMode(mode)}
+                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors motion-reduce:transition-none ${chatMode === mode
+                      ? "bg-[#161614] text-white" : "text-[#5C5B56] hover:bg-white"}`}>
+                    {mode === "plan" ? "方案模式" : "对话模式"}
+                  </button>
+                ))}
+              </div>
             )}
             <form
               onSubmit={(e) => {
@@ -2601,7 +2619,9 @@ function WorkbenchContent() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={composing || !!viewingInstance}
-                placeholder="说一个商品、指标或市场，自动编排右侧方案"
+                placeholder={chatMode === "chat"
+                  ? "提问、分析店铺数据或讨论思路（不会改动右侧方案）"
+                  : "说一个商品、指标或市场，自动编排右侧方案"}
                 className="min-w-0 flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
               <button

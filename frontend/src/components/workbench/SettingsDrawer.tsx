@@ -1,3 +1,4 @@
+import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import * as React from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
@@ -7,6 +8,7 @@ import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole,
 
 function StoreManager({ labels, onChange }: { labels: Record<string, string>; onChange: () => void }) {
   const input = React.useRef<HTMLInputElement>(null);
+  const confirm = useConfirm();
   const [stores, setStores] = React.useState<ImportedStore[]>([]);
   const [busy, setBusy] = React.useState(true);
   const [message, setMessage] = React.useState("");
@@ -78,8 +80,8 @@ function StoreManager({ labels, onChange }: { labels: Record<string, string>; on
               </div>
               <button type="button" disabled={busy} aria-label={"删除店铺数据 " + row.store}
                 className="shrink-0 p-2 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
-                onClick={() => {
-                  if (!window.confirm("确认删除「" + row.store + "」的全部 " + row.row_count + " 条经营记录？删除后无法恢复。")) return;
+                onClick={async () => {
+                  if (!await confirm({ title: `删除「${row.store}」的经营记录？`, description: `共 ${row.row_count} 条记录，删除后无法恢复。` })) return;
                   void change(async () => {
                     const result = await api.deleteStore(row.store);
                     return "已删除 " + result.deleted_rows + " 条记录";
@@ -102,6 +104,7 @@ const quiet = "text-[#5C5B56] hover:text-[#161614] disabled:opacity-50";
 function ModelCard({ role, view, admin, onSaved }: {
   role: ModelRole; view: ModelView; admin: boolean; onSaved: (view: ModelView) => void;
 }) {
+  const confirm = useConfirm();
   const [url, setUrl] = React.useState(view.base_url);
   const [model, setModel] = React.useState(view.model);
   const [key, setKey] = React.useState("");
@@ -110,7 +113,7 @@ function ModelCard({ role, view, admin, onSaved }: {
 
   async function submit(action: "test" | "save" | "clear") {
     if (busy || !admin) return;
-    if (action === "clear" && !window.confirm("清除已保存的密钥？如有环境密钥，将自动使用。")) return;
+    if (action === "clear" && !await confirm({ title: "清空已保存的密钥？", description: "如已配置环境密钥，系统将自动使用。", confirmLabel: "确认清空" })) return;
     const payload = { role, base_url: url.trim(), model: model.trim(), api_key: key.trim() || undefined };
     setBusy(true);
     setMessage(action === "test" ? "正在测试连接…" : "正在保存…");
@@ -205,6 +208,7 @@ function SourceForm({ row, busy, cancel, save }: {
 }
 
 function CacheStrip({ admin }: { admin: boolean }) {
+  const confirm = useConfirm();
   const [count, setCount] = React.useState<number>();
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
@@ -218,7 +222,7 @@ function CacheStrip({ admin }: { admin: boolean }) {
   }
   React.useEffect(() => { void refresh(); }, []);
   async function clear() {
-    if (!window.confirm("确认清空所有商品详情、评论和识图缓存？下次查询可能消耗积分。")) return;
+    if (!await confirm({ title: "清空商品缓存？", description: "将清空所有商品详情、评论和识图缓存，下次查询可能消耗积分。", confirmLabel: "确认清空" })) return;
     setBusy(true);
     try {
       const result = await api.clearCache();
@@ -241,6 +245,7 @@ function CacheStrip({ admin }: { admin: boolean }) {
 }
 
 function Sources({ admin, onChange }: { admin: boolean; onChange: () => void }) {
+  const confirm = useConfirm();
   const [rows, setRows] = React.useState<McpConnectionItem[]>();
   const [editing, setEditing] = React.useState<McpConnectionItem | "new">();
   const [tests, setTests] = React.useState<Record<number, boolean>>({});
@@ -317,8 +322,8 @@ function Sources({ admin, onChange }: { admin: boolean; onChange: () => void }) 
           </button>
           <button className={quiet} onClick={() => test(row)}>测试连通</button>
           <button className={quiet} onClick={() => { setMessage(""); setEditing(row); }}>编辑</button>
-          <button className="text-[#A34834] disabled:opacity-50" onClick={() => {
-            if (window.confirm("确认删除采集源「" + row.name + "」？")) void change(() => api.deleteMcp(row.id));
+          <button className="text-[#A34834] disabled:opacity-50" onClick={async () => {
+            if (await confirm({ title: `删除采集源「${row.name}」？` })) void change(() => api.deleteMcp(row.id));
           }}>删除</button>
         </fieldset>}
       </section>;
@@ -347,7 +352,7 @@ export function SettingsDrawer({ open, onOpenChange, ...props }: DrawerProps) {
           <Dialog.Title className="text-base font-semibold">数据源与设置</Dialog.Title>
           <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56]"><X size={16} strokeWidth={1.6} /></Dialog.Close>
         </div>
-        <SettingsTabs labels={props.labels} onChange={props.onChange} />
+        <ConfirmDialog><SettingsTabs labels={props.labels} onChange={props.onChange} /></ConfirmDialog>
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[#E6E4DD] bg-white px-5 py-4 text-[#5C5B56]">
           <span className="truncate">当前账号　{props.account}</span>
           <button disabled={props.logoutDisabled} onClick={props.onLogout} className="flex shrink-0 items-center gap-1 hover:text-[#A34834] disabled:opacity-50">

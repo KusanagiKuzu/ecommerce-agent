@@ -1190,6 +1190,49 @@ class WorkbenchSettingsCenterTests(unittest.TestCase):
             self.assertEqual(cleared.json()["cleared"], 1)
             self.assertEqual(client.get("/api/workbench/cache/stats", headers=admin_headers).json()["count"], 0)
 
+    def test_legacy_unprefixed_preset_delete_and_chat_mode_never_mutates_plan(self):
+        app = create_app()
+        with TestClient(app) as client:
+            admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+            # 1. Insert a legacy unprefixed preset row id='product_dev' owned by 'admin'
+            with client.app.state.sessions() as db:
+                db.execute(
+                    workbench.workbench_playbooks.insert().values(
+                        id="product_dev",
+                        owner="admin",
+                        name="全网选品与新品开发",
+                        payload={"id": "product_dev", "name": "全网选品与新品开发", "blocks": [], "target": {}},
+                    )
+                )
+                db.commit()
+            del_res = client.delete("/api/workbench/playbooks/product_dev", headers=headers)
+            self.assertEqual(del_res.status_code, 200, del_res.text)
+
+            # 2. Explicit chat_mode='chat' NEVER mutates playbook even if LLM tries to return mode='plan'
+            class PlanPushingLLM:
+                api_key = "test"
+
+                def generate(self, system, user, structured=False):
+                    return (
+                        '{"mode": "plan", "assistant_reply": "建议先分析全店热销榜，如需建方案请切到方案模式。", '
+                        '"playbook": {"id": "mutated", "name": "不应被创建", "target": {"keyword": "连衣裙"}, "blocks": []}}'
+                    )
+
+            original = {"id": "keep-me", "name": "原方案", "target": {"keyword": ""}, "blocks": []}
+            with patch.object(client.app.state, "llm", PlanPushingLLM(), create=True):
+                res = client.post(
+                    "/api/workbench/compose",
+                    headers=headers,
+                    json={"message": "帮我分析素雅女装天猫旗舰店的全部商品", "playbook": original, "chat_mode": "chat"},
+                )
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertEqual(body["mode"], "chat")
+            self.assertEqual(body["playbook"]["id"], "keep-me")
+            self.assertFalse(body["needs_approval"])
+
 
 if __name__ == "__main__":
     unittest.main()

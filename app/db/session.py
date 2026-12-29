@@ -140,6 +140,23 @@ def _apply_schema_migrations(connection: Connection) -> None:
         connection, "research", "dev_report_updated_at", "DATETIME"
     )
 
+    if _table_columns(connection, "knowledge_documents"):
+        for column, definition in (
+            ("namespace", "VARCHAR(32) NOT NULL DEFAULT 'user'"),
+            ("owner_id", "VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("source_key", "VARCHAR(255) NOT NULL DEFAULT ''"),
+            ("readonly", "BOOLEAN NOT NULL DEFAULT 0"),
+            ("index_status", "VARCHAR(32) NOT NULL DEFAULT 'pending'"),
+            ("embedding_model", "VARCHAR(120) NOT NULL DEFAULT ''"),
+            ("indexed_at", "DATETIME"),
+        ):
+            _add_column_if_missing(connection, "knowledge_documents", column, definition)
+        for column in ("namespace", "owner_id", "source_key"):
+            connection.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_knowledge_documents_{column} "
+                f"ON knowledge_documents ({column})"
+            ))
+
     # knowledge_documents
     _add_column_if_missing(
         connection, "knowledge_documents", "file_type", "VARCHAR(32) NOT NULL DEFAULT 'file'"

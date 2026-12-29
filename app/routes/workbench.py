@@ -299,6 +299,18 @@ async def post_item_detail(payload: ItemDetailRequest, request: Request,
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
+def _user_knowledge(state, username):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from app.rag.rag_engine import RAGEngine
+
+    engine = getattr(state, "rag_engine", None)
+    if isinstance(engine, RAGEngine):
+        return SimpleNamespace(search=partial(engine.search, owner_id=username))
+    return engine
+
+
 @router.post("/run-block")
 async def post_run_block(
     payload: RunBlockRequest,
@@ -316,7 +328,7 @@ async def post_run_block(
         payload.block,
         payload.target,
         settings=state.settings, tasks=state.workbench_tasks, owner=user.username,
-        use_knowledge_base=payload.use_knowledge_base, rag_engine=getattr(state, "rag_engine", None),
+        use_knowledge_base=payload.use_knowledge_base, rag_engine=_user_knowledge(state, user.username),
         allow_live_mcp=payload.allow_live_mcp,
         allow_concept_draft=payload.allow_concept_draft,
         context_outputs=payload.context_outputs,
@@ -343,7 +355,7 @@ def _runner(payload, request, user, db):
     if not hasattr(state, "workbench_tasks"):
         state.workbench_tasks = {}
     options = payload.model_dump(exclude={"playbook"})
-    options["rag_engine"] = getattr(state, "rag_engine", None)
+    options["rag_engine"] = _user_knowledge(state, user.username)
 
     async def run(emit=None):
         outputs = await svc.run_playbook(

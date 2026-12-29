@@ -454,7 +454,9 @@ class ChatGraph:
             or state.get("data_source") == "local"
         )
         with self.sessions() as db:
-            sources = [] if state.get("skill") else retrieve(db, state["message"])
+            sources = [] if state.get("skill") else retrieve(
+                db, state["message"], owner_id=state.get("user_id")
+            )
             day = state.get("date")
             report = None
             if include_daily_report and not (state.get("skill") and not day):

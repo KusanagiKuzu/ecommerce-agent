@@ -9,11 +9,11 @@ from typing import Any
 
 from sqlalchemy import delete, func, select
 
-from app.db.models import KnowledgeChunk, KnowledgeDocument
+from app.db.models import KnowledgeChunk, KnowledgeDocument, utc_now
 from app.db.session import dialect_insert
 from app.rag.config import ALLOWED_EXTENSIONS, CHUNK_OVERLAP, CHUNK_SIZE, RETRIEVE_TOP_K
-from app.rag.document_loader import extract_text, load_chunks
-from app.rag.retriever import Retriever
+from app.rag.document_loader import load_chunks
+from app.rag.retriever import Retriever, document_scope
 from app.rag.text_splitter import split_text
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,11 @@ SYSTEM_PROMPT_TEMPLATE = """你是一个专业的电商运营知识库问答助�
 """
 
 
+def scoped_digest(namespace: str, owner_id: str, data: bytes) -> str:
+    raw = hashlib.sha256(data).hexdigest()
+    return hashlib.sha256(f"{namespace}:{owner_id}:{raw}".encode()).hexdigest()
+
+
 class RAGEngine:
     """知识库混合 RAG 问答与文档管理引擎。"""
 
@@ -46,6 +51,7 @@ class RAGEngine:
         *,
         session_factory=None,
     ) -> None:
+        self.index_error = ""
         self.vector_store = vector_store
         self.embedding_service = embedding_service
         self.llm_client = llm_client
@@ -67,25 +73,21 @@ class RAGEngine:
         with self.session_factory() as session:
             yield session
 
-    def document_count(self, db=None) -> int:
+    def document_count(self, db=None, *, owner_id=None) -> int:
         with self._db_scope(db) as session:
             if session is not None:
-                return int(session.scalar(select(func.count(KnowledgeDocument.id))) or 0)
-        if self.vector_store is not None:
-            return int(self.vector_store.count() > 0)
-        return 0
+                return session.scalar(select(func.count(KnowledgeDocument.id)).where(
+                    document_scope(owner_id=owner_id)))
+        return int(self.vector_store is not None and self.vector_store.count() > 0)
 
-    def chunk_count(self, db=None) -> int:
+    def chunk_count(self, db=None, *, owner_id=None) -> int:
         with self._db_scope(db) as session:
             if session is not None:
-                count = int(session.scalar(select(func.count(KnowledgeChunk.id))) or 0)
-                if count > 0 or self.vector_store is None:
-                    return count
-        if self.vector_store is not None:
-            return int(self.vector_store.count())
-        return 0
+                return session.scalar(select(func.count(KnowledgeChunk.id)).join(KnowledgeDocument)
+                                      .where(document_scope(owner_id=owner_id)))
+        return self.vector_store.count() if self.vector_store is not None else 0
 
-    def list_documents(self, db=None) -> list[dict[str, Any]]:
+    def list_documents(self, db=None, *, namespaces=None, owner_id=None) -> list[dict[str, Any]]:
         with self._db_scope(db) as session:
             if session is None:
                 return []
@@ -94,11 +96,13 @@ class RAGEngine:
                     KnowledgeDocument.id,
                     KnowledgeDocument.name,
                     KnowledgeDocument.created_at,
+                    KnowledgeDocument.namespace, KnowledgeDocument.readonly, KnowledgeDocument.index_status,
                     func.count(KnowledgeChunk.id).label("chunk_count"),
                 )
                 .outerjoin(
                     KnowledgeChunk, KnowledgeChunk.document_id == KnowledgeDocument.id
                 )
+                .where(document_scope(namespaces, owner_id))
                 .group_by(KnowledgeDocument.id)
                 .order_by(KnowledgeDocument.id.desc())
             )
@@ -106,20 +110,22 @@ class RAGEngine:
             return [
                 {
                     "id": doc_id,
+                    "namespace": namespace, "readonly": readonly, "index_status": status,
                     "name": name,
                     "chunk_count": int(chunks or 0),
                     "file_type": Path(name).suffix.lower().lstrip(".") or "doc",
                     "created_at": created_at,
                 }
-                for doc_id, name, created_at, chunks in rows
+                for doc_id, name, created_at, namespace, readonly, status, chunks in rows
             ]
 
-    def delete_document(self, doc_id: int, db=None) -> bool:
+    def delete_document(self, doc_id: int, db=None, *, owner_id=None) -> bool:
         with self._db_scope(db) as session:
             if session is None:
                 return False
             row = session.get(KnowledgeDocument, doc_id)
-            if row is None:
+            if (row is None or row.readonly or row.namespace != "user"
+                    or (owner_id is not None and row.owner_id != owner_id)):
                 return False
             doc_name = row.name
             session.execute(
@@ -129,188 +135,92 @@ class RAGEngine:
             session.commit()
         if self.vector_store is not None:
             try:
-                self.vector_store.delete_by_source(doc_name)
+                self.vector_store.delete_by_document_id(doc_id)
             except Exception:
                 logger.warning("从向量库移除文档片段失败: %s", doc_name, exc_info=True)
         return True
 
-    def process_bytes(self, filename: str, data: bytes, *, db=None) -> dict[str, Any]:
-        """解析文档字节流、SHA-256 去重，并同步写入 SQLite 与 Qdrant（若启用）。"""
-        digest = hashlib.sha256(data).hexdigest()
-        file_type = Path(filename).suffix.lower().lstrip(".") or "txt"
+    @property
+    def model_id(self):
+        service = self.embedding_service or getattr(self.vector_store, "embedding_service", None)
+        return getattr(service, "model_id", "")[:120]
 
+    def index_document(self, db, row, chunks, *, replace=False):
+        row.vector_indexed = False
+        row.indexed_at = None
+        row.embedding_model = ""
+        row.index_status = "keyword_only"
+        if self.vector_store is not None:
+            try:
+                if replace:
+                    self.vector_store.delete_by_document_id(row.id)
+                self.vector_store.add(chunks, [
+                    {"source": row.name, "file_type": row.file_type, "url": row.source_url,
+                     "document_id": row.id, "chunk_index": i, "namespace": row.namespace,
+                     "owner_id": row.owner_id}
+                    for i in range(len(chunks))
+                ])
+                row.vector_indexed = True
+                row.indexed_at = utc_now()
+                row.embedding_model = self.model_id
+                row.index_status = "indexed"
+                self.index_error = ""
+            except Exception as exc:
+                row.index_status = "failed"
+                self.index_error = f"文档向量写入失败（{type(exc).__name__}）"
+                logger.warning("文档 %s 保留关键词索引", row.id)
+        if db is not None:
+            db.commit()
+
+    def _save_user(self, name, data, chunks, file_type, db, owner_id, url=""):
+        digest = scoped_digest("user", owner_id, data)
+        values = dict(name=name, digest=digest, owner_id=owner_id, namespace="user",
+                      file_type=file_type, source_url=url, chunk_count=len(chunks))
         with self._db_scope(db) as session:
-            if session is not None:
-                existing = session.scalar(
-                    select(KnowledgeDocument).where(KnowledgeDocument.digest == digest)
-                )
-                if existing is not None:
-                    existing_chunks = int(
-                        session.scalar(
-                            select(func.count(KnowledgeChunk.id)).where(
-                                KnowledgeChunk.document_id == existing.id
-                            )
-                        )
-                        or 0
-                    )
-                    return {
-                        "id": existing.id,
-                        "name": existing.name,
-                        "filename": existing.name,
-                        "chunks": existing_chunks,
-                        "existing": True,
-                    }
-
-            chunks = load_chunks(
-                filename,
-                data,
-                chunk_size=CHUNK_SIZE,
-                chunk_overlap=CHUNK_OVERLAP,
-            )
-
-            doc_id = None
-            doc_name = filename
-            already_indexed = False
-            if session is not None:
-                stmt = (
-                    dialect_insert(session, KnowledgeDocument)
-                    .values(name=filename, digest=digest)
-                    .on_conflict_do_nothing(index_elements=["digest"])
-                )
-                session.execute(stmt)
-                row = session.scalar(
-                    select(KnowledgeDocument).where(KnowledgeDocument.digest == digest)
-                )
-                doc_id = row.id
-                doc_name = row.name
-                indexed = session.scalar(
-                    select(KnowledgeChunk.id)
-                    .where(KnowledgeChunk.document_id == row.id)
-                    .limit(1)
-                )
-                already_indexed = indexed is not None
-                if not already_indexed:
-                    session.add_all(
-                        KnowledgeChunk(document_id=row.id, position=pos, content=text)
-                        for pos, text in enumerate(chunks, 1)
-                    )
+            if session is None:
+                row = KnowledgeDocument(**values)
+            else:
+                session.execute(dialect_insert(session, KnowledgeDocument).values(**values)
+                                .on_conflict_do_nothing(index_elements=["digest"]))
+                row = session.scalar(select(KnowledgeDocument).where(KnowledgeDocument.digest == digest))
+                count = session.scalar(select(func.count(KnowledgeChunk.id)).where(
+                    KnowledgeChunk.document_id == row.id))
+                if count:
+                    result = dict(id=row.id, name=row.name, chunks=count, existing=True)
+                    session.commit()
+                    if self.vector_store is not None and (
+                        row.index_status != "indexed" or row.embedding_model != self.model_id
+                    ):
+                        saved = session.scalars(select(KnowledgeChunk.content).where(
+                            KnowledgeChunk.document_id == row.id).order_by(KnowledgeChunk.position))
+                        self.index_document(session, row, list(saved))
+                    return result
+                session.add_all(KnowledgeChunk(document_id=row.id, position=i, content=text)
+                                for i, text in enumerate(chunks, 1))
                 session.commit()
+            self.index_document(session, row, chunks)
+            return dict(id=row.id, name=row.name, chunks=len(chunks), existing=False)
 
-        if self.vector_store is not None and not already_indexed:
-            metadata = [
-                {
-                    "source": doc_name,
-                    "chunk_index": index,
-                    "file_type": file_type,
-                    "document_id": doc_id,
-                }
-                for index, _ in enumerate(chunks)
-            ]
-            self.vector_store.add(chunks, metadata)
+    def process_bytes(self, filename: str, data: bytes, *, db=None, owner_id="") -> dict[str, Any]:
+        chunks = load_chunks(filename, data, chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
+        file_type = Path(filename).suffix.lower().lstrip(".") or "txt"
+        result = self._save_user(filename, data, chunks, file_type, db, owner_id)
+        return {**result, "filename": result["name"]}
 
-        return {
-            "id": doc_id,
-            "name": doc_name,
-            "filename": doc_name,
-            "chunks": len(chunks),
-            "existing": already_indexed,
-        }
+    def process_upload(self, file_path: str, filename: str, *, db=None, owner_id="") -> dict[str, Any]:
+        return self.process_bytes(filename, Path(file_path).read_bytes(), db=db, owner_id=owner_id)
 
-    def process_upload(self, file_path: str, filename: str, *, db=None) -> dict[str, Any]:
-        """按磁盘文件路径解析并索引文档（兼容原版 electric 接口）。"""
-        logger.info("开始处理 RAG 上传文件: %s", filename)
-        data = Path(file_path).read_bytes()
-        result = self.process_bytes(filename, data, db=db)
-        logger.info("RAG 上传处理完成: %s，chunks=%s", filename, result.get("chunks"))
-        return result
-
-    def process_text(
-        self,
-        text: str,
-        *,
-        source: str,
-        title: str | None = None,
-        file_type: str = "web",
-        db=None,
-    ) -> dict[str, Any]:
-        """将已验证的纯文本/Markdown（如公众号文章）写入混合知识库索引。"""
+    def process_text(self, text: str, *, source: str, title: str | None = None,
+                     file_type: str = "web", db=None, owner_id="") -> dict[str, Any]:
         cleaned = (text or "").strip()
         chunks = split_text(cleaned, chunk_size=CHUNK_SIZE, chunk_overlap=CHUNK_OVERLAP)
         if not chunks:
             raise ValueError("没有可索引的文本内容")
+        name = (title or source or "导入文本").strip()[:255]
+        result = self._save_user(name, cleaned.encode(), chunks, file_type, db, owner_id, source[:1024])
+        return {**result, "source": source}
 
-        digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
-        display_name = (title or source or "导入文本").strip()[:255]
-        doc_id = None
-        already_indexed = False
-
-        with self._db_scope(db) as session:
-            if session is not None:
-                existing = session.scalar(
-                    select(KnowledgeDocument).where(KnowledgeDocument.digest == digest)
-                )
-                if existing is not None:
-                    cnt = int(
-                        session.scalar(
-                            select(func.count(KnowledgeChunk.id)).where(
-                                KnowledgeChunk.document_id == existing.id
-                            )
-                        )
-                        or len(chunks)
-                    )
-                    return {
-                        "id": existing.id,
-                        "name": existing.name,
-                        "source": source,
-                        "chunks": cnt,
-                        "existing": True,
-                    }
-                stmt = (
-                    dialect_insert(session, KnowledgeDocument)
-                    .values(name=display_name, digest=digest)
-                    .on_conflict_do_nothing(index_elements=["digest"])
-                )
-                session.execute(stmt)
-                row = session.scalar(
-                    select(KnowledgeDocument).where(KnowledgeDocument.digest == digest)
-                )
-                doc_id = row.id
-                display_name = row.name
-                indexed = session.scalar(
-                    select(KnowledgeChunk.id)
-                    .where(KnowledgeChunk.document_id == row.id)
-                    .limit(1)
-                )
-                already_indexed = indexed is not None
-                if not already_indexed:
-                    session.add_all(
-                        KnowledgeChunk(document_id=row.id, position=pos, content=chunk)
-                        for pos, chunk in enumerate(chunks, 1)
-                    )
-                session.commit()
-
-        if self.vector_store is not None and not already_indexed:
-            metadata = [
-                {
-                    "source": display_name,
-                    "url": source,
-                    "chunk_index": index,
-                    "file_type": file_type,
-                    "document_id": doc_id,
-                }
-                for index, _ in enumerate(chunks)
-            ]
-            self.vector_store.add(chunks, metadata)
-
-        return {
-            "id": doc_id,
-            "name": display_name,
-            "source": source,
-            "chunks": len(chunks),
-            "existing": already_indexed,
-        }
-
-    def import_folder(self, folder_path: str) -> dict[str, Any]:
+    def import_folder(self, folder_path: str, *, owner_id="") -> dict[str, Any]:
         """批量递归导入文件夹下的多格式知识文档（MD/TXT/PDF/DOCX/CSV/XLSX）。"""
         folder = Path(folder_path)
         if not folder.is_dir():
@@ -333,7 +243,7 @@ class RAGEngine:
                 data = file_path.read_bytes()
                 res = self.process_bytes(
                     str(relative_path).replace("\\", "/"),
-                    data,
+                    data, owner_id=owner_id,
                 )
                 if res.get("existing"):
                     skipped_existing += 1
@@ -349,16 +259,18 @@ class RAGEngine:
             "total_chunks": total_chunks,
         }
 
-    def search(self, query: str, top_k: int = RETRIEVE_TOP_K, *, db=None) -> list[dict[str, Any]]:
+    def search(self, query: str, top_k: int = RETRIEVE_TOP_K, *, db=None,
+               namespaces=None, owner_id=None) -> list[dict[str, Any]]:
         """返回排序后的原始匹配片段列表。"""
-        return self.retriever.retrieve(query[:4000], top_k=top_k, db=db)
+        return self.retriever.retrieve(query[:4000], top_k=top_k, db=db,
+                                       namespaces=namespaces, owner_id=owner_id)
 
-    def answer_question(self, question: str, *, db=None) -> dict[str, Any]:
+    def answer_question(self, question: str, *, db=None, owner_id=None) -> dict[str, Any]:
         """检索知识库并调用 LLM 基于真实片段回答问题。"""
-        if self.chunk_count(db=db) == 0:
+        if self.chunk_count(db=db, owner_id=owner_id) == 0:
             return {"answer": NO_DOCUMENTS_MESSAGE, "sources": [], "mode": self.mode}
 
-        sources = self.retriever.retrieve(question, top_k=RETRIEVE_TOP_K, db=db)
+        sources = self.retriever.retrieve(question, top_k=RETRIEVE_TOP_K, db=db, owner_id=owner_id)
         if not sources or self._is_low_relevance(sources):
             return {
                 "answer": NO_ENOUGH_INFO_MESSAGE,

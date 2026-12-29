@@ -76,6 +76,12 @@ class Settings:
     qwen_base_url: str = "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1"
     qwen_vision_model: str = "qwen4-max"
 
+    rag_embedding_api_key: str = field(default="", repr=False)
+    rag_embedding_provider: str = ""
+    rag_embedding_model: str = ""
+    rag_embedding_base_url: str = ""
+    rag_vector_db_dir: str = ""
+
     @classmethod
     def from_env(cls) -> "Settings":
         load_env_file(PROJECT_ROOT / ".env", override=False)
@@ -96,6 +102,11 @@ class Settings:
             database_url=database_url,
             llm_provider=provider,
             deepseek_key=deepseek_key,
+            rag_embedding_api_key=os.environ.get("RAG_EMBEDDING_API_KEY", "").strip(),
+            rag_embedding_provider=os.environ.get("RAG_EMBEDDING_PROVIDER", "").strip(),
+            rag_embedding_model=os.environ.get("RAG_EMBEDDING_MODEL", "").strip(),
+            rag_embedding_base_url=os.environ.get("RAG_EMBEDDING_BASE_URL", "").strip(),
+            rag_vector_db_dir=os.environ.get("RAG_VECTOR_DB_DIR", "").strip(),
             qwen_api_key=os.environ.get("QWEN_API_KEY", "").strip(),
             qwen_base_url=os.environ.get("QWEN_BASE_URL", "").strip() or cls.qwen_base_url,
             qwen_vision_model=os.environ.get("QWEN_VISION_MODEL", "").strip() or cls.qwen_vision_model,

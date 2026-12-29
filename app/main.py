@@ -33,10 +33,11 @@ from app.deps import get_db, init_session_factory
 from app.env import Settings
 from app.integrations.mcp_client import McpError, market_connection
 from app.memory.factory import build_memory_service
-from app.rag.config import EMBEDDING_MODEL, VECTOR_DB_DIR
-from app.rag.embeddings import try_build_embedding_service
+from app.rag.config import VECTOR_DB_DIR
+from app.rag.embeddings import try_build_cloud_embedding_service
 from app.rag.rag_engine import RAGEngine
 from app.rag.vector_store import VectorStore
+from app.services.workbench_kb import sync_builtin_knowledge
 from app.routes import (
     ad_reports,
     automation,
@@ -83,13 +84,14 @@ def _init_database_and_admin(sessions, settings: Settings) -> None:
         )
 
 
-def _build_hybrid_rag_engine(sessions, llm_client) -> RAGEngine:
-    embedding_service = try_build_embedding_service(EMBEDDING_MODEL)
+def _build_hybrid_rag_engine(sessions, llm_client, settings=None) -> RAGEngine:
+    settings = settings or Settings.from_env()
+    embedding_service = try_build_cloud_embedding_service(settings)
     vector_store = None
     if embedding_service is not None:
         try:
             vector_store = VectorStore(
-                persist_dir=VECTOR_DB_DIR, embedding_service=embedding_service
+                persist_dir=settings.rag_vector_db_dir or VECTOR_DB_DIR, embedding_service=embedding_service
             )
         except Exception:
             logger.warning("Qdrant 向量库初始化失败，已自动回退到 SQLite 检索模式", exc_info=True)
@@ -100,6 +102,8 @@ def _build_hybrid_rag_engine(sessions, llm_client) -> RAGEngine:
         llm_client=llm_client,
         session_factory=sessions,
     )
+    if embedding_service is not None and vector_store is None:
+        engine.index_error = "向量库初始化失败"
     rag.init_rag_engine(engine)
     return engine
 
@@ -128,7 +132,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
         listing_agent=listing_agent,
         research_agent=research_agent,
     )
-    rag_engine = _build_hybrid_rag_engine(sessions, model)
+    rag_engine = _build_hybrid_rag_engine(sessions, model, settings)
     ops_for_scheduler = operations_agent if getattr(model, "api_key", True) else None
     scheduler = AutomationScheduler(sessions, settings, ops_for_scheduler)
     chat_tasks = ChatTaskManager(session_factory=sessions, memory_service=memory)
@@ -136,6 +140,11 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(application: FastAPI):
         init_session_factory(sessions)
+        with sessions() as db:
+            try:
+                sync_builtin_knowledge(rag_engine, db)
+            except Exception:
+                logger.exception("内置知识同步失败")
         worker = None
         stop_plans = asyncio.Event()
         plan_worker = asyncio.create_task(serve_plans(sessions, stop_plans)) if chat_graph.plans_enabled else None
@@ -144,16 +153,22 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
                 worker = asyncio.create_task(scheduler.run())
             yield
         finally:
-            if plan_worker:
-                # to_thread 取消后 SQL 线程仍能运行。先等只读事务结束，再释放连接池。
-                stop_plans.set()
-                await plan_worker
-            if worker:
-                worker.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker
-            await chat_tasks.shutdown()
-            sessions.kw["bind"].dispose()
+            try:
+                if plan_worker:
+                    # to_thread 取消后 SQL 线程仍能运行。先等只读事务结束，再释放连接池。
+                    stop_plans.set()
+                    await plan_worker
+                if worker:
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
+                await chat_tasks.shutdown()
+            finally:
+                try:
+                    if rag_engine.vector_store is not None:
+                        rag_engine.vector_store.close()
+                finally:
+                    sessions.kw["bind"].dispose()
 
     application = FastAPI(title="电商 Agent 运营工作台", version="2.0.0", lifespan=lifespan)
     application.state.settings = settings

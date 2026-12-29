@@ -1,7 +1,9 @@
 """Qdrant 向量库管理（原版 electric 逻辑 + 按来源删除与本地嵌入式/远程兼容）。"""
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
 import uuid
 from pathlib import Path
 
@@ -17,7 +19,7 @@ from qdrant_client.models import (
 )
 
 from app.rag.config import QDRANT_COLLECTION, QDRANT_URL
-from app.rag.embeddings import EmbeddingService
+from app.rag.embeddings import CloudEmbeddingService, EmbeddingService
 
 logger = logging.getLogger(__name__)
 
@@ -25,52 +27,61 @@ logger = logging.getLogger(__name__)
 class VectorStore:
     """封装 Qdrant 的写入、检索、按文档删除与清空操作。"""
 
-    def __init__(self, persist_dir: str, embedding_service: EmbeddingService) -> None:
+    def __init__(self, persist_dir: str, embedding_service: CloudEmbeddingService | EmbeddingService) -> None:
         self.persist_dir = persist_dir
         self.embedding_service = embedding_service
         self.collection_name = QDRANT_COLLECTION
+        model = getattr(embedding_service, "model_id", "")
+        if model:
+            slug = re.sub("[^a-zA-Z0-9_-]", "_", model)[:80]
+            tag = hashlib.sha256(model.encode()).hexdigest()[:10]
+            self.collection_name += f"_{slug}_{tag}_{embedding_service.dimension()}"
         self.client = self._build_client(persist_dir)
-        self._ensure_collection()
+        try:
+            self._ensure_collection()
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self.client.close()
 
     def add(self, chunks: list[str], metadata: list[dict]) -> int:
-        """向向量库添加文本块，返回添加数量。"""
         if len(chunks) != len(metadata):
             raise ValueError("chunks 和 metadata 长度必须一致")
-        if not chunks:
-            return 0
-
-        embeddings = self.embedding_service.encode(chunks)
-        points = [
-            PointStruct(
-                id=str(uuid.uuid4()),
-                vector=embedding,
-                payload={
-                    **item_metadata,
-                    "content": chunk,
-                },
-            )
-            for chunk, embedding, item_metadata in zip(chunks, embeddings, metadata)
-        ]
-
-        self.client.upsert(
-            collection_name=self.collection_name,
-            points=points,
-            wait=True,
-        )
-        logger.info("已写入 Qdrant 文档块: %s", len(chunks))
+        for start in range(0, len(chunks), 10):
+            batch = chunks[start:start + 10]
+            vectors = self.embedding_service.encode(batch)
+            points = []
+            for i, (chunk, vector) in enumerate(zip(batch, vectors, strict=True), start):
+                payload = {"namespace": "user", "owner_id": "", "chunk_index": i,
+                           **metadata[i], "content": chunk}
+                doc_id = payload.get("document_id") or payload.get("source")
+                key = f"aura/rag/{doc_id}/{payload['chunk_index']}"
+                points.append(PointStruct(id=str(uuid.uuid5(uuid.NAMESPACE_URL, key)),
+                                          vector=vector, payload=payload))
+            self.client.upsert(collection_name=self.collection_name, points=points, wait=True)
         return len(chunks)
 
-    def search(self, query: str, top_k: int = 5) -> list[dict]:
-        """检索相似文本块。"""
-        if top_k <= 0 or self.count() == 0:
+    def search(self, query: str, top_k: int = 5, *, namespaces: list[str] | None = None,
+               owner_id: str | None = None) -> list[dict]:
+        scopes = ["user"] if namespaces is None else namespaces
+        conditions = []
+        for namespace in scopes:
+            must = [FieldCondition(key="namespace", match=MatchValue(value=namespace))]
+            if namespace == "user" and owner_id is not None:
+                must.append(FieldCondition(key="owner_id", match=MatchValue(value=owner_id)))
+            conditions.append(Filter(must=must))
+        if top_k <= 0 or not conditions:
             return []
-
-        query_embedding = self.embedding_service.encode([query])[0]
+        scope = Filter(should=conditions)
+        if not self.client.count(collection_name=self.collection_name, count_filter=scope).count:
+            return []
+        service = self.embedding_service
+        vector = service.encode_query(query) if hasattr(service, "encode_query") else service.encode([query])[0]
         result = self.client.query_points(
-            collection_name=self.collection_name,
-            query=query_embedding,
-            limit=top_k,
-            with_payload=True,
+            collection_name=self.collection_name, query=vector, limit=top_k,
+            query_filter=scope, with_payload=True,
         )
 
         rows: list[dict] = []
@@ -84,6 +95,9 @@ class VectorStore:
             rows.append(
                 {
                     "ref": ref,
+                    "document_id": doc_id,
+                    "namespace": payload.get("namespace", "user"),
+                    "owner_id": payload.get("owner_id", ""),
                     "name": source,
                     "source": source,
                     "position": chunk_index + 1,
@@ -95,6 +109,24 @@ class VectorStore:
                 }
             )
         return rows
+
+    def has_document(self, document_id: int, chunk_count: int) -> bool:
+        result = self.client.count(
+            collection_name=self.collection_name, exact=True,
+            count_filter=Filter(must=[
+                FieldCondition(key="document_id", match=MatchValue(value=document_id))
+            ]),
+        )
+        return result.count == chunk_count
+
+    def delete_by_document_id(self, document_id: int) -> None:
+        self.client.delete(
+            collection_name=self.collection_name,
+            points_selector=FilterSelector(filter=Filter(must=[
+                FieldCondition(key="document_id", match=MatchValue(value=document_id))
+            ])),
+            wait=True,
+        )
 
     def delete_by_source(self, source: str) -> None:
         """按文档来源删除向量库中关联片段。"""
@@ -148,12 +180,7 @@ class VectorStore:
 
         actual_dimension = self._get_collection_dimension()
         if actual_dimension != expected_dimension:
-            logger.warning(
-                "Qdrant collection 维度不匹配，重建 collection: actual=%s expected=%s",
-                actual_dimension,
-                expected_dimension,
-            )
-            self._recreate_collection()
+            raise ValueError(f"向量维度不匹配，保留原集合 {self.collection_name}")
 
     def _create_collection(self) -> None:
         logger.info("创建 Qdrant collection: %s", self.collection_name)
@@ -164,14 +191,6 @@ class VectorStore:
                 distance=Distance.COSINE,
             ),
         )
-
-    def _recreate_collection(self) -> None:
-        try:
-            self.client.delete_collection(self.collection_name)
-        except Exception as exc:
-            logger.exception("删除 Qdrant collection 失败: %s", self.collection_name)
-            raise RuntimeError(f"Qdrant collection 重建失败: {self.collection_name}") from exc
-        self._create_collection()
 
     def _get_collection_dimension(self) -> int:
         collection = self.client.get_collection(self.collection_name)

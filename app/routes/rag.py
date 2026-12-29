@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,9 +14,6 @@ from app.importers.tabular import MAX_UPLOAD_BYTES
 from app.importers.wechat_article import article_to_markdown, fetch_wechat_article
 from app.rag.config import ALLOWED_EXTENSIONS
 from app.rag.rag_engine import RAGEngine
-
-if TYPE_CHECKING:
-    pass
 
 router = APIRouter(prefix="/api/rag", tags=["知识库"])
 
@@ -70,35 +66,44 @@ def _resolve_engine(request: Request) -> RAGEngine:
 @router.get("/health")
 def health(
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ) -> dict:
     engine = _resolve_engine(request)
+    reason = (getattr(engine.embedding_service, "last_error", "") or engine.retriever.last_error
+              or engine.index_error)
+    label = "混合检索正常" if engine.vector_store is not None else "关键词检索"
     return {
         "status": "ok",
+        "status_label": "向量服务暂不可用，已降级" if reason else label,
+        "degraded_reason": reason,
         "mode": engine.mode,
-        "document_count": engine.document_count(db=db),
-        "chunk_count": engine.chunk_count(db=db),
+        "document_count": engine.document_count(db=db, owner_id=user.username),
+        "chunk_count": engine.chunk_count(db=db, owner_id=user.username),
     }
 
 
 @router.get("/documents")
 def list_documents(
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
+    include_builtin: bool = False,
 ) -> list[dict]:
-    return _resolve_engine(request).list_documents(db=db)
+    scopes = ("user", "system", "domain") if include_builtin else ("user",)
+    return _resolve_engine(request).list_documents(
+        db=db, owner_id=user.username, namespaces=scopes
+    )
 
 
 @router.delete("/documents/{doc_id}")
 def delete_document(
     doc_id: int,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ) -> dict:
-    deleted = _resolve_engine(request).delete_document(doc_id, db=db)
+    deleted = _resolve_engine(request).delete_document(doc_id, db=db, owner_id=user.username)
     if not deleted:
         raise HTTPException(status_code=404, detail="知识文档不存在")
     return {"deleted": True, "id": doc_id}
@@ -108,20 +113,24 @@ def delete_document(
 def search_knowledge(
     q: str,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
+    include_builtin: bool = False,
 ) -> list[dict]:
     cleaned = (q or "").strip()
     if not cleaned:
         return []
-    return _resolve_engine(request).search(cleaned[:4000], db=db)
+    scopes = ("user", "system", "domain") if include_builtin else ("user",)
+    return _resolve_engine(request).search(
+        cleaned[:4000], db=db, owner_id=user.username, namespaces=scopes
+    )
 
 
 @router.post("/upload")
 def upload_document(
     request: Request,
     file: UploadFile = File(...),
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ) -> dict:
     name = PurePosixPath((file.filename or "").replace("\\", "/")).name
@@ -137,7 +146,7 @@ def upload_document(
     if len(data) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="文件超过 10 MB")
     try:
-        result = _resolve_engine(request).process_bytes(name, data, db=db)
+        result = _resolve_engine(request).process_bytes(name, data, db=db, owner_id=user.username)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -149,10 +158,10 @@ def upload_document(
 def import_folder(
     body: ImportFolderRequest,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
 ) -> dict:
     try:
-        result = _resolve_engine(request).import_folder(body.folder_path)
+        result = _resolve_engine(request).import_folder(body.folder_path, owner_id=user.username)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -164,7 +173,7 @@ def import_folder(
 def import_wechat(
     body: ImportWechatRequest,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ) -> dict:
     try:
@@ -175,7 +184,7 @@ def import_wechat(
             source=article.url,
             title=title_label,
             file_type="wechat",
-            db=db,
+            db=db, owner_id=user.username,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -195,11 +204,11 @@ def import_wechat(
 def rag_chat(
     body: RagChatRequest,
     request: Request,
-    _: UserInfo = Depends(get_current_user),
+    user: UserInfo = Depends(get_current_user),
     db=Depends(get_db),
 ) -> RagChatResponse:
     try:
-        result = _resolve_engine(request).answer_question(body.question, db=db)
+        result = _resolve_engine(request).answer_question(body.question, db=db, owner_id=user.username)
     except ModelError:
         raise
     except HTTPException:

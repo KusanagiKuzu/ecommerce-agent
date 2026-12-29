@@ -2595,24 +2595,12 @@ function WorkbenchContent() {
                 <p className="break-words">{summary}{warning ? "你可以直接在下方输入商品或品类关键词。" : "你可以直接回复「帮我补齐」，我会调整方案。"}</p>
               </aside>
             )}
-            {!viewingInstance && (
-              <div role="group" aria-label="交流模式" className="inline-flex gap-0.5 rounded-lg border border-[#E6E4DD] bg-[#F8F7F4] p-0.5">
-                {(["plan", "chat"] as const).map(mode => (
-                  <button key={mode} type="button" aria-pressed={chatMode === mode} disabled={composing}
-                    onClick={() => setChatMode(mode)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors motion-reduce:transition-none ${chatMode === mode
-                      ? "bg-[#161614] text-white" : "text-[#5C5B56] hover:bg-white"}`}>
-                    {mode === "plan" ? "方案模式" : "对话模式"}
-                  </button>
-                ))}
-              </div>
-            )}
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 handleSend();
               }}
-              className="rounded-lg px-3.5 py-2 bg-[#FFFFFF] border border-[#E6E4DD] focus-within:border-[#161614] flex items-center gap-2 focus-within:shadow-[0_3px_12px_rgba(22,22,20,0.08)] transition-[border-color,box-shadow] motion-reduce:transition-none"
+              className="rounded-xl border border-[#DFDDD6] bg-[#FFFFFF] shadow-[0_2px_8px_rgba(22,22,20,0.04)] transition-[border-color,box-shadow] focus-within:border-[#161614] focus-within:shadow-[0_6px_20px_rgba(22,22,20,0.08)] motion-reduce:transition-none"
             >
               <input
                 type="text"
@@ -2622,16 +2610,48 @@ function WorkbenchContent() {
                 placeholder={chatMode === "chat"
                   ? "提问、分析店铺数据或讨论思路（不会改动右侧方案）"
                   : "说一个商品、指标或市场，自动编排右侧方案"}
-                className="min-w-0 flex-1 bg-transparent text-[13px] text-[#161614] placeholder:text-[#8A8882] outline-none"
+                className="w-full bg-transparent px-3.5 pt-3 pb-2.5 text-[13px] leading-relaxed text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
-              <button
-                type="submit"
-                disabled={busy || !input.trim()}
-                className={`shrink-0 rounded-md p-2 transition-colors ${input.trim() ? "bg-[#161614] text-white" : "text-[#8A8882]"}`}
-                title="发送"
-              >
-                <Send className="h-4 w-4" strokeWidth={1.6} />
-              </button>
+              <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-2.5 py-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  {!viewingInstance && (
+                    <>
+                      <div role="group" aria-label="交流模式" className="relative inline-flex shrink-0 items-center rounded-lg border border-[#E8E6DF] bg-[#F4F3EE] p-0.5">
+                        {(["plan", "chat"] as const).map(mode => {
+                          const active = chatMode === mode;
+                          const Icon = mode === "plan" ? Layers : MessageSquare;
+                          return (
+                            <button key={mode} type="button" aria-pressed={active} disabled={composing}
+                              onClick={() => setChatMode(mode)}
+                              className={`relative z-10 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 ${active
+                                ? "text-[#161614]" : "text-[#6E6C66] hover:text-[#161614]"}`}>
+                              {active && (
+                                <motion.span layoutId="composer-mode-pill" transition={{ duration: 0.2, ease: WB_EASE }}
+                                  className="absolute inset-0 -z-10 rounded-md border border-[#E2DFD7] bg-[#FFFFFF] shadow-[0_1px_2px_rgba(22,22,20,0.07)]" />
+                              )}
+                              <Icon aria-hidden="true" className={`size-3.5 ${active && mode === "plan" ? "text-[#0F5C43]" : ""}`} strokeWidth={1.75} />
+                              {mode === "plan" ? "方案模式" : "对话模式"}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <span className="hidden truncate text-[11px] text-[#8A8882] sm:inline">
+                        {chatMode === "chat" ? "仅对话，不改方案" : "自动编排方案"}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  disabled={busy || !input.trim()}
+                  className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors active:scale-[0.96] motion-reduce:transition-none ${input.trim()
+                    ? chatMode === "plan" ? "bg-[#0F5C43] text-white hover:bg-[#0B4A35]" : "bg-[#161614] text-white hover:bg-[#2A2A27]"
+                    : "bg-[#F4F3EE] text-[#9C9A93]"}`}
+                  title="发送"
+                >
+                  <Send className="size-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
             </form>
           </div>
         </aside>

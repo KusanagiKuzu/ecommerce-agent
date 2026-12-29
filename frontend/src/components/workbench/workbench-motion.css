@@ -79,6 +79,26 @@
 @keyframes wb-slide-in { from { transform: translateX(100%); } }
 @keyframes wb-slide-out { to { transform: translateX(100%); } }
 
+.wb-dialog-overlay, .wb-dialog-panel {
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  animation-fill-mode: both;
+}
+.wb-dialog-panel { transform: translate(-50%, -50%); }
+:is(.wb-dialog-overlay, .wb-dialog-panel)[data-state="open"] { animation-duration: 180ms; }
+:is(.wb-dialog-overlay, .wb-dialog-panel)[data-state="closed"] { animation-duration: 130ms; }
+.wb-dialog-overlay[data-state="open"] { animation-name: wb-fade-in; }
+.wb-dialog-overlay[data-state="closed"] { animation-name: wb-fade-out; }
+.wb-dialog-panel[data-state="open"] { animation-name: wb-dialog-in; }
+.wb-dialog-panel[data-state="closed"] { animation-name: wb-dialog-out; }
+@keyframes wb-dialog-in {
+  from { opacity: 0; transform: translate(-50%, -50%) scale(0.97) translateY(6px); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+@keyframes wb-dialog-out {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+  to { opacity: 0; transform: translate(-50%, -50%) scale(0.97) translateY(6px); }
+}
+
 @keyframes wb-block-enter {
   from { opacity: 0; transform: translateY(14px); }
   to { opacity: 1; transform: translateY(0); }
@@ -101,5 +121,6 @@
   .wb-scan-line::before, .wb-shimmer, .wb-dot { animation: none; }
   .wb-scan-line::before { width: 100%; }
   :is(.wb-drawer-panel, .wb-drawer-overlay)[data-state] { animation: none; }
+  :is(.wb-dialog-panel, .wb-dialog-overlay)[data-state] { animation: none; }
   .wb-actions, .wb-scroll * { transition-duration: 1ms; }
 }

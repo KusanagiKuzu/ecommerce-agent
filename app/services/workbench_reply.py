@@ -69,10 +69,19 @@ def sanitize_assistant_reply(reply: str, *, mode: str, playbook: dict | None = N
     return _plain_lines(text.replace("`", ""))
 
 
+_SYSTEM_HELP_RE = re.compile(
+    r"咋用|怎么用|不会用|新手|啥是方案|什么是方案|怎么生成方案|对话模式|方案模式|搜索量|缓存|积分|抖音.*(?:评论|评价)"
+)
+
+
 def build_kb_fallback_reply(kb_hits: list[dict], *, chat_mode: str, products: list[dict] | None = None,
                             message: str = "") -> str:
+    if not _SYSTEM_HELP_RE.search(message or ""):
+        return ""
     paragraphs = []
     for hit in kb_hits:
+        if hit.get("namespace") != "system" or float(hit.get("score") or 0.0) < 0.45:
+            continue
         content = hit.get("content") or hit.get("text") or ""
         clean = sanitize_assistant_reply(content, mode="chat")
         if not clean or clean in paragraphs:

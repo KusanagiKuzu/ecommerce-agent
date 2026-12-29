@@ -326,6 +326,99 @@ class WorkbenchPhase2Tests(unittest.TestCase):
         self.assertEqual(plan2["target"]["keyword"], "针织")
         self.assertEqual(plan2["blocks"][1]["params"]["keyword"], "针织")
 
+    def test_agentic_rag_loop_critiques_retries_and_caps_rounds(self) -> None:
+        sessions, engine = self._setup_db_and_kb()
+
+        class _ToolLLM:
+            api_key = "test-key"
+
+            def __init__(self) -> None:
+                self.calls = []
+                self._step = 0
+
+            def complete(self, messages, *, structured=False, tools=None, tool_choice="auto", concise=False):
+                self.calls.append({"messages": list(messages), "structured": structured, "has_tools": bool(tools)})
+                self._step += 1
+                if self._step == 1:
+                    # Round 1: imprecise query
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_knowledge",
+                                    "arguments": json.dumps({"query": "不存在的词xyz", "scope": "domain"}, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                if self._step == 2:
+                    # Round 2: LLM critiques empty result and retries with accurate system query
+                    return {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_2",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_knowledge",
+                                    "arguments": json.dumps({"query": "抖音官方买家评价", "scope": "system"}, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    }
+                # Final forced structured answer (tools=None, structured=True)
+                assert structured is True
+                assert tools is None
+                tool_msgs = [m["content"] for m in messages if m.get("role") == "tool"]
+                assert len(tool_msgs) == 2
+                assert "抖音" in tool_msgs[1]
+                return {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"mode": "chat", "assistant_reply": "当前数据源不提供抖音官方买家评价，只能参考公开讨论。"},
+                        ensure_ascii=False,
+                    ),
+                }
+
+        llm = _ToolLLM()
+        with sessions() as db:
+            res = compose_playbook(
+                llm,
+                "怎么看不到抖音买家吐槽",
+                {"id": "p1", "name": "新方案", "blocks": [], "target": {}},
+                ["甲店"],
+                db=db,
+                chat_mode="chat",
+                rag_engine=engine,
+                owner_id="alice",
+            )
+        self.assertEqual(res["mode"], "chat")
+        self.assertIn("抖音官方买家评价", res["reply"])
+        self.assertEqual(len(llm.calls), 3)
+
+    def test_timeout_fallback_never_dumps_irrelevant_rag_slices(self) -> None:
+        sessions, engine = self._setup_db_and_kb()
+        llm = _ScriptedLLM([ModelError("ReadTimeout")])
+        with sessions() as db:
+            res = compose_playbook(
+                llm,
+                "今天有点累，随便聊聊女装生意",
+                {"id": "p1", "name": "新方案", "blocks": [], "target": {}},
+                ["甲店"],
+                db=db,
+                chat_mode="chat",
+                rag_engine=engine,
+                owner_id="alice",
+            )
+        self.assertEqual(res["mode"], "chat")
+        self.assertIn("响应超时", res["reply"])
+        self.assertNotIn("搜索量", res["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

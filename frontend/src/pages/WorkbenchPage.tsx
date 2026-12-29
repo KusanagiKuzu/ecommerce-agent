@@ -2106,7 +2106,7 @@ function WorkbenchContent() {
     if (!currentPlan || busy) return;
     const count = chat[idx].role === "user" && chat[idx + 1]?.role === "assistant" ? 2 : 1;
     setChatEdit(undefined);
-    const updateHistory = chatMode === "chat" || !currentPlan.id ? activate : queueSave;
+    const updateHistory = !currentPlan.id ? activate : queueSave;
     updateHistory({ ...currentPlan, chat_history: [...chat.slice(0, idx), ...chat.slice(idx + count)] });
   }
 
@@ -2127,9 +2127,8 @@ function WorkbenchContent() {
       return { id, role, text };
     }
     const history = [...baseHistory, newMessage("user", text)];
-    const updateHistory = chatMode === "chat" ? activate : queueSave;
-    if (current.id) updateHistory({ ...playbook, chat_history: history });
-    else activate({ ...playbook, chat_history: history });
+    const updateHistory = current.id ? queueSave : activate;
+    updateHistory({ ...playbook, chat_history: history });
     try {
       const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
         mode?: "chat" | "plan";

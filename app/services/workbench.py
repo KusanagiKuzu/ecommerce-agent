@@ -1114,8 +1114,12 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
     context = {"products": products, "last_outputs": _output_summaries(current_playbook.get("last_outputs"))}
     plan_input = {k: v for k, v in current_playbook.items() if k not in ("last_outputs", "chat_history")}
     current_validation = validate_playbook_composition(plan_input)
+    use_agentic_rag = bool(
+        rag_engine is not None and db is not None and llm and getattr(llm, "api_key", True)
+        and callable(getattr(llm, "complete", None))
+    )
     kb_result = {}
-    if rag_engine is not None and db is not None:
+    if rag_engine is not None and db is not None and not use_agentic_rag:
         try:
             from .workbench_kb import retrieve_workbench_knowledge
 
@@ -1146,7 +1150,9 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
 
     result = _compose(llm, message, plan_input, current_validation, available_stores,
                       custom_modules, context, store, chat_mode=chat_mode, history=history,
-                      kb_result=kb_result, brief=brief.model_dump() if brief else None)
+                      kb_result=kb_result, brief=brief.model_dump() if brief else None,
+                      rag_engine=rag_engine if use_agentic_rag else None,
+                      db=db if use_agentic_rag else None, owner_id=owner_id)
     result.setdefault("mode", "plan")
     if result["mode"] == "chat":
         return answer(result["reply"])
@@ -1226,9 +1232,13 @@ def _compose(
     history: list[dict] | None = None,
     kb_result: dict | None = None,
     brief: dict | None = None,
+    rag_engine: Any = None,
+    db: Any = None,
+    owner_id: str = "",
 ) -> dict[str, Any]:
     from .workbench_brief import is_whole_store_request
     from .workbench_prompts import build_chat_system_prompt, build_plan_assembler_system_prompt
+    from .workbench_rag_loop import run_agentic_compose
     from .workbench_reply import build_kb_fallback_reply
 
     edit = re.search(r"新建|创建|修改|调整|增加|新增|添加|插入|加入|删除|移除|改成|改为|换成|加个|加一|设计开发|开发新品|做.*方案|进行分析|编排|加上|去掉|设置|每\s*\d+\s*(分钟|小时)", message)
@@ -1237,8 +1247,17 @@ def _compose(
         message,
     )
 
-    def fallback():
+    def fallback(model_failed: bool = False):
         kb_hits = (kb_result or {}).get("hits", [])
+        if not kb_hits and rag_engine is not None and db is not None:
+            try:
+                from .workbench_kb import retrieve_workbench_knowledge
+
+                kb_hits = retrieve_workbench_knowledge(
+                    rag_engine, db, message, chat_mode=chat_mode, owner_id=owner_id, top_k=3,
+                ).get("hits", [])
+            except Exception:
+                kb_hits = []
         if kb_hits:
             reply = build_kb_fallback_reply(kb_hits, chat_mode=chat_mode, products=context["products"], message=message)
             if reply:
@@ -1248,6 +1267,8 @@ def _compose(
             if products and (store or listing or re.search(r"店铺|店内|本店|全店|商品|产品|销量|销售额|热销", message)
                              or any(p.get("name") and p["name"] in message for p in products)):
                 return {"mode": "chat", "reply": _product_reply(products)}
+            if model_failed:
+                return {"mode": "chat", "reply": "当前模型响应超时或连接异常，请稍后重试，或在右上角「数据源与设置」检查模型配置。"}
             return {"mode": "chat", "reply": "暂时无法分析这个问题。如需生成方案，请切换到「方案模式」。"}
         if not store and re.fullmatch(r"(?:请)?(?:帮我)?(?:做|创建|新建|设计)(?:一?[个份套])?(?:选品|商品分析|市场分析)?方案[。]?", message.strip()):
             return {"mode": "chat", "reply": _SCOPE_QUESTION}
@@ -1282,31 +1303,37 @@ def _compose(
         return fallback()
 
     kb_context = (kb_result or {}).get("context_text", "")
+    has_kb_tool = bool(rag_engine is not None and db is not None and callable(getattr(llm, "complete", None)))
     system_prompt = (
-        build_chat_system_prompt(bool(kb_context)) if chat_mode == "chat"
+        build_chat_system_prompt(bool(kb_context), has_kb_tool=has_kb_tool) if chat_mode == "chat"
         else build_plan_assembler_system_prompt(
             json.dumps({k: sorted(v) for k, v in ALLOWED_BLOCK_PARAMS.items()}),
-            bool(brief), bool(kb_context),
+            bool(brief), bool(kb_context), has_kb_tool=has_kb_tool,
         )
     )
-    user_payload = json.dumps(
-        {
-            "user_message": message,
-            "chat_history": history or [],
-            **({"knowledge_context": kb_context} if kb_context else {}),
-            **({"normalized_brief": brief} if brief else {}),
-            "current_playbook": current_playbook,
-            "current_validation": current_validation,
-            "available_stores": available_stores,
-            **({"resolved_store": store} if store else {}),
-            "readonly_context": context,
-            "custom_modules": [{"id": c["id"], "name": c["name"], "description": c.get("description", "")} for c in (custom_modules or [])],
-            "capability_matrix": CAPABILITY_MATRIX,
-        },
-        ensure_ascii=False,
-    )
+    user_payload_dict = {
+        "user_message": message,
+        "chat_history": history or [],
+        **({"knowledge_context": kb_context} if kb_context and not has_kb_tool else {}),
+        **({"normalized_brief": brief} if brief else {}),
+        "current_playbook": current_playbook,
+        "current_validation": current_validation,
+        "available_stores": available_stores,
+        **({"resolved_store": store} if store else {}),
+        "readonly_context": context,
+        "custom_modules": [{"id": c["id"], "name": c["name"], "description": c.get("description", "")} for c in (custom_modules or [])],
+        "capability_matrix": CAPABILITY_MATRIX,
+    }
     try:
-        raw = llm.generate(system_prompt, user_payload, structured=True)
+        raw, _tool_hits = run_agentic_compose(
+            llm,
+            system_prompt=system_prompt,
+            user_payload=user_payload_dict,
+            rag_engine=rag_engine if has_kb_tool else None,
+            db=db if has_kb_tool else None,
+            owner_id=owner_id,
+            max_search_rounds=2,
+        )
         parsed = _extract_json_object(raw)
         if not parsed:
             return fallback()
@@ -1380,7 +1407,7 @@ def _compose(
         if re.search(r"(?i)key|token|bearer|password|secret|sk-|https?://|authorization", detail):
             detail = "[已隐藏]"
         logger.warning("compose_playbook fallback: %s: %s", type(exc).__name__, detail)
-        return fallback()
+        return fallback(model_failed=True)
 
 
 # ==================== 真实 KlearData run() 通道与本地查询 ====================

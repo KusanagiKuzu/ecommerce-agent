@@ -25,11 +25,17 @@ _KB = (
     "依据 knowledge_context 的事实准确回答，用自己的话解释，不能编造模块名，"
     "不要照抄 [使用说明 · ...] 等来源标签。"
 )
+_AGENTIC_KB = (
+    "你配有按需检索工具 search_knowledge。仅在需要核对工作台功能、数据口径、模块规则、经营方法或用户文档时调用；"
+    "若仅分析当前店铺已有数据或普通聊天，无需调用。拿到检索切片后先自行审查是否切题且与当前对话无矛盾："
+    "不相关就直接丢弃，搜偏了就换更精准的关键词重搜一次（最多 2 轮），绝不硬套无关切片，也不要照抄来源标签。"
+)
 
 
-def build_chat_system_prompt(has_kb: bool) -> str:
+def build_chat_system_prompt(has_kb: bool, *, has_kb_tool: bool = False) -> str:
+    kb_rule = _AGENTIC_KB if has_kb_tool else (_KB if has_kb else "")
     return (
-        _STYLE + _EMPTY_RESULTS + (_KB if has_kb else "")
+        _STYLE + _EMPTY_RESULTS + kb_rule
         + "当前为「对话模式」，只回答、诊断和给建议。严禁创建、修改右侧方案或声称已操作。"
         "根据 readonly_context.products 和前序结果回答，商品按全部已导入日期汇总，最多 30 款。"
         "问到如何创建或修改方案时，推荐符合目标的真实组合，如先用「跨市场热度与搜索量」看需求，"
@@ -57,8 +63,11 @@ def build_brief_system_prompt() -> str:
     )
 
 
-def build_plan_assembler_system_prompt(allowed_params_json: str, has_brief: bool, has_kb: bool) -> str:
-    guidance = _STYLE + _EMPTY_RESULTS + (_KB if has_kb else "")
+def build_plan_assembler_system_prompt(
+    allowed_params_json: str, has_brief: bool, has_kb: bool, *, has_kb_tool: bool = False
+) -> str:
+    kb_rule = _AGENTIC_KB if has_kb_tool else (_KB if has_kb else "")
+    guidance = _STYLE + _EMPTY_RESULTS + kb_rule
     if has_brief:
         guidance += "依据 normalized_brief 编排目标、平台和子任务，用户本轮明确要求优先。"
     guidance += "assistant_reply 用模块中文名简述每阶段安排了什么、为什么，区分安排和实际运行。"

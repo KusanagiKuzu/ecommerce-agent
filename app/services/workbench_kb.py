@@ -124,3 +124,42 @@ def retrieve_workbench_knowledge(engine, db, message: str, *, chat_mode: str,
         parts.append(f"【{label} · {source}】\n{content}")
     result["context_text"] = "\n\n".join(parts)
     return result
+
+
+def search_workbench_knowledge_direct(
+    engine,
+    db,
+    *,
+    query: str,
+    scope: str = "all",
+    owner_id: str = "",
+    top_k: int = 3,
+) -> list[dict]:
+    """供 Agentic RAG 工具按模型改写后的精准查询词和指定知识域直接检索。"""
+    cleaned = (query or "").strip()
+    if not cleaned or engine is None or db is None or top_k <= 0:
+        return []
+    scope_map = {
+        "system": ("system",),
+        "domain": ("domain",),
+        "user": ("user",),
+        "all": ("system", "domain", "user"),
+    }
+    scopes = scope_map.get(scope, ("system", "domain", "user"))
+    aliases = {
+        "cvr": "转化率", "aov": "客单价", "kleardata": "外部查询积分",
+        "market_insight": "市场解析与评价", "product_design": "新品设计与开发方案",
+        "market_trend": "跨市场热度与搜索量", "product_list": "热销商品列表分析",
+    }
+    normalized = re.sub(r"[a-zA-Z_]+", lambda m: aliases.get(m[0].lower(), m[0]), cleaned)
+    raw_hits = engine.search(normalized, db=db, namespaces=scopes, owner_id=owner_id, top_k=top_k)
+    return [
+        {
+            "namespace": hit.get("namespace", "user"),
+            "source": " ".join((hit.get("source") or hit.get("name") or "").split()),
+            "score": float(hit.get("score") or 0.0),
+            "content": (hit.get("content") or hit.get("text") or "").strip(),
+        }
+        for hit in raw_hits[:top_k]
+        if (hit.get("content") or hit.get("text") or "").strip() and float(hit.get("score") or 0.0) >= 0.32
+    ]

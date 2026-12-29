@@ -456,6 +456,44 @@ class WorkbenchPhase2Tests(unittest.TestCase):
                 msg=f"Should not run brief stage for question: {q}",
             )
 
+    def test_agentic_rag_reformats_non_json_prose_instead_of_falling_back(self) -> None:
+        sessions, engine = self._setup_db_and_kb()
+
+        class _ProseThenJsonLLM:
+            api_key = "test-key"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(self, messages, *, structured=False, tools=None, tool_choice="auto", concise=False):
+                self.calls += 1
+                if not structured:
+                    return {"role": "assistant", "content": "你说的对，刚才的竞品对比只接了全店热销榜。"}
+                return {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {"mode": "chat", "assistant_reply": "你说的对，刚才的竞品对比只接了全店热销榜，我马上帮你加上外部市场热销商品列表。"},
+                        ensure_ascii=False,
+                    ),
+                }
+
+        llm = _ProseThenJsonLLM()
+        with sessions() as db:
+            res = compose_playbook(
+                llm,
+                "你的方案有问题吧，为什么横向对比的是我的店铺商品",
+                {"id": "p1", "name": "天猫店铺热门商品分析", "blocks": [], "target": {"store": "甲店"}},
+                ["甲店"],
+                db=db,
+                chat_mode="auto",
+                rag_engine=engine,
+                owner_id="alice",
+            )
+        self.assertEqual(llm.calls, 2)
+        self.assertEqual(res["mode"], "chat")
+        self.assertIn("外部市场热销商品列表", res["reply"])
+        self.assertNotIn("以下商品按全部已导入日期汇总", res["reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

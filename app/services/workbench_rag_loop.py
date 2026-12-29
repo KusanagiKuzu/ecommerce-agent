@@ -108,7 +108,20 @@ def run_agentic_compose(
         )
         tool_calls = msg.get("tool_calls") if isinstance(msg, dict) else None
         if not tool_calls:
-            return answer_text(msg), collected_hits
+            text = answer_text(msg).strip()
+            # 启用 tools 时部分模型会直接返回纯中文而非 JSON；补做一次 structured=True 格式化，绝不误跌入 fallback。
+            if text.startswith("{") and text.endswith("}"):
+                return text, collected_hits
+            try:
+                json.loads(text)
+                return text, collected_hits
+            except ValueError:
+                pass
+            if text:
+                messages.append({"role": "assistant", "content": text})
+                messages.append({"role": "user", "content": "请严格按系统提示要求的 JSON 格式输出你刚才的完整回复，不要省略任何模块或说明。"})
+            final_msg = complete_fn(messages, structured=True)
+            return answer_text(final_msg), collected_hits
 
         messages.append(
             {

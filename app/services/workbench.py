@@ -1135,7 +1135,7 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
                 "playbook": current_playbook, "needs_approval": False}
 
     brief = None
-    if (chat_mode == "plan" and llm and getattr(llm, "api_key", True)
+    if (chat_mode in ("plan", "auto") and llm and getattr(llm, "api_key", True)
             and should_run_brief_stage(message, history, plan_input, current_validation, available_stores)):
         brief = normalize_plan_brief(
             llm, message=message, history=history, current_playbook=plan_input,

@@ -4,18 +4,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from app.auth.dependencies import get_current_user
+from app.agents.llm import build_llm_client
+from app.auth.dependencies import get_current_admin, get_current_user
 from app.auth.schemas import UserInfo
 from app.deps import get_db
-from app.integrations import browser_capture
 from app.routes import chat, competitors
 from app.services import business_plans, workbench as svc
 
@@ -26,37 +26,46 @@ router = APIRouter(
 )
 
 
-class BrowserOpenRequest(BaseModel):
-    url: str = Field(default="https://www.taobao.com", max_length=4096)
+class ModelRequest(BaseModel):
+    role: Literal["text_llm", "vision_llm"]
+    base_url: str = Field(default="", max_length=300)
+    model: str = Field(default="", max_length=120)
+    api_key: str | None = Field(default=None, max_length=500, repr=False)
 
 
-class BrowserProbeRequest(BaseModel):
-    platforms: list[str] | None = Field(default=None, max_length=20)
-    force: bool = False
+class SaveModelRequest(ModelRequest):
+    clear_key: bool = False
 
 
-@router.post("/browser/probe")
-def probe_browser(payload: BrowserProbeRequest = BrowserProbeRequest()):
-    return svc.probe_platform_access(payload.platforms, payload.force)
+@router.get("/settings/models")
+def read_models(db: Session = Depends(get_db), user: UserInfo = Depends(get_current_user)):
+    return {**svc.get_model_settings_view(db), "can_edit": user.role == "admin"}
 
 
-@router.get("/browser/status")
-def browser_status():
-    return {**browser_capture.capture_browser_status(), "platform_logins": browser_capture.platform_login_status()}
+@router.put("/settings/models", dependencies=[Depends(get_current_admin)])
+def save_model(payload: SaveModelRequest, request: Request, db: Session = Depends(get_db)):
+    try:
+        view = svc.save_model_settings(db, **payload.model_dump())
+    except ValueError:
+        raise HTTPException(422, "请检查模型服务地址，不要包含鉴权信息或查询参数") from None
+    if payload.role == "text_llm":
+        request.app.state.llm = build_llm_client(svc.text_model_config(db))
+    return {**view, "can_edit": True}
 
 
-@router.post("/browser/open")
-def open_browser(payload: BrowserOpenRequest = BrowserOpenRequest()):
-    result = browser_capture.open_login_browser(payload.url)
-    return {**result, **browser_status()}
+@router.post("/settings/models/test", dependencies=[Depends(get_current_admin)])
+def check_model(payload: ModelRequest, db: Session = Depends(get_db)):
+    return svc.test_model_settings(db, **payload.model_dump())
 
 
-@router.get("/captures/{filename}")
-def get_capture(filename: str):
-    path = browser_capture.read_capture_file(filename)
-    if path is None:
-        raise HTTPException(404, "截图不存在")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+@router.get("/cache/stats")
+def cache_stats(db: Session = Depends(get_db)):
+    return svc.get_item_cache_stats(db)
+
+
+@router.delete("/cache", dependencies=[Depends(get_current_admin)])
+def clear_cache(db: Session = Depends(get_db)):
+    return svc.clear_item_cache(db)
 
 
 class CreateTaskRequest(BaseModel):
@@ -88,9 +97,7 @@ class RunOptions(BaseModel):
     allow_paid_detail: bool = Field(default=False, strict=True)
     use_knowledge_base: bool = Field(default=False, strict=True)
     allow_paid_reviews: bool = Field(default=False, strict=True)
-    allow_browser_detail: bool = True
-    allow_vision: bool = True
-    allow_browser_reviews: bool = True
+    allow_vision: bool = False
 
 
 class WorkbenchRunRequest(RunOptions):
@@ -265,9 +272,7 @@ async def post_item_reviews(payload: ItemReviewsRequest, user: UserInfo = Depend
 
 
 class ItemDetailRequest(CacheRequest):
-    prefer_official: bool = Field(default=False, strict=True)
-    include_reviews: bool = True
-    browser_only: bool = False
+    prefer_official: bool = Field(default=True, strict=True)
     pending_task: str | None = Field(default=None, max_length=64)
     platform: str
     product_id: str | int | None = None
@@ -275,7 +280,7 @@ class ItemDetailRequest(CacheRequest):
     name: str = Field(default="", max_length=1000)
 
 
-@router.post("/item-detail", summary="优先通过本机浏览器查询单品详情，登录或验证由你完成")
+@router.post("/item-detail", summary="查询官方单品详情")
 async def post_item_detail(payload: ItemDetailRequest, request: Request,
                            user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
     state = request.app.state
@@ -286,7 +291,6 @@ async def post_item_detail(payload: ItemDetailRequest, request: Request,
             db, payload.platform, str(payload.product_id or ""), payload.url, payload.name,
             prefer_official=payload.prefer_official, force_refresh=payload.force_refresh,
             list_title=payload.list_title, list_price=payload.list_price,
-            include_reviews=payload.include_reviews, browser_only=payload.browser_only,
             pending_task=payload.pending_task, tasks=state.workbench_tasks, owner=user.username,
         )
     except ValueError as exc:
@@ -316,10 +320,7 @@ async def post_run_block(
         context_outputs=payload.context_outputs,
         paid_item_limit=payload.paid_item_limit, force_refresh=payload.force_refresh,
         allow_paid_detail=payload.allow_paid_detail, allow_paid_reviews=payload.allow_paid_reviews,
-        allow_browser_detail=payload.allow_browser_detail,
-        allow_browser_reviews=payload.allow_browser_reviews,
         allow_vision=payload.allow_vision,
-        independent_permissions="allow_browser_detail" in payload.model_fields_set,
     )
 
 
@@ -341,12 +342,11 @@ def _runner(payload, request, user, db):
         state.workbench_tasks = {}
     options = payload.model_dump(exclude={"playbook"})
     options["rag_engine"] = getattr(state, "rag_engine", None)
-    explicit = payload.model_fields_set & {"allow_browser_detail", "allow_browser_reviews", "allow_vision"}
 
     async def run(emit=None):
         outputs = await svc.run_playbook(
             db, getattr(state, "llm", None), plan, owner=user.username, settings=state.settings,
-            tasks=state.workbench_tasks, emit=emit, independent_permissions=bool(explicit), **options,
+            tasks=state.workbench_tasks, emit=emit, **options,
         )
         svc.save_playbook(db, user.username, plan["id"], {**plan, "last_outputs": outputs})
         return {"outputs": outputs, "playbook_id": plan["id"]}

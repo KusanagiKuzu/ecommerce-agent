@@ -53,7 +53,7 @@ from app.routes import (
     skills,
     workbench,
 )
-from app.services.workbench import ensure_workbench_tables
+from app.services.workbench import ensure_workbench_tables, text_model_config
 from app.services.chat_tasks import ChatTaskManager
 from app.services.business_plans import serve as serve_plans
 
@@ -110,7 +110,9 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
     _init_database_and_admin(sessions, settings)
     init_session_factory(sessions)
 
-    model = llm or build_llm_client(settings)
+    sessions.configure(info={"model_env": settings})
+    with sessions() as db:
+        model = llm or build_llm_client(text_model_config(db))
     memory = build_memory_service(session_factory=sessions, env=os.environ)
     listing_agent = ProductListingAgent(llm_client=model)
     research_agent = ProductResearchAgent(llm_client=model)
@@ -277,7 +279,7 @@ def create_app(*, settings: Settings | None = None, llm=None) -> FastAPI:
             "ad_reports_enabled": bool(stores) and settings.ad_reports_enabled,
             "investigation_stores": sorted(stores),
             "database": database_dialect,
-            "model": bool(settings.deepseek_key),
+            "model": bool(getattr(application.state.llm, "api_key", "")),
             "market_source": source.name if source else None,
             "daily_hour": settings.daily_hour,
             "scheduler": settings.scheduler_enabled,

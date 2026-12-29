@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models import StoreDaily, Watch, WatchProductSearch, WorkbenchItemCache, utc_now
 from app.env import Settings
-from app.integrations import browser_capture, kleardata, local_browser
+from app.integrations import kleardata
 from app.main import create_app
 from app.services import workbench
 from app.services.workbench import _strip_model_suffix
@@ -88,6 +88,7 @@ class WorkbenchMcpTests(unittest.TestCase):
 class WorkbenchCacheTests(unittest.TestCase):
     def setUp(self):
         engine = create_engine("sqlite://")
+        workbench.ensure_workbench_tables(engine)
         self.addCleanup(engine.dispose)
         self.db = Session(engine)
         self.addCleanup(self.db.close)
@@ -175,22 +176,7 @@ class WorkbenchCacheTests(unittest.TestCase):
 
 class WorkbenchApiTests(unittest.TestCase):
     def setUp(self):
-        status = patch("app.integrations.local_browser.browser_status", return_value={
-            "running": False, "extension_connected": False,
-        })
-        self.browser = status.start()
-        self.addCleanup(status.stop)
-        capture = patch.object(browser_capture, "capture_browser_status", return_value={
-            "playwright_available": False, "chrome_found": False,
-            "browser_running": False, "profile_initialized": False,
-        })
-        self.capture = capture.start()
-        self.addCleanup(capture.stop)
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        profile = patch.object(browser_capture, "PROFILE_DIR", Path(directory.name))
-        profile.start()
-        self.addCleanup(profile.stop)
+        pass
 
     def test_official_review_formats_and_billing(self):
         comments = [
@@ -256,8 +242,6 @@ class WorkbenchApiTests(unittest.TestCase):
             patch.object(workbench, "market_providers", return_value=[object()]),
             patch.object(workbench, "run_detail_with_escalation", return_value=(
                 None, {"rows": [{"price": 59, "shop_name": "茶具店", "main_image": image}]}, "detail")) as paid,
-            patch.object(browser_capture, "capture_product_page") as capture,
-            patch.object(local_browser, "fetch_product_page") as plugin,
             patch.object(workbench, "vision_analyze", return_value={
                 "status": "done", "data": {"silhouette": "直筒"},
             }) as vision,
@@ -266,7 +250,6 @@ class WorkbenchApiTests(unittest.TestCase):
             unpaid = client.post("/api/workbench/run", headers=headers, json={**params, "allow_paid_detail": False})
             self.assertEqual(unpaid.json()["outputs"]["list"]["status"], "done")
             paid.assert_not_called()
-            self.capture.return_value.update(playwright_available=True, chrome_found=True)
             response = client.post("/api/workbench/run-stream", headers=headers,
                                    json={**params, "allow_paid_detail": True})
             events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
@@ -291,8 +274,6 @@ class WorkbenchApiTests(unittest.TestCase):
             for limit in (0, 3):
                 self.assertEqual(client.post("/api/workbench/run", headers=headers,
                                              json={**params, "paid_item_limit": limit}).status_code, 422)
-            capture.assert_not_called()
-            plugin.assert_not_called()
 
     def test_official_reviews_precede_browser_and_reuse_on_rerun(self):
         client, headers = self._make_client()
@@ -359,216 +340,12 @@ class WorkbenchApiTests(unittest.TestCase):
         self.assertEqual(calls, ["search_products", "search_products", "query_metrics"])
         self.assertEqual(peak, 1)
 
-    def test_douyin_list_and_browser_only_skip_all_capture_and_vision(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        rows = [{"platform": p, "url": url, "name": "旅行杯", "price": 29,
-                 "image": "https://example.org/main.jpg"} for p, url in (
-                     ("douyin", "https://www.douyin.com/123"),
-                     ("tmall", "https://haohuo.jinritemai.com/views/product/item?id=123"),
-                 )]
-        with (
-            patch.object(workbench, "_search_range", return_value=rows),
-            patch.object(browser_capture, "capture_product_page") as capture,
-            patch.object(local_browser, "fetch_product_page") as plugin,
-            patch.object(local_browser, "fetch_product_reviews") as fetch,
-            patch.object(workbench, "vision_analyze") as vision,
-            patch.object(workbench, "extract_reviews_from_screenshot") as read,
-            patch.object(workbench, "run_detail_with_escalation") as paid,
-        ):
-            output = client.post("/api/workbench/run-block", headers=headers, json={
-                "target": {"keyword": "旅行杯", "platform": "douyin", "auto_enrich_top": 2},
-                "block": {"type": "product_list"}, "allow_live_mcp": True,
-                "allow_browser_detail": True, "allow_vision": True, "allow_browser_reviews": True,
-            }).json()
-            self.assertEqual(len(output["data"]["items"]), 2)
-            for item in output["data"]["items"]:
-                self.assertIn("已跳过", item["detail_note"])
-                self.assertEqual(item["price"], 29)
-            result = client.post("/api/workbench/item-detail", headers=headers, json={
-                "platform": "douyin", "url": rows[0]["url"], "browser_only": True,
-            }).json()
-            self.assertIn("抖音", result["message"])
-            for mock in (capture, plugin, fetch, vision, read, paid):
-                mock.assert_not_called()
 
-    def test_full_link_returns_reviews_without_image_bytes_and_reuses_them(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        url = "https://detail.tmall.com/item.htm?id=123&mi_id=example%2Btest&spm=test.1"
-        reviews = [f"杯盖密封良好{i}" for i in range(5)]
-        with (
-            patch.object(browser_capture, "capture_product_page", return_value={
-                "ok": True, "price": 19, "reviews": reviews, "screenshot_url": "/api/workbench/captures/test.jpg",
-                "screenshot_data_url": "data:image/jpeg;base64,YQ==", "review_screenshot_data_url": "data:image/jpeg;base64,Yg==",
-            }) as capture,
-            patch.object(local_browser, "fetch_product_page") as plugin,
-            patch.object(workbench, "run_detail_with_escalation") as paid,
-            patch.object(client.app.state, "llm", None, create=True),
-        ):
-            response = client.post("/api/workbench/item-detail", headers=headers, json={
-                "platform": "tmall", "product_id": "123", "url": url, "browser_only": True,
-            })
-            self.assertEqual(response.status_code, 200)
-            capture.assert_awaited_once_with(url, include_reviews=True)
-            plugin.assert_not_called()
-            paid.assert_not_called()
-            self.assertNotIn("base64", response.text)
-            item = response.json()["data"]
-            self.assertEqual((item["price"], item["reviews"]), (19, reviews))
-            result = client.post("/api/workbench/run-block", headers=headers, json={
-                "block": {"type": "review"}, "target": {"keyword": "旅行杯"},
-                "context_outputs": {"product_list": {"data": {"keyword": "旅行杯", "items": [item]}}},
-                "allow_browser_reviews": False, "allow_live_mcp": False,
-            }).json()
-            self.assertEqual(result["data"]["sample_count"], 5)
 
-    def test_restricted_page_never_falls_back_to_main_image_or_plugin(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        rows = [{"url": "https://detail.tmall.com/item.htm?id=123", "image": "https://example.org/main.jpg"}]
-        with (
-            patch.object(workbench, "_search_range", return_value=rows),
-            patch.object(browser_capture, "capture_product_page", return_value={
-                "ok": False, "message": browser_capture.RESTRICTED_MESSAGE,
-            }),
-            patch.object(local_browser, "fetch_product_page") as plugin,
-            patch.object(workbench, "vision_analyze") as vision,
-            patch.object(workbench, "run_detail_with_escalation") as paid,
-        ):
-            output = client.post("/api/workbench/run-block", headers=headers, json={
-                "target": {"keyword": "旅行杯", "platform": "tmall"}, "block": {"type": "product_list"},
-                "allow_live_mcp": True, "allow_browser_detail": True, "allow_vision": True,
-            }).json()
-            self.assertEqual(output["data"]["items"][0]["detail_message"], browser_capture.RESTRICTED_MESSAGE)
-            plugin.assert_not_called()
-            vision.assert_not_called()
-            paid.assert_not_called()
 
-    def test_invalid_product_page_stops_before_screenshot(self):
-        for text, price in (("暂时无法展示该商品的信息", 12), ("打开抖音APP", None), ("页面不存在", None), ("", None)):
-            with self.subTest(text=text):
-                page = Mock(url="https://detail.tmall.com/item.htm?id=123")
-                page.evaluate.side_effect = [{"price": price}, text]
-                result = browser_capture._capture(page, page.url, True)
-                self.assertEqual(result, {"ok": False, "message": browser_capture.RESTRICTED_MESSAGE})
-                page.screenshot.assert_not_called()
 
-    def test_capture_all_products_and_reuse_reviews_without_persisting_jpeg(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True, browser_running=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        plan = {"id": "capture-all", "target": {"keyword": "旅行杯", "platform": "tmall"},
-                "blocks": [{"id": "reviews", "type": "review", "stage": 1},
-                           {"id": "items", "type": "product_list", "stage": 1}]}
-        urls = [f"https://detail.tmall.com/item.htm?id={i}" for i in range(3)]
-        rows = [{"name": "旅行杯", "platform": "tmall", "url": url, "image": "https://example.org/main.jpg"}
-                for url in urls]
-        pages = [{"ok": True, "screenshot_url": f"/api/workbench/captures/cap_{i:012x}.jpg",
-                  "screenshot_data_url": "data:image/jpeg;base64," + value,
-                  "reviews": [f"杯盖密封良好{i}", "容量合适", "方便携带", "杯底防滑"]}
-                 for i, value in enumerate(("YQ==", "Yg==", "Yw=="))]
-        model = Mock()
-        model.generate.return_value = "{}"
-        with (
-            patch.object(client.app.state, "llm", model, create=True),
-            patch("app.services.workbench._search_range", return_value=rows),
-            patch.object(browser_capture, "capture_product_page", side_effect=pages) as capture,
-            patch("app.services.workbench.asyncio.sleep", new_callable=AsyncMock) as delay,
-            patch.object(local_browser, "fetch_product_page") as plugin,
-            patch.object(local_browser, "fetch_product_reviews") as fetch,
-            patch("app.services.workbench.run_detail_with_escalation") as paid,
-            patch("app.services.workbench.vision_analyze", return_value={
-                "status": "done", "data": {"silhouette": "直筒"},
-            }) as vision,
-        ):
-            response = client.post("/api/workbench/run", headers=headers, json={
-                "playbook": plan, "allow_live_mcp": True, "allow_browser_detail": True,
-                "allow_vision": True, "allow_browser_reviews": True,
-            })
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual([c.args[0] for c in capture.await_args_list], urls)
-        self.assertEqual([c.args for c in delay.await_args_list if c.args == (1.2,)], [(1.2,), (1.2,)])
-        self.assertTrue(all(c.kwargs["include_reviews"] for c in capture.await_args_list))
-        self.assertEqual([c.args[2] for c in vision.await_args_list], [p["screenshot_data_url"] for p in pages])
-        plugin.assert_not_called()
-        fetch.assert_not_called()
-        paid.assert_not_called()
-        outputs = response.json()["outputs"]
-        self.assertEqual(outputs["reviews"]["source_detail"]["数据来源"], "本机采集浏览器提取真实商品评价")
-        self.assertEqual(outputs["reviews"]["data"]["sample_count"], 12)
-        for item, page in zip(outputs["items"]["data"]["items"], pages, strict=True):
-            self.assertEqual(item["reviews"], page["reviews"])
-            self.assertEqual(item["screenshot_url"], page["screenshot_url"])
-            self.assertEqual(item["vision"]["silhouette"], "直筒")
-        saved = client.get("/api/workbench/bootstrap", headers=headers).json()["saved_playbooks"]
-        stored = next(p["last_outputs"] for p in saved if p["id"] == plan["id"])
-        self.assertEqual(stored, outputs)
-        self.assertNotIn("screenshot_data_url", json.dumps(stored))
-        self.assertNotIn("data:image/jpeg", json.dumps(stored))
 
-    def test_review_screenshot_only_when_dom_empty_and_same_stage_reuses_text(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        client, headers = self._make_client()
-        plan = {"id": "review-image", "target": {"keyword": "旅行杯", "platform": "tmall"},
-                "blocks": [{"id": "reviews", "type": "review", "stage": 1},
-                           {"id": "items", "type": "product_list", "stage": 1}]}
-        image = "data:image/jpeg;base64,YWJj"
-        rows = [{"name": "旅行杯", "url": f"https://detail.tmall.com/item.htm?id={i}"} for i in range(2)]
-        pages = [{"ok": True, "price": 20, "reviews": reviews, "review_screenshot_data_url": image}
-                 for reviews in ([], ["外观好看"])]
-        with (
-            patch("app.services.workbench._search_range", return_value=rows),
-            patch.object(browser_capture, "capture_product_page", side_effect=pages),
-            patch("app.services.workbench.extract_reviews_from_screenshot", return_value=["杯盖漏水"]) as read,
-            patch.object(local_browser, "fetch_product_reviews") as fetch,
-            patch.object(client.app.state, "llm", None, create=True),
-        ):
-            response = client.post("/api/workbench/run-stream", headers=headers, json={
-                "playbook": plan, "allow_live_mcp": True, "allow_browser_detail": True,
-                "allow_browser_reviews": True, "allow_vision": True,
-            })
-        events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
-        read.assert_awaited_once()
-        self.assertEqual(read.await_args.args, (image, "旅行杯"))
-        fetch.assert_not_called()
-        self.assertTrue(any("正在通过识图读取第 1/2 款商品的评价区截图" in e.get("text", "") for e in events))
-        outputs = events[-1]["outputs"]
-        self.assertEqual(outputs["items"]["data"]["items"][0]["reviews"], ["杯盖漏水"])
-        self.assertEqual(outputs["reviews"]["data"]["sample_count"], 2)
-        self.assertIn("杯盖漏水", outputs["reviews"]["data"]["suggestion"])
-        saved = client.get("/api/workbench/bootstrap", headers=headers).json()["saved_playbooks"]
-        self.assertEqual(next(p for p in saved if p["id"] == plan["id"])["last_outputs"], outputs)
-        for payload in (response.text, json.dumps(saved)):
-            self.assertNotIn("review_screenshot_data_url", payload)
-            self.assertNotIn("data:image/jpeg", payload)
 
-    def test_local_capture_caps_at_ten_despite_legacy_count(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        client, headers = self._make_client()
-        urls = [f"https://detail.tmall.com/item.htm?id={i}" for i in range(12)]
-        for count, params in ((2, {}), (0, {"limit": 18}), (1, {"limit": 4})):
-            expected = min(params.get("limit", 10), 10)
-            with (
-                self.subTest(count=count),
-                patch("app.services.workbench._search_range", return_value=[{"url": url} for url in urls]) as search,
-                patch.object(browser_capture, "capture_product_page", return_value={
-                    "ok": True, "price": 30, "review_screenshot_data_url": "data:image/jpeg;base64,YQ==",
-                }) as capture,
-                patch("app.services.workbench.extract_reviews_from_screenshot") as read,
-            ):
-                response = client.post("/api/workbench/run-block", headers=headers, json={
-                    "target": {"keyword": "旅行杯", "platform": "tmall", "auto_enrich_top": count},
-                    "block": {"type": "product_list", "params": params},
-                    "allow_live_mcp": True, "allow_browser_detail": True, "allow_vision": False,
-                })
-                self.assertEqual(search.await_args.args[3], expected)
-                self.assertEqual(len(response.json()["data"]["items"]), expected)
-                self.assertEqual([call.args[0] for call in capture.await_args_list], urls[:expected])
-                read.assert_not_called()
 
     def test_store_summary_and_exact_encoded_delete_require_login(self):
         client, headers = self._make_client()
@@ -595,258 +372,12 @@ class WorkbenchApiTests(unittest.TestCase):
         self.assertNotIn(name, remaining)
         self.assertIn(name + "分店", remaining)
 
-    def test_browser_status_only_exposes_platform_login_flags_and_public_links(self):
-        client, headers = self._make_client()
-        path = "/api/workbench/browser/status"
-        self.assertIn(client.get(path).status_code, (401, 403))
-        empty = client.get(path, headers=headers).json()["platform_logins"]
-        self.assertFalse(any(row["logged_in"] for row in empty))
-        database = browser_capture.PROFILE_DIR / "Default" / "Network" / "Cookies"
-        database.parent.mkdir(parents=True)
-        db = sqlite3.connect(database)
-        try:
-            db.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
-            db.executemany("INSERT INTO cookies VALUES (?, ?, ?)", [
-                (".tmall.com", "unb", 0), (".jd.com", "pin", 1), ("notjd.com", "thor", 0),
-                (".jinritemai.com", "sessionid_ss", 20_000_000_000_000_000),
-                ("www.xiaohongshu.com", "a1", 0), (".yangkeduo.com", "pdd_user_id", 0),
-            ])
-            db.commit()
-        finally:
-            db.close()
-        response = client.get(path, headers=headers)
-        self.assertEqual(response.status_code, 200)
-        rows = response.json()["platform_logins"]
-        self.assertEqual([row["platform"] for row in rows],
-                         ["taobao", "jd", "douyin", "xiaohongshu", "pinduoduo"])
-        self.assertEqual([row["logged_in"] for row in rows], [True, False, True, False, False])
-        for row in rows:
-            self.assertEqual(set(row), {"platform", "label", "logged_in", "login_url"})
-            self.assertTrue(browser_capture._allowed(row["login_url"]))
-        self.assertEqual(client.get("/api/workbench/bootstrap", headers=headers).json()["platform_logins"], rows)
-        with patch.object(browser_capture, "open_login_browser", return_value={"ok": True}):
-            opened = client.post("/api/workbench/browser/open", headers=headers, json={"url": rows[1]["login_url"]})
-        self.assertEqual(opened.json()["platform_logins"], rows)
-        db = sqlite3.connect(database)
-        try:
-            db.execute("INSERT INTO cookies VALUES (?, ?, ?)", (".xiaohongshu.com", "web_session", 0))
-            db.commit()
-        finally:
-            db.close()
-        self.assertTrue(browser_capture.platform_login_status()[3]["logged_in"])
-        with patch.object(browser_capture.sqlite3, "connect", side_effect=sqlite3.OperationalError("locked")):
-            self.assertEqual(browser_capture.platform_login_status(), empty)
-
-    def test_capture_login_redirect_overrides_price_but_corner_prompt_does_not(self):
-        page = Mock()
-        page.url = "https://item.taobao.com/item.htm"
-        page.evaluate.return_value = "请登录查看更多"
-        self.assertIsNone(browser_capture._blocked(page, has_price=True))
-        self.assertTrue(browser_capture._blocked(page)["needs_login"])
-        for text in ("请拖动滑块", "安全验证", "人机验证"):
-            page.evaluate.return_value = text
-            self.assertEqual(browser_capture._blocked(page, has_price=True)["message"],
-                             browser_capture.VERIFICATION_MESSAGE)
-        for url in ("https://login.taobao.com", "https://passport.jd.com"):
-            page.url = url
-            self.assertEqual(browser_capture._blocked(page, has_price=True)["message"], browser_capture.LOGIN_MESSAGE)
-        for url in ("https://sec.taobao.com", "https://item.taobao.com/baxia",
-                    "https://item.taobao.com/punish", "https://item.jd.com/verify", "https://item.jd.com/captcha"):
-            with self.subTest(url=url):
-                page.url = url
-                result = browser_capture._blocked(page, has_price=True)
-                self.assertTrue(result["needs_login"])
-                self.assertEqual(result["message"], browser_capture.VERIFICATION_MESSAGE)
-
-    def test_review_viewport_is_memory_only(self):
-        page = Mock()
-        page.url = "https://item.jd.com/123.html"
-        page.evaluate.side_effect = lambda script: (
-            {"price": 20} if script == browser_capture._PRODUCT else
-            ["杯盖漏水"] if script == browser_capture._REVIEWS else ""
-        )
-        page.get_by_text.return_value.filter.return_value.count.side_effect = [0, 0, 0, 1]
-        page.screenshot.side_effect = [b"product", b"review"]
-        with TemporaryDirectory() as directory, patch.object(browser_capture, "CAPTURE_DIR", Path(directory)):
-            result = browser_capture._capture(page, page.url, True)
-            self.assertEqual([call.args for call in page.mouse.wheel.call_args_list], [(0, 600), (0, 600)])
-            self.assertEqual([call.args[0] for call in page.wait_for_timeout.call_args_list], [1500, 600, 600, 1200])
-            patterns = [call.args[0] for call in page.get_by_text.call_args_list]
-            labels = ["查看全部评价", "用户评价·1.2万+", "宝贝评价", "累计评价（32）"]
-            self.assertEqual(len(patterns), len(labels))
-            for pattern, label in zip(patterns, labels):
-                self.assertTrue(pattern.fullmatch(label), label)
-            page.get_by_text.return_value.filter.return_value.first.click.assert_called_once()
-            self.assertEqual(result["reviews"], ["杯盖漏水"])
-            self.assertEqual(result["review_screenshot_data_url"], "data:image/jpeg;base64,cmV2aWV3")
-            self.assertEqual([file.read_bytes() for file in Path(directory).iterdir()], [b"product"])
-
-    def test_capture_route_only_serves_generated_names(self):
-        client, headers = self._make_client()
-        prefix = "/api/workbench/captures/"
-        name = "cap_012345abcdef.jpg"
-        with TemporaryDirectory() as directory, patch.object(browser_capture, "CAPTURE_DIR", Path(directory)):
-            jpeg = bytes.fromhex("ffd8ffd9")
-            (Path(directory) / name).write_bytes(jpeg)
-            (Path(directory) / "secret.jpg").write_bytes(b"private")
-            response = client.get(prefix + name, headers=headers)
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.headers["content-type"], "image/jpeg")
-            self.assertEqual(response.content, jpeg)
-            self.assertIsNone(browser_capture.read_capture_file("../secret.jpg"))
-            for invalid in ("secret.jpg", "%2E%2E%2Fsecret.jpg", "%2E%2E%5Csecret.jpg", name + ".jpg"):
-                self.assertEqual(client.get(prefix + invalid, headers=headers).status_code, 404)
 
 
-    def connect_browser(self):
-        self.browser.return_value = {"running": True, "extension_connected": True}
 
-    def test_browser_probe_auth_cache_force_and_expiry(self):
-        client, headers = self._make_client()
-        path = "/api/workbench/browser/probe"
-        self.assertIn(client.post(path, json={}).status_code, (401, 403))
-        self.connect_browser()
-        with (
-            patch.object(workbench, "_PROBE_CACHE", {}) as cache,
-            patch.object(browser_capture, "capture_product_page", return_value={"ok": False, "needs_login": True}) as tb,
-            patch.object(local_browser, "fetch_product_page", return_value={"ok": True, "price": 32}) as jd,
-        ):
-            first = client.post(path, headers=headers, json={}).json()
-            self.assertEqual([row["status"] for row in first["platforms"]], ["needs_login", "ok"])
-            self.assertTrue(first["checked_at"])
-            self.assertEqual(len(first["warnings"]), 1)
-            self.assertIn("淘宝", first["warnings"][0])
-            self.assertEqual(client.post(path, headers=headers, json={}).json(), first)
-            tb.assert_awaited_once_with("https://detail.tmall.com/item.htm?id=1016180378820",
-                                        include_reviews=False, probe_only=True)
-            jd.assert_awaited_once_with("https://item.jd.com/10110669743822.html")
-            tb.return_value = {"needs_login": True, "message": browser_capture.VERIFICATION_MESSAGE}
-            forced = client.post(path, headers=headers, json={"platforms": ["tmall"], "force": True}).json()
-            self.assertEqual([row["status"] for row in forced["platforms"]], ["needs_verify"])
-            self.assertEqual(tb.await_count, 2)
-            started, stamp, row = cache["jd"]
-            cache["jd"] = (started - 301, stamp, row)
-            self.browser.return_value = {"extension_connected": False}
-            expired = client.post(path, headers=headers, json={"platforms": ["jd"]}).json()
-            self.assertEqual(expired["platforms"][0]["status"], "offline")
-            jd.assert_awaited_once()
-
-    @contextmanager
-    def _mock_worker(self, session):
-        @asynccontextmanager
-        async def connect(command):
-            yield session
-
-        with (
-            patch.object(local_browser, "_worker", None),
-            patch.object(local_browser, "_SHARED_SESSION_ID", None),
-            patch.object(local_browser, "_command", return_value="mock"),
-            patch.object(local_browser, "_connect", side_effect=connect) as opened,
-        ):
-            try:
-                yield opened
-            finally:
-                worker = local_browser._worker
-                if worker:
-                    worker.loop.call_soon_threadsafe(worker.jobs.put_nowait, None)
-                    worker.thread.join(timeout=3)
-                    self.assertFalse(worker.thread.is_alive())
-
-    def test_jd_two_links_share_worker_and_click_review_despite_footer(self):
-        session = AsyncMock()
-        footer = "扫码下载京东App，登录后查看更多"
-        session.call_tool.side_effect = [
-            Mock(isError=False, content=[], structuredContent=body) for body in [
-                {"session_id": "one", "source": {"origin": "https://item.jd.com"}, "text": footer},
-                {"price": 39, "text": footer},
-                {"session_id": "one"},
-                {"snapshot_id": "snap", "elements": [{"label": "大家评（123）", "ref": "reviews"}]},
-                {}, {}, {"reviews": ["灯光柔和不刺眼"], "text": footer},
-            ]
-        ]
-        with self._mock_worker(session) as opened:
-            page = asyncio.run(local_browser.fetch_product_page("https://item.jd.com/123.html"))
-            reviews = asyncio.run(local_browser.fetch_product_reviews("https://item.jd.com/456.html"))
-            opened.assert_called_once_with("mock")
-            self.assertEqual(page["price"], 39)
-            self.assertEqual(reviews["reviews"], ["灯光柔和不刺眼"])
-            calls = [c.args for c in session.call_tool.await_args_list]
-            self.assertEqual(calls[4], ("click", {"snapshot_id": "snap", "element_ref": "reviews", "session_id": "one"}))
-            self.assertTrue(all(args["session_id"] == "one" for _, args in calls[1:]))
-
-    def test_jd_redirect_overrides_price_and_empty_login_wall(self):
-        for body in ({"source": {"origin": "https://passport.jd.com"}, "price": 39},
-                     {"url": "https://item.jd.com/123.html", "text": "请登录"}):
-            with self.subTest(body=body), patch.object(local_browser, "_SHARED_SESSION_ID", None):
-                session = AsyncMock()
-                session.call_tool.return_value = Mock(isError=False, content=[],
-                                                      structuredContent={"session_id": "one", **body})
-                result = asyncio.run(local_browser._read_page(session, "https://item.jd.com/123.html", False))
-                self.assertTrue(result["needs_login"])
-
-    def test_browser_reuses_session_and_clicks_review_tab(self):
-        url = "https://item.taobao.com/item.htm?id=123"
-        session = AsyncMock()
-        session.call_tool.side_effect = [
-            Mock(isError=False, content=[], structuredContent=body) for body in [
-                {"session_id": "shared"},
-                {"markdown": "[振牛照明旗舰店4.8分](https://shop123.taobao.com)\n领取政府补贴15%\n￥39.90"},
-                {"session_id": "shared"},
-                {"result": {"snapshot_id": "page", "elements": [
-                    {"text": "商品详情", "element_ref": "detail"},
-                    {"text": "宝贝评价（32）", "element_ref": "reviews"},
-                ]}},
-                {}, {}, {"reviews": ["灯光柔和不刺眼"]},
-            ]
-        ]
-
-        async def collect(command, link, reviews):
-            return await local_browser._read_page(session, link, reviews)
-
-        with (
-            patch.object(local_browser, "_SHARED_SESSION_ID", None),
-            patch.object(local_browser, "_command", return_value="mock"),
-            patch.object(local_browser, "_collect", collect),
-        ):
-            page = asyncio.run(local_browser.fetch_product_page(url))
-            reviews = asyncio.run(local_browser.fetch_product_reviews(url))
-        self.assertEqual(page["shop_name"], "振牛照明旗舰店")
-        self.assertEqual(page["promo"], "领取政府补贴15%")
-        self.assertEqual(page["price"], 39.9)
-        self.assertEqual(reviews["reviews"], ["灯光柔和不刺眼"])
-        calls = [c.args for c in session.call_tool.await_args_list]
-        self.assertEqual([name for name, _ in calls],
-                         ["navigate", "extract", "navigate", "observe", "click", "scroll", "extract"])
-        self.assertEqual(calls[0][1], {"url": url, "visibility": "silent"})
-        self.assertTrue(all(args["session_id"] == "shared" for _, args in calls[1:]))
-        self.assertEqual(calls[4][1], {"session_id": "shared", "snapshot_id": "page", "element_ref": "reviews"})
-        self.assertEqual(calls[5][1]["pixels"], 1600)
-
-    def test_browser_retries_once_and_scrolls_without_review_button(self):
-        for code in ("session_mismatch", "browser_capacity"):
-            with self.subTest(code=code):
-                session = AsyncMock()
-                session.call_tool.side_effect = [
-                    Mock(isError=True, content=[], structuredContent={"code": code}),
-                    Mock(isError=False, content=[], structuredContent={"session_id": "new"}),
-                    Mock(isError=False, content=[], structuredContent={"elements": []}),
-                    Mock(isError=False, content=[], structuredContent={}),
-                    Mock(isError=False, content=[], structuredContent={"reviews": ["手感舒适"]}),
-                ]
-                with self._mock_worker(session) as opened:
-                    local_browser._SHARED_SESSION_ID = "old"
-                    result = asyncio.run(local_browser.fetch_product_reviews("https://item.jd.com/123.html"))
-                    self.assertEqual(opened.call_count, 2)
-                    self.assertEqual(local_browser._SHARED_SESSION_ID, "new")
-                self.assertTrue(result["ok"])
-                calls = [c.args for c in session.call_tool.await_args_list]
-                self.assertEqual([name for name, _ in calls], ["navigate", "navigate", "observe", "scroll", "extract"])
-                self.assertEqual(calls[0][1]["session_id"], "old")
-                self.assertNotIn("session_id", calls[1][1])
 
 
     def test_same_stage_reviews_and_compare_wait_for_product_list(self):
-        self.connect_browser()
         client, headers = self._make_client()
         url = "https://item.jd.com/123.html"
         plan = {"id": "same-stage", "target": {"keyword": "旅行杯", "platform": "jd"},
@@ -859,139 +390,29 @@ class WorkbenchApiTests(unittest.TestCase):
         with (
             patch.object(client.app.state, "llm", model, create=True),
             patch("app.services.workbench._search_range", return_value=[
-                {"name": "旅行杯", "platform": "jd", "url": url, "price": 35},
+                {"name": "旅行杯", "platform": "jd", "url": url, "product_id": "123", "price": 35},
             ]),
-            patch.object(local_browser, "fetch_product_reviews",
-                         return_value={"ok": True, "reviews": ["杯盖容易漏水"]}) as fetch,
+            patch.object(workbench, "fetch_official_reviews",
+                         return_value={"status": "done", "reviews": ["杯盖容易漏水"], "credits_used": 48}) as fetch,
             patch("app.services.workbench._discussion") as social,
         ):
             response = client.post("/api/workbench/run-stream", headers=headers, json={
                 "playbook": plan, "block_ids": ["reviews", "compare", "items"],
-                "allow_live_mcp": True, "allow_browser_reviews": True, "allow_browser_detail": False,
+                "allow_live_mcp": True, "allow_paid_reviews": True,
             })
             events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
         self.assertEqual([(e["stage"], e["block_id"]) for e in events if e["type"] == "block_done"],
                          [(2, "items"), (2, "reviews"), (2, "compare")])
-        fetch.assert_awaited_once_with(url)
+        fetch.assert_awaited_once()
         social.assert_not_called()
         outputs = events[-1]["outputs"]
         self.assertFalse(outputs["reviews"]["data"]["inferred"])
         self.assertEqual(outputs["compare"]["data"]["rows"][0]["price"], 35)
         self.assertEqual(model.generate.call_args.args[1], "杯盖容易漏水")
 
-    def test_browser_enriches_product_before_paid_detail_and_analyzes_image(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        boot = client.get("/api/workbench/bootstrap", headers=headers).json()
-        self.assertTrue(boot["browser_connector_running"])
-        self.assertTrue(boot["browser_extension_connected"])
-        url = "https://item.jd.com/123.html"
-        image = "https://example.org/main.jpg"
-        page = {"ok": True, "price": 39.9, "image_url": image, "shop_name": "茶具店", "promo": "满两件减五元"}
-        rows = [{"name": "旅行杯", "platform": "jd", "url": url}]
-        with (
-            patch("app.services.workbench._search_range", return_value=rows),
-            patch.object(browser_capture, "capture_product_page") as capture,
-            patch("app.integrations.local_browser.fetch_product_page", return_value=page) as fetch,
-            patch("app.services.workbench.run_detail_with_escalation") as paid,
-            patch("app.services.workbench.vision_analyze", return_value={
-                "status": "done", "data": {"silhouette": "直筒"},
-            }) as vision,
-        ):
-            result = client.post("/api/workbench/run-block", headers=headers, json={
-                "block": {"type": "product_list"}, "allow_live_mcp": True,
-                "target": {"keyword": "旅行杯", "platform": "jd", "auto_enrich_top": 1},
-            }).json()
-        capture.assert_not_called()
-        fetch.assert_awaited_once_with(url)
-        paid.assert_not_called()
-        item = result["data"]["items"][0]
-        self.assertEqual((item["price"], item["image_url"], item["detail_source"]), (39.9, image, "本机浏览器"))
-        self.assertEqual((item["shop_name"], item["promo"]), ("茶具店", "满两件减五元"))
-        self.assertEqual(vision.await_args.args[1:], ("旅行杯", image, "jd", 39.9))
-        self.assertEqual(item["vision"]["silhouette"], "直筒")
 
-    def test_taobao_verification_tries_connected_chrome_once_without_spending(self):
-        self.capture.return_value.update(playwright_available=True, chrome_found=True)
-        self.connect_browser()
-        client, headers = self._make_client()
-        url = "https://item.taobao.com/item.htm?id=123"
-        wall = {"ok": False, "needs_login": True, "message": browser_capture.VERIFICATION_MESSAGE}
-        for reply in ({"ok": True, "price": 29}, {"ok": False, "needs_login": True},
-                      {"ok": True}, TimeoutError(), None):
-            with (
-                self.subTest(reply=reply),
-                patch.object(browser_capture, "capture_product_page", return_value=wall) as capture,
-                patch.object(local_browser, "fetch_product_page", return_value=reply,
-                             side_effect=reply if isinstance(reply, Exception) else None) as plugin,
-                patch.object(local_browser, "fetch_product_reviews") as reviews,
-                patch.object(workbench, "market_providers") as providers,
-                patch.object(workbench, "run_detail_with_escalation") as paid,
-            ):
-                self.browser.return_value["extension_connected"] = reply is not None
-                response = client.post("/api/workbench/item-detail", headers=headers, json={
-                    "platform": "taobao", "url": url,
-                })
-                self.assertEqual(response.status_code, 200, response.text)
-                result = response.json()
-                capture.assert_awaited_once_with(url, include_reviews=True)
-                if reply is None:
-                    plugin.assert_not_called()
-                else:
-                    plugin.assert_awaited_once_with(url)
-                if isinstance(reply, dict) and reply.get("price"):
-                    self.assertEqual(result["status"], "done")
-                    self.assertEqual(result["data"]["price"], 29)
-                    self.assertEqual(result["data"]["detail_source"], "本机浏览器")
-                else:
-                    self.assertEqual(result["status"], "error")
-                    self.assertTrue(result["needs_login"])
-                    self.assertEqual(result["message"], browser_capture.VERIFICATION_MESSAGE)
-                reviews.assert_not_called()
-                providers.assert_not_called()
-                paid.assert_not_called()
 
-    def test_browser_login_wall_stops_detail_without_spending(self):
-        self.connect_browser()
-        client, headers = self._make_client()
-        with (
-            patch("app.integrations.local_browser.fetch_product_page", return_value={
-                "ok": False, "needs_login": True,
-            }),
-            patch("app.services.workbench.run_detail_with_escalation") as paid,
-        ):
-            response = client.post("/api/workbench/item-detail", headers=headers, json={
-                "platform": "jd", "url": "https://item.jd.com/123.html",
-            })
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["needs_login"])
-        self.assertEqual(response.json()["message"], "该页面需要你在 Chrome 中完成登录或验证，完成后再点重跑")
-        paid.assert_not_called()
 
-    def test_browser_reviews_precede_social_and_title_inference(self):
-        self.connect_browser()
-        client, headers = self._make_client()
-        model = Mock()
-        model.generate.return_value = "{}"
-        urls = [f"https://item.jd.com/{n}.html" for n in range(3)]
-        products = {"keyword": "旅行杯", "items": [{"name": "旅行杯", "url": url} for url in urls]}
-        with (
-            patch.object(client.app.state, "llm", model, create=True),
-            patch("app.integrations.local_browser.fetch_product_reviews", side_effect=[
-                {"ok": True, "reviews": ["杯盖容易漏水"]}, {"ok": True, "reviews": ["手柄握着舒服"]},
-            ]) as fetch,
-            patch("app.services.workbench._discussion") as social,
-        ):
-            result = client.post("/api/workbench/run-block", headers=headers, json={
-                "block": {"type": "review"}, "target": {"keyword": "旅行杯"}, "allow_live_mcp": True,
-                "context_outputs": {"product_list": {"data": products}},
-            }).json()
-        self.assertEqual([call.args[0] for call in fetch.await_args_list], urls[:2])
-        social.assert_not_called()
-        self.assertEqual(result["source_detail"]["数据来源"], "本机浏览器提取真实商品评价")
-        self.assertFalse(result["data"]["inferred"])
-        self.assertEqual(model.generate.call_args.args[1], "杯盖容易漏水\n手柄握着舒服")
 
     def _make_client(self):
         settings = Settings(
@@ -1049,37 +470,6 @@ class WorkbenchApiTests(unittest.TestCase):
 
         asyncio.run(asyncio.wait_for(check(), timeout=2))
 
-    def test_stream_permissions_are_independent(self):
-        self.connect_browser()
-        client, headers = self._make_client()
-        plan = {"id": "permissions", "target": {"keyword": "旅行杯", "platform": "jd", "auto_enrich_top": 2},
-                "blocks": [{"id": "items", "type": "product_list", "stage": 1},
-                           {"id": "reviews", "type": "review", "stage": 2}]}
-        for detail, vision, reviews in [(False, True, True), (True, False, True),
-                                        (True, True, False), (False, False, False)]:
-            rows = [{"name": "旅行杯", "platform": "jd", "url": "https://item.jd.com/123.html",
-                     "image": "https://example.org/main.jpg"}]
-            with (
-                self.subTest(detail=detail, vision=vision, reviews=reviews),
-                patch("app.services.workbench._search_range", return_value=rows),
-                patch("app.integrations.local_browser.fetch_product_page",
-                      return_value={"ok": True, "price": 30}) as page,
-                patch("app.services.workbench.vision_analyze",
-                      return_value={"status": "done", "data": {}}) as analyze,
-                patch("app.integrations.local_browser.fetch_product_reviews",
-                      return_value={"ok": True, "reviews": ["容量足够"]}) as fetch,
-                patch("app.services.workbench._discussion", return_value=([], "无讨论")),
-                patch("app.services.workbench.run_detail_with_escalation") as paid,
-            ):
-                response = client.post("/api/workbench/run-stream", headers=headers, json={
-                    "playbook": plan, "allow_live_mcp": True, "allow_browser_detail": detail,
-                    "allow_vision": vision, "allow_browser_reviews": reviews,
-                })
-                events = [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: ")]
-                self.assertEqual(events[-1]["type"], "done")
-                self.assertEqual([page.call_count, analyze.call_count, fetch.call_count],
-                                 [int(detail), int(vision), int(reviews)])
-                paid.assert_not_called()
 
     def test_bootstrap_restores_outputs_and_chat_for_each_plan(self):
         client, headers = self._make_client()
@@ -1118,7 +508,9 @@ class WorkbenchApiTests(unittest.TestCase):
             client.post(path, headers=headers, json=payload)
             detail.assert_not_called()
             vision.assert_not_called()
-            response = client.post(path, headers=headers, json={**payload, "allow_live_mcp": True})
+            response = client.post(path, headers=headers, json={
+                **payload, "allow_live_mcp": True, "allow_paid_detail": True, "allow_vision": True,
+            })
             items = response.json()["data"]["items"]
             self.assertEqual([call.args[2] for call in detail.await_args_list], ["0", "1"])
             self.assertEqual(vision.await_count, 2)
@@ -1638,9 +1030,7 @@ class WorkbenchApiTests(unittest.TestCase):
             path = "/api/workbench/item-detail"
             self.assertEqual(client.post(path, headers=headers, json={"platform": "jd"}).status_code, 422)
             params = {k: item[k] for k in ("platform", "url", "name")}
-            client.post(path, headers=headers, json=params)
-            detail.assert_not_called()
-            response = client.post(path, headers=headers, json={**params, "prefer_official": True})
+            response = client.post(path, headers=headers, json=params)
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(detail.await_args.args[1:], ("jd", "123"))
             fresh = response.json()["data"]

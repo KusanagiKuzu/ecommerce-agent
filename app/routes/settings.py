@@ -41,7 +41,7 @@ RESERVED_HEADERS = {
 }
 
 STDIO_ALLOWED_COMMANDS = frozenset(
-    {"npx", "uvx", "node", "python", "python3", "asklear-local"}
+    {"npx", "uvx", "node", "python", "python3"}
 )
 STDIO_FORBIDDEN_ARGS = frozenset({"-c", "-e", "--eval", "/c", "/k"})
 STDIO_MAX_ARGS = 32
@@ -366,7 +366,7 @@ def list_connections(db=Depends(get_db)):
 def create_connection(
     body: McpSettings,
     db=Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_admin),
 ):
     _require_admin_for_stdio(body.transport, current_user)
     return save_connection(db, body)
@@ -512,7 +512,7 @@ def update_connection(
     connection_id: int,
     body: McpSettings,
     db=Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_admin),
 ):
     existing = get_connection(db, connection_id)
     if existing.transport == "stdio" or body.transport == "stdio":
@@ -524,7 +524,7 @@ def update_connection(
 def delete_connection(
     connection_id: int,
     db=Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_admin),
 ):
     begin_immediate(db)
     row = get_connection(db, connection_id)
@@ -566,7 +566,7 @@ async def test_draft(
     body: McpSettings,
     connection_id: int | None = None,
     db=Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_admin),
 ):
     previous = get_connection(db, connection_id) if connection_id is not None else None
     if body.transport == "stdio" or (previous is not None and previous.transport == "stdio"):
@@ -583,7 +583,7 @@ async def test_draft(
 async def test_saved(
     connection_id: int,
     db=Depends(get_db),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_current_admin),
 ):
     row = get_connection(db, connection_id)
     _require_admin_for_stdio(row.transport, current_user)

@@ -1,3 +1,4 @@
+import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
 import * as React from "react";
 import { motion } from "motion/react";
 import { ChatMessageMotion, WB_EASE, WorkbenchMotionRoot } from "@/components/workbench/WorkbenchMotion";
@@ -21,7 +22,6 @@ import {
   GripVertical,
   Layers,
   LayoutGrid,
-  LogOut,
   MessageSquare,
   Package,
   Pencil,
@@ -41,7 +41,6 @@ import { clearAuth, getStoredUser } from "@/api/client";
 import {
   type MonitorItem,
   type ProductCopy,
-  type ImportedStore,
   type RunPermissions,
   type RunInstance,
   type CacheMeta,
@@ -178,15 +177,11 @@ interface ItemActions {
   rememberWatch: (row: BootstrapResponse["watches"][number]) => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
-  update: (item: WorkbenchItem, patch: Partial<WorkbenchItem & { detail_note?: string }>) => void;
-}
-
-function isCaptureHint(text?: string) {
-  return /浏览器|插件|登录|本机采集|Chrome|Asklear/i.test(text || "");
+  update: (item: WorkbenchItem, patch: Partial<WorkbenchItem>) => void;
 }
 
 function visibleSource(value?: string) {
-  return isCaptureHint(value) ? undefined : value?.replace("KlearData ", "");
+  return value?.replace("KlearData ", "");
 }
 
 function ProductPreview({ item }: { item: WorkbenchItem }) {
@@ -253,7 +248,7 @@ function ReviewQuery({ item, actions }: { item: WorkbenchItem; actions: ItemActi
   </div>;
 }
 
-function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: string }; actions: ItemActions }) {
+function ProductRow({ item, actions }: { item: WorkbenchItem; actions: ItemActions }) {
   const detailCost = item.platform === "jd" ? "每款约 96 积分" : item.platform === "douyin"
     ? "按接口实际用量扣积分" : "每款约 24 积分";
   const pending = item.pending_task;
@@ -314,7 +309,7 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
         url: item.url, pending_task: pending,
         force_refresh: force, list_title: item.list_title ?? item.name,
         list_price: "list_price" in item ? item.list_price : item.detail_source ? null : item.price,
-        prefer_official: true, browser_only: false, include_reviews: false,
+        prefer_official: true,
       });
       if (result.status === "done" && result.data) {
         const values = Object.entries(result.data).filter(([key, value]) =>
@@ -323,15 +318,15 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
           ...Object.fromEntries(values), ...cacheMeta(result),
           list_title: item.list_title ?? item.name,
           list_price: "list_price" in item ? item.list_price : item.detail_source ? null : item.price,
-          pending_task: undefined, needs_login: false,
-          detail_message: undefined, detail_note: undefined,
+          pending_task: undefined,
+          detail_message: undefined,
           ...(result.data.image_url && result.data.image_url !== image ? { vision: undefined, vision_cache: undefined, vision_message: undefined } : {}),
         });
         setMessage(result.from_cache ? "" : "已更新实时返回的字段，其余信息保留原值");
       } else {
         actions.update(item, {
-          pending_task: result.pending_task, needs_login: result.needs_login,
-          detail_message: result.message, detail_note: result.needs_login ? undefined : item.detail_note,
+          pending_task: result.pending_task,
+          detail_message: result.message,
         });
         setMessage(result.message || "暂未取到详情");
       }
@@ -354,10 +349,9 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
       </button>
       {open && (
         <div className="flex flex-wrap gap-3 bg-[#F8F7F4] p-3 text-xs leading-relaxed text-[#5C5B56]">
-          {item.detail_note && !isCaptureHint(item.detail_note) && <p className="basis-full text-xs leading-[1.65] text-[#5C5B56]">{item.detail_note}</p>}
           <ProductPreview item={item} />
           <div className="min-w-0 flex-1 basis-40 space-y-1 break-words">
-            {item.detail_source && !isCaptureHint(item.detail_source) && <p className="text-[#0F5C43]">来自{item.detail_source}</p>}
+            {item.detail_source && <p className="text-[#0F5C43]">来自{item.detail_source}</p>}
             <p>价格 {priceText}</p>
             {item.sales_text && <p>{item.sales_text}</p>}
             <p>月销量 {monthly == null ? "暂无数据" : monthly.toLocaleString() + " 件"}</p>
@@ -383,8 +377,7 @@ function ProductRow({ item, actions }: { item: WorkbenchItem & { detail_note?: s
               <span>实时更新可能消耗积分，{detailCost}</span>
             </div>}
             <ReviewQuery item={item} actions={actions} />
-            <p role="status">{isCaptureHint(message || item.detail_message) ? "暂无官方详情" :
-              message || (item.detail_message !== item.detail_note && item.detail_message) || (!item.product_id && !url ? "缺少商品编号和链接" : "")}</p>
+            <p role="status">{message || item.detail_message || (!item.product_id && !url ? "缺少商品编号和链接" : "")}</p>
           </div>
           <div className="basis-full space-y-2 border-t border-[#E6E4DD] pt-3">
             {!!item.reviews?.length && <section className="space-y-1 break-words pb-2">
@@ -935,7 +928,7 @@ function OutputBody({ viewingInstance, onMetric, output, block, actions, stores,
       )}
       {showSource && output.source_detail && (
         <div className="mt-2 p-3 rounded bg-[#F8F7F4] border border-[#E6E4DD] text-xs font-mono text-[#5C5B56] space-y-1">
-          {Object.entries(output.source_detail).filter(([k, v]) => !isCaptureHint(k + String(v))).map(([k, v]) => (
+          {Object.entries(output.source_detail).map(([k, v]) => (
             <div key={k} className="flex justify-between gap-4">
               <span className="text-[#8A8882]">{k}</span>
               <span className="min-w-0 break-words text-right">{String(v).replace("KlearData ", "")}</span>
@@ -1044,14 +1037,13 @@ function emptyWorkspace(): Playbook {
 }
 
 function ordered(plan: Playbook): Playbook {
-  const permissions = plan.permissions && { ...plan.permissions, allow_browser_detail: false,
-    allow_browser_reviews: false, use_knowledge_base: false };
+  const permissions = plan.permissions && { ...plan.permissions, use_knowledge_base: false };
   return { ...plan, permissions, blocks: compactStages(plan.blocks) };
 }
 
 const localOnly: RunPermissions = {
   allow_paid_detail: false, allow_paid_reviews: false, use_knowledge_base: false,
-  allow_live_mcp: false, allow_browser_detail: false, allow_browser_reviews: false, allow_vision: false,
+  allow_live_mcp: false, allow_vision: false,
 };
 
 function missingSearch(plan: Playbook) {
@@ -1117,89 +1109,6 @@ interface Confirmation {
   focuses: string[];
   focus: string;
   permissions: RunPermissions;
-}
-
-function StoreManager() {
-  const input = React.useRef<HTMLInputElement>(null);
-  const [stores, setStores] = React.useState<ImportedStore[]>([]);
-  const [busy, setBusy] = React.useState(true);
-  const [message, setMessage] = React.useState("");
-  const [failed, setFailed] = React.useState(false);
-
-  async function refresh() {
-    setBusy(true);
-    try {
-      setStores(await workbenchApi.listStores());
-      setFailed(false);
-    } catch {
-      setFailed(true);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  React.useEffect(() => { void refresh(); }, []);
-
-  async function change(action: () => Promise<string>) {
-    setBusy(true);
-    setMessage("");
-    try {
-      setMessage(await action());
-      await refresh();
-    } catch (error) {
-      setMessage(error instanceof Error && /[一-龥]/.test(error.message)
-        ? error.message : "操作未完成，请检查网络后重试");
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section className="border-y border-[#E6E4DD] py-4 leading-relaxed tabular-nums">
-      <h3 className="text-sm font-semibold text-[#161614]">我的店铺与 CSV 导入</h3>
-      <input hidden ref={input} type="file" accept=".csv,.xlsx" onChange={event => {
-        const file = event.target.files?.[0];
-        event.target.value = "";
-        if (file) void change(async () => {
-          const result = await workbenchApi.importOperationsCsv(file);
-          return "已导入 " + result.rows + " 条记录";
-        });
-      }} />
-      <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" disabled={busy} onClick={() => input.current?.click()}
-          className="rounded bg-[#161614] px-3 py-2 text-white disabled:opacity-50">选择 CSV / Excel 导入</button>
-        <button type="button" onClick={() => workbenchApi.downloadOperationsTemplate()
-          .catch(() => setMessage("下载失败，请检查登录状态后重试"))}
-          className="rounded border border-[#D5D2C9] bg-white px-3 py-2 hover:bg-[#F2F0EB]">下载 CSV 模板</button>
-      </div>
-      <p role="status" className="mt-2 text-[#5C5B56]">{message || (busy ? "正在处理……" : "")}</p>
-      {failed ? <button type="button" disabled={busy} className="underline" onClick={refresh}>
-        店铺列表加载失败，点击重试
-      </button> : !busy && !stores.length ? <p>暂无导入记录</p> :
-        <ul className="divide-y divide-[#E6E4DD]">
-          {stores.map(row => (
-            <li key={row.store} className="flex items-center justify-between gap-2 py-2">
-              <div className="min-w-0 break-words">
-                <div className="font-medium">{row.store}</div>
-                <div className="text-[#5C5B56]">
-                  {row.platforms.map(name => PLATFORM_LABELS[name] || name).join("、") || "平台未填"}
-                  {"　"}{row.product_count} 款商品
-                </div>
-                <div className="text-[#5C5B56]">最近日期 {row.latest_day}</div>
-              </div>
-              <button type="button" disabled={busy} aria-label={"删除店铺数据 " + row.store}
-                className="shrink-0 p-2 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
-                onClick={() => {
-                  if (!window.confirm("确认删除「" + row.store + "」的全部 " + row.row_count + " 条经营记录？删除后无法恢复。")) return;
-                  void change(async () => {
-                    const result = await workbenchApi.deleteStore(row.store);
-                    return "已删除 " + result.deleted_rows + " 条记录";
-                  });
-                }}>删除</button>
-            </li>
-          ))}
-        </ul>}
-    </section>
-  );
 }
 
 const toolTabs = ["监控清单", "经营任务", "文案历史"] as const;
@@ -3430,14 +3339,21 @@ function WorkbenchContent() {
         </div>
       )}
 
-      <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
+      {drawer === "settings" ? <SettingsDrawer open={drawerOpen} onOpenChange={setDrawerOpen}
+        account={user?.display_name || user?.username || "当前用户"} labels={PLATFORM_LABELS}
+        logoutDisabled={switchingBlocked || anyRunning || !!unsaved.length} onLogout={handleLogout}
+        onChange={() => {
+          void workbenchApi.bootstrap().then(({ stores, mcp_connected, mcp_name, mcp_count }) =>
+            setBoot(prev => prev && { ...prev, stores, mcp_connected, mcp_name, mcp_count })
+          ).catch(() => setNotice("设置已更新，请刷新页面同步数据源"));
+        }} /> : <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />
           <Dialog.Content aria-describedby={undefined}
 
             className="wb-drawer-panel wb-scroll fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
             <div className="flex items-center justify-between">
-              <Dialog.Title className="text-base font-semibold">{drawer === "settings" ? "数据源与设置" : drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
+              <Dialog.Title className="text-base font-semibold">{drawer === "archives" ? "分析档案" : "工具箱"}</Dialog.Title>
               <Dialog.Close aria-label="关闭" className="p-1 text-[#5C5B56] hover:text-[#161614]">
                 <X className="h-4 w-4" strokeWidth={1.6} />
               </Dialog.Close>
@@ -3480,35 +3396,11 @@ function WorkbenchContent() {
                   </div>
                 </article>
               ))}
-            </div> : drawer === "settings" ? <>
-              <div className="space-y-3 text-xs">
-                <div className="p-3 rounded-lg bg-[#F8F7F4] border border-[#E6E4DD]">
-                  <div className="font-medium text-[#161614]">外部行情源</div>
-                  <div className="text-[#5C5B56] mt-1">
-                    {boot.mcp_connected
-                      ? `已连接（${boot.mcp_name}，共 ${boot.mcp_count} 个启用源）`
-                      : "未连接外部行情源"}
-                  </div>
-                </div>
-                <StoreManager />
-              </div>
-
-            <div className="mt-auto pt-4 border-t border-[#E6E4DD] flex items-center justify-between text-xs text-[#8A8882]">
-              <span>当前账号：{user?.display_name || user?.username || "admin"}</span>
-              <button
-                type="button"
-                disabled={switchingBlocked || anyRunning || !!unsaved.length} onClick={handleLogout}
-                className="inline-flex items-center gap-1 text-[#5C5B56] hover:text-[#B83B2A] cursor-pointer transition-colors"
-              >
-                <LogOut className="h-3.5 w-3.5" strokeWidth={1.6} />
-                退出
-              </button>
-            </div>
-            </> : drawer && <Toolbox initial={drawer} busy={itemBusy || executing} setBusy={setItemBusy}
+            </div> : <Toolbox initial={drawer} busy={itemBusy || executing} setBusy={setItemBusy}
               onRemove={id => setBoot(prev => prev && { ...prev, watches: prev.watches.filter(row => row.id !== id) })} />}
           </Dialog.Content>
         </Dialog.Portal>
-      </Dialog.Root>
+      </Dialog.Root>}
     </div>
   );
 }

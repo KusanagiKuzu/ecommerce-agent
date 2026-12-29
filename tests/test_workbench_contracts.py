@@ -1087,5 +1087,109 @@ class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
             self.assertEqual(len(client.get("/api/workbench/runs", headers=admin_headers).json()), 3)
 
 
+class WorkbenchSettingsCenterTests(unittest.TestCase):
+    """Independent QA tests for 3-tab Settings Center: model settings, RBAC, cache stats/clear, and browser removal."""
+
+    def test_model_settings_masked_admin_rbac_preserve_key_and_cache_clear(self):
+        app = create_app()
+        with TestClient(app) as client:
+            from app.auth.security import hash_password
+            from app.db.models import WorkbenchItemCache
+
+            admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+            with client.app.state.sessions() as db:
+                db.add(
+                    User(
+                        username="viewer1",
+                        display_name="普通运营",
+                        hashed_password=hash_password("view123456"),
+                        role="user",
+                        is_active=True,
+                    )
+                )
+                db.add(
+                    WorkbenchItemCache(
+                        platform="tmall",
+                        product_id="998877",
+                        detail_json={"price": 99.0},
+                    )
+                )
+                db.commit()
+            user_login = client.post("/api/auth/login", json={"username": "viewer1", "password": "view123456"})
+            user_headers = {"Authorization": f"Bearer {user_login.json()['access_token']}"}
+
+            # 1. Removed browser endpoints return 404
+            self.assertEqual(client.get("/api/workbench/browser/status", headers=admin_headers).status_code, 404)
+            self.assertEqual(client.post("/api/workbench/browser/probe", headers=admin_headers, json={}).status_code, 404)
+
+            # 2. Admin saves text_llm & vision_llm keys -> plaintext NEVER returned, masked returned
+            secret_text = "sk-test-secret-deepseek-987654"
+            save_res = client.put(
+                "/api/workbench/settings/models",
+                headers=admin_headers,
+                json={
+                    "role": "text_llm",
+                    "base_url": "https://api.deepseek.com",
+                    "model": "deepseek-chat",
+                    "api_key": secret_text,
+                },
+            )
+            self.assertEqual(save_res.status_code, 200, save_res.text)
+            self.assertNotIn(secret_text, save_res.text)
+            body = save_res.json()
+            self.assertTrue(body["can_edit"])
+            self.assertTrue(body["text_llm"]["configured"])
+            self.assertEqual(body["text_llm"]["source"], "settings")
+            self.assertIn("7654", body["text_llm"]["api_key_masked"])
+
+            # Updating only model name without api_key preserves stored key
+            upd_res = client.put(
+                "/api/workbench/settings/models",
+                headers=admin_headers,
+                json={
+                    "role": "text_llm",
+                    "base_url": "https://api.deepseek.com",
+                    "model": "deepseek-reasoner",
+                },
+            )
+            self.assertEqual(upd_res.status_code, 200, upd_res.text)
+            self.assertTrue(upd_res.json()["text_llm"]["configured"])
+            self.assertEqual(upd_res.json()["text_llm"]["model"], "deepseek-reasoner")
+
+            # 3. Non-admin can read masked status (can_edit=False) but gets 403 on PUT/test/cache-clear/MCP-write
+            user_view = client.get("/api/workbench/settings/models", headers=user_headers)
+            self.assertEqual(user_view.status_code, 200)
+            self.assertFalse(user_view.json()["can_edit"])
+            self.assertNotIn(secret_text, user_view.text)
+            self.assertEqual(
+                client.put(
+                    "/api/workbench/settings/models",
+                    headers=user_headers,
+                    json={"role": "text_llm", "base_url": "https://evil.example", "model": "x", "api_key": "k"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                client.post(
+                    "/api/workbench/settings/models/test",
+                    headers=user_headers,
+                    json={"role": "text_llm"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(client.delete("/api/workbench/cache", headers=user_headers).status_code, 403)
+
+            # 4. Cache stats and admin clear work cleanly
+            stats = client.get("/api/workbench/cache/stats", headers=admin_headers)
+            self.assertEqual(stats.status_code, 200)
+            self.assertEqual(stats.json()["count"], 1)
+            cleared = client.delete("/api/workbench/cache", headers=admin_headers)
+            self.assertEqual(cleared.status_code, 200)
+            self.assertEqual(cleared.json()["cleared"], 1)
+            self.assertEqual(client.get("/api/workbench/cache/stats", headers=admin_headers).json()["count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

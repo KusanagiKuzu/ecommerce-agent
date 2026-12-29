@@ -1,3 +1,4 @@
+import { settingsApi } from "./settings";
 import { competitorsApi } from "./competitors";
 import { aiWorkspaceApi } from "./aiWorkspace";
 import { listTasks } from "./taskCenter";
@@ -105,9 +106,7 @@ export interface RunPermissions {
   allow_paid_reviews: boolean;
   use_knowledge_base?: boolean;
   allow_live_mcp: boolean;
-  allow_browser_detail: boolean;
   allow_vision: boolean;
-  allow_browser_reviews: boolean;
 }
 
 export interface Playbook {
@@ -136,33 +135,30 @@ export interface StoreOption {
   skus: string[];
 }
 
-export interface PlatformLogin {
-  platform: string;
-  label: string;
-  logged_in: boolean;
-  login_url: string;
+export type ModelRole = "text_llm" | "vision_llm";
+
+export interface ModelView {
+  configured: boolean;
+  source: "settings" | "env" | "none";
+  base_url: string;
+  model: string;
+  api_key_masked: string;
 }
 
-export interface BrowserProbe {
-  checked_at: string;
-  platforms: {
-    platform: string;
-    label: string;
-    status: "ok" | "needs_login" | "needs_verify" | "unavailable" | "offline";
-    message: string;
-  }[];
-  warnings: string[];
+export type ModelSettings = Record<ModelRole, ModelView> & { can_edit: boolean };
+
+interface ModelInput {
+  role: ModelRole;
+  base_url: string;
+  model: string;
+  api_key?: string;
 }
 
-interface CaptureBrowserStatus {
-  browser_running: boolean;
-  playwright_available: boolean;
-  chrome_found: boolean;
-  platform_logins: PlatformLogin[];
-}
-
+export type McpInput = Parameters<typeof settingsApi.createMcp>[0] & {
+  headers?: Record<string, string>;
+  market_source?: boolean;
+};
 export interface BootstrapResponse {
-  platform_logins: PlatformLogin[];
   presets: Playbook[];
   saved_playbooks: Playbook[];
   registry: ModuleDef[];
@@ -178,10 +174,6 @@ export interface BootstrapResponse {
     url: string;
     active: boolean;
   }>;
-  capture_browser_ready: boolean;
-  capture_browser_running: boolean;
-  browser_connector_running: boolean;
-  browser_extension_connected: boolean;
   mcp_connected: boolean;
   mcp_name: string;
   mcp_count: number;
@@ -217,7 +209,6 @@ export interface WorkbenchItem extends CacheMeta {
   list_price?: number | null;
   review_cache?: CacheMeta;
   vision_cache?: CacheMeta;
-  screenshot_url?: string;
   reviews?: string[];
   review_source?: string;
   review_credits?: number | null;
@@ -225,7 +216,6 @@ export interface WorkbenchItem extends CacheMeta {
   pending_task?: string;
   detail_message?: string;
   detail_source?: string;
-  needs_login?: boolean;
   image_url?: string | null;
   sales_text?: string | null;
   vision_message?: string;
@@ -399,23 +389,22 @@ export const workbenchApi = {
     apiFetch<{ outputs: Record<string, BlockOutput>; playbook_id: string }>("/api/workbench/run", {
       method: "POST", body: JSON.stringify(payload),
     }),
-  probeBrowserAccess: (platforms?: string[], force = false) =>
-    apiFetch<BrowserProbe>("/api/workbench/browser/probe", {
-      method: "POST", body: JSON.stringify({ platforms, force }),
+  getModelSettings: () => apiFetch<ModelSettings>("/api/workbench/settings/models"),
+  saveModelSettings: (payload: ModelInput & { clear_key?: boolean }) =>
+    apiFetch<ModelSettings>("/api/workbench/settings/models", {
+      method: "PUT", body: JSON.stringify(payload),
     }),
-  captureBrowserStatus: () => apiFetch<CaptureBrowserStatus>("/api/workbench/browser/status"),
-  openCaptureBrowser: (url?: string) =>
-    apiFetch<CaptureBrowserStatus & { ok: boolean; message?: string }>(
-      "/api/workbench/browser/open", { method: "POST", body: JSON.stringify({ url }) },
-    ),
-  captureImage: async (path: string, signal: AbortSignal) => {
-    if (!/^\/api\/workbench\/captures\/cap_[a-f0-9]{12}\.jpg$/.test(path)) throw new Error("截图路径无效");
-    const response = await fetch(path, {
-      signal, redirect: "error", headers: { Authorization: "Bearer " + getToken() },
-    });
-    if (!response.ok || response.headers.get("content-type") !== "image/jpeg") throw new Error("截图暂不可用");
-    return response.blob();
-  },
+  testModelSettings: (payload: ModelInput) =>
+    apiFetch<{ ok: boolean; message: string }>("/api/workbench/settings/models/test", {
+      method: "POST", body: JSON.stringify(payload),
+    }),
+  getCacheStats: () => apiFetch<{ count: number }>("/api/workbench/cache/stats"),
+  clearCache: () => apiFetch<{ cleared: number }>("/api/workbench/cache", { method: "DELETE" }),
+  listMcp: settingsApi.listMcp,
+  createMcp: (payload: McpInput) => settingsApi.createMcp(payload),
+  updateMcp: (id: number, payload: McpInput) => settingsApi.updateMcp(id, payload),
+  deleteMcp: settingsApi.deleteMcp,
+  testMcp: settingsApi.testMcp,
   clarify: (playbook: Playbook) =>
     apiFetch<{ questions: Clarification[] }>("/api/workbench/clarify", {
       method: "POST", body: JSON.stringify({ playbook }),
@@ -450,9 +439,9 @@ export const workbenchApi = {
   fetchItemDetail: (payload: {
     platform: string; product_id?: string; url?: string | null; name?: string; pending_task?: string;
     force_refresh?: boolean; list_title?: string | null; list_price?: number | null;
-    prefer_official?: boolean; browser_only?: boolean; include_reviews?: boolean;
+    prefer_official?: boolean;
   }) =>
-    apiFetch<CacheMeta & { status: "done" | "error" | "pending"; needs_login?: boolean; pending_task?: string; data?: WorkbenchItem; message?: string }>("/api/workbench/item-detail", {
+    apiFetch<CacheMeta & { status: "done" | "error" | "pending"; pending_task?: string; data?: WorkbenchItem; message?: string }>("/api/workbench/item-detail", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

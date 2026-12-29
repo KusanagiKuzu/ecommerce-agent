@@ -266,8 +266,17 @@ class WorkbenchKBPhase1Tests(unittest.TestCase):
                 self.assertEqual(up.status_code, 200)
                 doc_id = up.json()["id"]
 
+                # Alice can read built-in doc and her own doc; Bob gets 404 for Alice's doc.
+                builtin_detail = client.get(f"/api/rag/documents/{builtin_id}")
+                self.assertEqual(builtin_detail.status_code, 200)
+                self.assertTrue(builtin_detail.json()["chunks"])
+                own_detail = client.get(f"/api/rag/documents/{doc_id}")
+                self.assertEqual(own_detail.status_code, 200)
+                self.assertIn("退货率", own_detail.json()["chunks"][0]["content"])
+
                 current["user"] = UserInfo(username="bob", role="member", display_name="Bob", is_active=True)
                 self.assertEqual(client.get("/api/rag/documents").json(), [])
+                self.assertEqual(client.get(f"/api/rag/documents/{doc_id}").status_code, 404)
                 self.assertEqual(client.delete(f"/api/rag/documents/{doc_id}").status_code, 404)
         finally:
             if old_provider is None:

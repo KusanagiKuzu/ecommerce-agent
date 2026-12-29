@@ -1331,7 +1331,7 @@ const sidebarKey = "aura.workbench.sidebarWidth";
 const defaultWidth = 380;
 
 function clampSidebar(width: number) {
-  const max = Math.min(560, Math.floor(window.innerWidth * 0.48));
+  const max = Math.min(760, Math.max(360, window.innerWidth - 360));
   return Math.max(280, Math.min(max, Math.round(width)));
 }
 
@@ -2576,13 +2576,24 @@ function WorkbenchContent() {
               }}
               className="rounded-xl border border-[#DFDDD6] bg-[#FFFFFF] shadow-[0_2px_8px_rgba(22,22,20,0.04)] transition-[border-color,box-shadow] focus-within:border-[#161614] focus-within:shadow-[0_6px_20px_rgba(22,22,20,0.08)] motion-reduce:transition-none"
             >
-              <input
-                type="text"
+              <textarea
+                rows={1}
                 value={input}
-                onChange={(e) => setInput(e.target.value)}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.currentTarget.style.height = "auto";
+                  e.currentTarget.style.height = Math.min(e.currentTarget.scrollHeight, 160) + "px";
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    e.currentTarget.style.height = "auto";
+                    handleSend();
+                  }
+                }}
                 disabled={composing || !!viewingInstance}
-                placeholder="提问、分析店铺数据，或描述想搭建的分析方案"
-                className="w-full bg-transparent px-3.5 pt-3 pb-2.5 text-[13px] leading-relaxed text-[#161614] placeholder:text-[#8A8882] outline-none"
+                placeholder="提问、分析店铺数据，或描述想搭建的分析方案（Shift+Enter 换行）"
+                className="wb-scroll block max-h-40 w-full resize-none bg-transparent px-3.5 pt-3 pb-2.5 text-[13px] leading-relaxed text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
               <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-3 py-2">
                 <span className="truncate text-[11px] text-[#8A8882]">
@@ -2604,7 +2615,7 @@ function WorkbenchContent() {
         </aside>
 
         <div role="separator" aria-orientation="vertical" aria-label="调整左右栏宽度"
-          aria-valuemin={280} aria-valuemax={560} aria-valuenow={sidebar.width} tabIndex={0}
+          aria-valuemin={280} aria-valuemax={760} aria-valuenow={sidebar.width} tabIndex={0}
           className="hidden lg:flex items-center justify-center cursor-col-resize select-none group touch-none focus-visible:outline-[#0F5C43]"
           {...sidebar.handlers}>
           <span className={`h-full group-hover:w-[2px] group-hover:bg-[#0F5C43] ${sidebar.dragging

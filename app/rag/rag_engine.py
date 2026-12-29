@@ -119,6 +119,30 @@ class RAGEngine:
                 for doc_id, name, created_at, namespace, readonly, status, chunks in rows
             ]
 
+    def get_document(self, doc_id: int, db=None, *, owner_id: str | None = None) -> dict[str, Any] | None:
+        with self._db_scope(db) as session:
+            if session is None:
+                return None
+            row = session.get(KnowledgeDocument, doc_id)
+            if row is None:
+                return None
+            if row.namespace == "user" and owner_id is not None and row.owner_id != owner_id:
+                return None
+            chunks = session.execute(
+                select(KnowledgeChunk.position, KnowledgeChunk.content)
+                .where(KnowledgeChunk.document_id == doc_id)
+                .order_by(KnowledgeChunk.position.asc())
+            ).all()
+            return {
+                "id": row.id,
+                "name": row.name,
+                "namespace": row.namespace,
+                "readonly": bool(row.readonly),
+                "index_status": row.index_status,
+                "chunk_count": len(chunks),
+                "chunks": [{"position": pos, "content": content} for pos, content in chunks],
+            }
+
     def delete_document(self, doc_id: int, db=None, *, owner_id=None) -> bool:
         with self._db_scope(db) as session:
             if session is None:

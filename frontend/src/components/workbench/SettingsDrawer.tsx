@@ -4,7 +4,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { LogOut, Plus, X } from "lucide-react";
 import type { McpConnectionItem } from "@/api/settings";
-import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole, type ModelSettings, type ModelView, type RagDocument, type RagHealth } from "@/api/workbench";
+import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole, type ModelSettings, type ModelView, type RagDocument, type RagDocumentDetail, type RagHealth } from "@/api/workbench";
 
 function StoreManager({ labels, onChange }: { labels: Record<string, string>; onChange: () => void }) {
   const input = React.useRef<HTMLInputElement>(null);
@@ -375,6 +375,28 @@ function KnowledgeManager() {
   const [busy, setBusy] = React.useState(true);
   const [message, setMessage] = React.useState("");
   const [failed, setFailed] = React.useState(false);
+  const [previewId, setPreviewId] = React.useState<number | null>(null);
+  const [previewDoc, setPreviewDoc] = React.useState<RagDocumentDetail | null>(null);
+  const [previewLoading, setPreviewLoading] = React.useState(false);
+
+  async function togglePreview(docId: number) {
+    if (previewId === docId) {
+      setPreviewId(null);
+      setPreviewDoc(null);
+      return;
+    }
+    setPreviewId(docId);
+    setPreviewDoc(null);
+    setPreviewLoading(true);
+    try {
+      setPreviewDoc(await api.getRagDocument(docId));
+    } catch {
+      setMessage("文档内容读取失败，请稍后重试");
+      setPreviewId(null);
+    } finally {
+      setPreviewLoading(false);
+    }
+  }
 
   async function refresh() {
     setBusy(true);
@@ -473,26 +495,56 @@ function KnowledgeManager() {
         ) : (
           <ul className="mt-3 divide-y divide-[#E6E4DD]">
             {userDocs.map(doc => (
-              <li key={doc.id} className="flex items-center justify-between gap-2 py-2.5">
-                <div className="min-w-0 break-words">
-                  <div className="font-medium text-[#161614]">{doc.name}</div>
-                  <div className="text-[#5C5B56]">{doc.chunk_count} 个片段</div>
+              <li key={doc.id} className="py-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0 break-words">
+                    <div className="font-medium text-[#161614]">{doc.name}</div>
+                    <div className="text-[#5C5B56]">{doc.chunk_count} 个片段</div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void togglePreview(doc.id)}
+                      className="px-2 py-1 text-[#0F5C43] hover:underline"
+                    >
+                      {previewId === doc.id ? "收起" : "查看"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-label={"删除知识文档 " + doc.name}
+                      className="px-2 py-1 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
+                      onClick={async () => {
+                        if (!await confirm({ title: `删除「${doc.name}」？`, description: "删除后将同步移除该文档的检索片段，无法恢复。" })) return;
+                        if (previewId === doc.id) {
+                          setPreviewId(null);
+                          setPreviewDoc(null);
+                        }
+                        void run(async () => {
+                          await api.deleteRagDocument(doc.id);
+                          return `已删除「${doc.name}」`;
+                        });
+                      }}
+                    >
+                      删除
+                    </button>
+                  </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={busy}
-                  aria-label={"删除知识文档 " + doc.name}
-                  className="shrink-0 px-2 py-1 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
-                  onClick={async () => {
-                    if (!await confirm({ title: `删除「${doc.name}」？`, description: "删除后将同步移除该文档的检索片段，无法恢复。" })) return;
-                    void run(async () => {
-                      await api.deleteRagDocument(doc.id);
-                      return `已删除「${doc.name}」`;
-                    });
-                  }}
-                >
-                  删除
-                </button>
+                {previewId === doc.id && (
+                  <div className="wb-scroll mt-2.5 max-h-60 space-y-2 overflow-y-auto rounded-lg border border-[#ECEAE3] bg-[#FAF9F6] p-3 text-[#3E3D39]">
+                    {previewLoading ? (
+                      <p className="text-[#8A8882]">正在读取片段内容…</p>
+                    ) : previewDoc?.chunks.length ? (
+                      previewDoc.chunks.map(chunk => (
+                        <div key={chunk.position} className="whitespace-pre-wrap break-words border-b border-[#ECEAE3] pb-2 last:border-0 last:pb-0">
+                          {chunk.content}
+                        </div>
+                      ))
+                    ) : (
+                      <p className="text-[#8A8882]">暂无可读片段</p>
+                    )}
+                  </div>
+                )}
               </li>
             ))}
           </ul>
@@ -509,13 +561,37 @@ function KnowledgeManager() {
         </p>
         <ul className="mt-3 divide-y divide-[#E6E4DD]">
           {builtinDocs.map(doc => (
-            <li key={doc.id} className="flex items-center justify-between gap-2 py-2">
-              <div className="min-w-0 break-words">
-                <div className="font-medium text-[#161614]">{doc.name.replace(/\.md$/i, "")}</div>
-                <div className="text-[#5C5B56]">
-                  {doc.namespace === "system" ? "系统说明" : "经营方法论"} · {doc.chunk_count} 个片段
+            <li key={doc.id} className="py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 break-words">
+                  <div className="font-medium text-[#161614]">{doc.name.replace(/\.md$/i, "")}</div>
+                  <div className="text-[#5C5B56]">
+                    {doc.namespace === "system" ? "系统说明" : "经营方法论"} · {doc.chunk_count} 个片段
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  onClick={() => void togglePreview(doc.id)}
+                  className="shrink-0 px-2 py-1 text-[#0F5C43] hover:underline"
+                >
+                  {previewId === doc.id ? "收起" : "查看"}
+                </button>
               </div>
+              {previewId === doc.id && (
+                <div className="wb-scroll mt-2.5 max-h-60 space-y-2 overflow-y-auto rounded-lg border border-[#ECEAE3] bg-[#FAF9F6] p-3 text-[#3E3D39]">
+                  {previewLoading ? (
+                    <p className="text-[#8A8882]">正在读取片段内容…</p>
+                  ) : previewDoc?.chunks.length ? (
+                    previewDoc.chunks.map(chunk => (
+                      <div key={chunk.position} className="whitespace-pre-wrap break-words border-b border-[#ECEAE3] pb-2 last:border-0 last:pb-0">
+                        {chunk.content}
+                      </div>
+                    ))
+                  ) : (
+                    <p className="text-[#8A8882]">暂无可读片段</p>
+                  )}
+                </div>
+              )}
             </li>
           ))}
         </ul>

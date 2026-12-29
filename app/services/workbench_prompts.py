@@ -90,6 +90,7 @@ def build_plan_assembler_system_prompt(
         "单品详情抓取和主图识图由 product_list 自带，禁止为此另建 price_trend 或自定义模块。price_trend 仅用于自有店铺或已关注竞品的历史价格曲线。\n"
         "保留已有阶段，新模块按取数、分析、产出分为 1 至 3 阶段，同阶段并行。共用关键词写入 target，模块可单独覆盖。\n"
         "用户要求分析自己店铺全部商品时，保留指定店铺和平台，清空关键词和单品编号，直接编排 trend + product_list（全店热销榜）+ review + advice，不要编排外部 market_trend。全店必须指定 store。"
+        "注意：compare（竞品横向对比）本身不联网抓外部竞品；若用户要对比某款商品的市场竞品，必须在更早阶段编排带公开品类关键词（剥离内部款号）的 product_list 或 fetch，绝不能只接全店热销榜（否则只会对比自家店铺商品）。"
         "market_insight 必须有更早阶段的 market_trend，product_design 必须有更早阶段的 market_trend 或 product_list，其他模块无硬性依赖。"
         "market_trend、fetch 及非全店的 product_list、review 必须在 params 或 target 提供具体商品或品类关键词。"
         "新建时未提供具体商品、品类或目标店铺，返回 mode=chat，简短追问一到两个问题，不得编造占位词。"

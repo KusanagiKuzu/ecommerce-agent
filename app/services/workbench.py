@@ -1164,8 +1164,10 @@ def compose_playbook(llm, message, current_playbook, available_stores, custom_mo
     target = plan.setdefault("target", {})
     old_kw = str(old.get("keyword") or "").strip()
     own_store = bool(store) or bool(re.search(r"店内|本店|全店|销量最高|最热销|热卖|自己店铺", message))
+    confirming_prior = bool(re.search(r"就是这个|就这个|就按这款|就这款|刚才那款|之前说过的|按刚才", message))
     if not old_kw and not own_store:
-        text = "\n".join([message] + [h["content"] for h in history if h["role"] == "user"]).lower()
+        history_turns = [h["content"] for h in history if h["role"] == "user" or confirming_prior]
+        text = "\n".join([message] + history_turns).lower()
         product_names = {str(p.get("name") or "").strip().lower() for p in products}
         scopes = [target] + [b["params"] for b in plan.get("blocks", []) if b.get("type") in REGISTRY_MAP]
         for scope_params in scopes:

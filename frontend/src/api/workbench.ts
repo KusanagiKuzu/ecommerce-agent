@@ -308,6 +308,10 @@ export interface RagDocument {
   created_at?: string;
 }
 
+export interface RagDocumentDetail extends RagDocument {
+  chunks: Array<{ position: number; content: string }>;
+}
+
 export interface ImportedStore {
   store: string;
   platforms: string[];
@@ -423,6 +427,8 @@ export const workbenchApi = {
   getRagHealth: () => apiFetch<RagHealth>("/api/rag/health"),
   listRagDocuments: (includeBuiltin = true) =>
     apiFetch<RagDocument[]>(`/api/rag/documents?include_builtin=${includeBuiltin ? "true" : "false"}`),
+  getRagDocument: (docId: number) =>
+    apiFetch<RagDocumentDetail>(`/api/rag/documents/${docId}`),
   uploadRagDocument: (file: File) => {
     const body = new FormData();
     body.append("file", file);

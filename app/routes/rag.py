@@ -96,6 +96,19 @@ def list_documents(
     )
 
 
+@router.get("/documents/{doc_id}")
+def get_document(
+    doc_id: int,
+    request: Request,
+    user: UserInfo = Depends(get_current_user),
+    db=Depends(get_db),
+) -> dict:
+    doc = _resolve_engine(request).get_document(doc_id, db=db, owner_id=user.username)
+    if not doc:
+        raise HTTPException(status_code=404, detail="知识文档不存在")
+    return doc
+
+
 @router.delete("/documents/{doc_id}")
 def delete_document(
     doc_id: int,

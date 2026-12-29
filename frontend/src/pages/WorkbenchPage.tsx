@@ -1,4 +1,7 @@
 import * as React from "react";
+import { motion } from "motion/react";
+import { ChatMessageMotion, WB_EASE, WorkbenchMotionRoot } from "@/components/workbench/WorkbenchMotion";
+import { WorkbenchNumber } from "@/components/workbench/WorkbenchNumber";
 import { MarketTrendCard, metrics, type Metric } from "@/components/workbench/MarketTrendCard";
 import { WorkbenchSkeleton } from "@/components/workbench/WorkbenchSkeleton";
 import "@/components/workbench/workbench-motion.css";
@@ -601,7 +604,8 @@ function rankMarkets(output: BlockOutput, metric: Metric): BlockOutput {
       proxy_note: `按${basis}排名。切换指标不消耗积分。` } };
 }
 
-function OutputBody({ onMetric, output, block, actions, stores, hasOfficialReviews }: {
+function OutputBody({ viewingInstance, onMetric, output, block, actions, stores, hasOfficialReviews }: {
+  viewingInstance?: RunInstance;
   onMetric: (value: Metric) => void;
   stores: BootstrapResponse["stores"]; hasOfficialReviews: boolean;
   output?: BlockOutput; block: PlaybookBlock; actions: ItemActions;
@@ -643,7 +647,7 @@ function OutputBody({ onMetric, output, block, actions, stores, hasOfficialRevie
   return (
     <div className="mt-4 pt-4 border-t border-[#E6E4DD]">
       {/* 1. 跨市场热度与搜索量 */}
-      {cardType === "market_trend" && <MarketTrendCard data={data} busy={actions.busy} onMetric={onMetric} />}
+      {cardType === "market_trend" && <MarketTrendCard blockId={block.id} isArchive={Boolean(viewingInstance)} data={data} busy={actions.busy} onMetric={onMetric} />}
 
       {/* 2. AI 市场解析与评价 */}
       {cardType === "insight_card" && (
@@ -795,19 +799,19 @@ function OutputBody({ onMetric, output, block, actions, stores, hasOfficialRevie
             <div>
               <div className="text-xs text-[#8A8882]">累计订单</div>
               <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
-                {String(data.total_orders ?? 0)}
+                <WorkbenchNumber animate={!viewingInstance} value={typeof data.total_orders === "number" ? data.total_orders : null} />
               </div>
             </div>
             <div>
               <div className="text-xs text-[#8A8882]">累计销售额</div>
               <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
-                ¥{Number(data.total_sales ?? 0).toLocaleString()}
+                <WorkbenchNumber animate={!viewingInstance} value={typeof data.total_sales === "number" ? data.total_sales : null} prefix="¥" />
               </div>
             </div>
             <div>
               <div className="text-xs text-[#8A8882]">平均转化率</div>
               <div className="font-mono tabular-nums text-xl font-semibold leading-snug text-[#161614] mt-0.5">
-                {typeof data.avg_cvr === "number" ? `${data.avg_cvr}%` : "暂无"}
+                <WorkbenchNumber animate={!viewingInstance} value={typeof data.avg_cvr === "number" ? data.avg_cvr : null} suffix="%" />
               </div>
             </div>
           </div>
@@ -1411,7 +1415,84 @@ function PlaybookTitle({ name, disabled, onRename }: {
   );
 }
 
+const sidebarKey = "aura.workbench.sidebarWidth";
+const defaultWidth = 380;
+
+function clampSidebar(width: number) {
+  const max = Math.min(560, Math.floor(window.innerWidth * 0.48));
+  return Math.max(280, Math.min(max, Math.round(width)));
+}
+
+function useSidebarWidth() {
+  const [preferred, setPreferred] = React.useState(() => {
+    try {
+      const stored = localStorage.getItem(sidebarKey);
+      if (stored?.trim() && Number.isFinite(Number(stored))) return Number(stored);
+    } catch { /* 浏览器可能禁用本地存储 */ }
+    return defaultWidth;
+  });
+  const [width, setWidth] = React.useState(() => clampSidebar(preferred));
+  const [dragging, setDragging] = React.useState(false);
+  const drag = React.useRef<{ id: number; x: number; width: number } | null>(null);
+
+  React.useEffect(() => {
+    const resize = () => setWidth(clampSidebar(preferred));
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, [preferred]);
+
+  function save(value: number) {
+    const next = clampSidebar(value);
+    setWidth(next);
+    setPreferred(next);
+    try { localStorage.setItem(sidebarKey, String(next)); } catch { /* 当前页面仍可调整 */ }
+  }
+
+  function finish() {
+    drag.current = null;
+    setDragging(false);
+  }
+
+  const handlers: React.HTMLAttributes<HTMLDivElement> = {
+    onPointerDown(event) {
+      if (event.button !== 0 || drag.current) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      drag.current = { id: event.pointerId, x: event.clientX, width };
+      setDragging(true);
+    },
+    onPointerMove(event) {
+      const start = drag.current;
+      if (start?.id === event.pointerId) setWidth(clampSidebar(start.width + event.clientX - start.x));
+    },
+    onPointerUp(event) {
+      const start = drag.current;
+      if (start?.id !== event.pointerId) return;
+      save(start.width + event.clientX - start.x);
+      finish();
+    },
+    onLostPointerCapture(event) {
+      if (drag.current?.id !== event.pointerId) return;
+      setWidth(clampSidebar(preferred));
+      finish();
+    },
+    onDoubleClick: () => save(defaultWidth),
+    onKeyDown(event) {
+      if (event.key === "ArrowLeft") save(width - 16);
+      else if (event.key === "ArrowRight") save(width + 16);
+      else if (event.key === "Home") save(defaultWidth);
+      else return;
+      event.preventDefault();
+    },
+  };
+  return { width, dragging, handlers };
+}
+
 export function WorkbenchPage() {
+  return <WorkbenchMotionRoot><WorkbenchContent /></WorkbenchMotionRoot>;
+}
+
+function WorkbenchContent() {
+  const sidebar = useSidebarWidth();
   const navigate = useNavigate();
   const user = getStoredUser();
   const selectionKey = "workbench.selected." + user?.username;
@@ -1449,6 +1530,8 @@ export function WorkbenchPage() {
     setRunsByPlan(prev => ({ ...prev, [id]: update(prev[id] ?? idleRun) }));
   }
 
+  const freshMessages = React.useRef(new Set<string>());
+  const followChat = React.useRef(true);
   const messages = React.useRef<HTMLDivElement>(null);
   const canvas = React.useRef<HTMLElement>(null);
   const [itemBusy, setItemBusy] = React.useState(false);
@@ -1467,8 +1550,14 @@ export function WorkbenchPage() {
   const chat = playbook?.chat_history ?? [];
   const [chatEdit, setChatEdit] = React.useState<{ id: string; text: string }>();
   React.useLayoutEffect(() => {
+    freshMessages.current.clear();
+  });
+  React.useLayoutEffect(() => {
+    followChat.current = true;
+  }, [playbook?.id]);
+  React.useLayoutEffect(() => {
     const node = messages.current;
-    if (node) node.scrollTop = node.scrollHeight;
+    if (node && followChat.current) node.scrollTop = node.scrollHeight;
   }, [playbook?.id, chat.length, typing, hint, steps.length, runningAll, Boolean(gate)]);
   const awaitingConfirmation = Boolean(gate && !editingSettings);
   React.useLayoutEffect(() => {
@@ -1500,7 +1589,7 @@ export function WorkbenchPage() {
     return () => window.clearTimeout(timer);
   }, [signature, summary]);
   React.useLayoutEffect(() => {
-    if (autoCheck && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
+    if (autoCheck && followChat.current && messages.current) messages.current.scrollTop = messages.current.scrollHeight;
   }, [autoCheck]);
   const stages = Array.from(new Set(playbook?.blocks.map(b => b.stage) ?? []))
     .sort((a, b) => a - b);
@@ -2085,7 +2174,12 @@ export function WorkbenchPage() {
     if (!overrideHistory) setInput("");
     setComposing(true);
     setHint("正在整理回复……");
-    const history: ChatItem[] = [...baseHistory, { id: crypto.randomUUID(), role: "user", text }];
+    function newMessage(role: ChatItem["role"], text: string): ChatItem {
+      const id = crypto.randomUUID();
+      if (!overrideHistory) freshMessages.current.add(id);
+      return { id, role, text };
+    }
+    const history = [...baseHistory, newMessage("user", text)];
     if (current.id) queueSave({ ...playbook, chat_history: history });
     else activate({ ...playbook, chat_history: history });
     try {
@@ -2094,7 +2188,7 @@ export function WorkbenchPage() {
         assistant_reply?: string;
       } = await workbenchApi.compose(text, playbook);
       setHint("");
-      const reply = { id: crypto.randomUUID(), role: "assistant" as const, text: res.assistant_reply ?? res.reply };
+      const reply = newMessage("assistant", res.assistant_reply ?? res.reply);
       const showReply = async (plan: Playbook) => {
         setTyping({ id: reply.id, text: "" });
         queueSave(plan);
@@ -2129,9 +2223,7 @@ export function WorkbenchPage() {
       if (next.is_new && !missingSearch(next).length) await prepareGate(next);
       else setPendingLiveConfirm(res.needs_approval);
     } catch {
-      queueSave({ ...playbook, chat_history: [...history, {
-        id: crypto.randomUUID(), role: "assistant", text: "暂时无法回复，请稍后重试。",
-      }] });
+      queueSave({ ...playbook, chat_history: [...history, newMessage("assistant", "暂时无法回复，请稍后重试。")] });
     } finally {
       setHint("");
       setTyping(undefined);
@@ -2408,9 +2500,10 @@ export function WorkbenchPage() {
       </header>
 
       {/* 双栏主工作区 */}
-      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[380px_minmax(0,1fr)] xl:grid-cols-[400px_minmax(0,1fr)] lg:grid-rows-1">
+      <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[var(--sidebar-width)_6px_minmax(0,1fr)] lg:grid-rows-1"
+        style={{ "--sidebar-width": `${sidebar.width}px`, userSelect: sidebar.dragging ? "none" : undefined } as React.CSSProperties}>
         {/* 左侧：AI 指挥对话 */}
-        <section className="min-w-0 lg:h-full lg:overflow-hidden border-b lg:border-b-0 lg:border-r border-[#E6E4DD] px-5 sm:px-7 py-6 flex flex-col">
+        <aside className="min-w-0 lg:h-full lg:overflow-hidden border-b lg:border-b-0 border-[#E6E4DD] px-5 sm:px-7 py-6 flex flex-col">
           <div className="shrink-0">
             <div className="space-y-2 border-b border-[#E6E4DD] pb-4 text-[13px]">
               <div className="flex items-center justify-between">
@@ -2421,8 +2514,12 @@ export function WorkbenchPage() {
               <div className="wb-scroll max-h-44 lg:max-h-[18vh] overflow-y-auto">
                 {!customPlans.length && <p className="text-xs text-[#5C5B56]">还没有保存的方案</p>}
                 {customPlans.map(plan => (
-                  <div key={plan.id} className={`flex items-center gap-2 border-l-[3px] ${playbook.id === plan.id
-                    ? "border-l-[#161614]! bg-[#EFEDE7] font-medium" : "border-l-transparent! hover:bg-[#F2F0EB]"}`}>
+                  <div key={plan.id} className={`relative flex items-center gap-2 pl-[3px] ${playbook.id === plan.id
+                    ? "bg-[#EFEDE7] font-medium" : "hover:bg-[#F2F0EB]"}`}>
+                    {playbook.id === plan.id && (
+                      <motion.span layoutId="active-plan-bar" transition={{ duration: 0.18, ease: WB_EASE }}
+                        className="absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-full bg-[#161614]" />
+                    )}
                     <button type="button" disabled={switchingBlocked} onClick={() => handleSelectPreset(plan)}
                       aria-current={playbook.id === plan.id} className="min-w-0 flex-1 truncate p-2 text-left">
                       {plan.name}{writing === plan.id ? "（正在保存）" : plan.is_new && !isWholeStore(plan) ? "（待确认）" : ""}
@@ -2436,7 +2533,9 @@ export function WorkbenchPage() {
               </div>
             </div>
           </div>
-          <div ref={messages} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
+          <div ref={messages} onScroll={({ currentTarget: node }) => {
+            followChat.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 32;
+          }} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
             {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
               输入你想研究的品类和目标。
             </p>}
@@ -2457,7 +2556,7 @@ export function WorkbenchPage() {
                   <button type="button" onClick={() => setChatEdit(undefined)}>取消</button>
                 </form>;
               }
-              return <div key={item.id} className={userMessage ? "ml-auto w-fit max-w-[94%]" : undefined}>
+              return <ChatMessageMotion key={item.id} isNew={freshMessages.current.has(item.id)} className={userMessage ? "ml-auto w-fit max-w-[94%]" : undefined}>
                 <div className={"whitespace-pre-wrap break-words text-[13.5px] leading-[1.65] text-[#161614]" +
                   (userMessage ? " rounded-lg bg-[#EFEDE7] px-4 py-3" : "")}>
                   {typing?.id === item.id ? typing.text : item.text}
@@ -2472,7 +2571,7 @@ export function WorkbenchPage() {
                   )}
                   <button type="button" className="flex items-center gap-1 py-1 hover:text-[#B83B2A]" onClick={() => withdrawMessage(idx)}><Undo2 aria-hidden="true" className="size-3" />撤回</button>
                 </div>}
-              </div>;
+              </ChatMessageMotion>;
             })}
 
             {!viewingInstance && summary && autoCheck === signature && (
@@ -2586,7 +2685,15 @@ export function WorkbenchPage() {
               </button>
             </form>
           </div>
-        </section>
+        </aside>
+
+        <div role="separator" aria-orientation="vertical" aria-label="调整左右栏宽度"
+          aria-valuemin={280} aria-valuemax={560} aria-valuenow={sidebar.width} tabIndex={0}
+          className="hidden lg:flex items-center justify-center cursor-col-resize select-none group touch-none focus-visible:outline-[#0F5C43]"
+          {...sidebar.handlers}>
+          <span className={`h-full group-hover:w-[2px] group-hover:bg-[#0F5C43] ${sidebar.dragging
+            ? "w-[2px] bg-[#0F5C43]" : "w-px bg-[#E6E4DD]"}`} />
+        </div>
 
         {/* 右侧：模块化积木方案轨道 */}
         <section ref={canvas} className="min-w-0 lg:h-full lg:overflow-y-auto wb-scroll px-5 sm:px-9 py-6 flex flex-col justify-between">
@@ -3052,7 +3159,7 @@ export function WorkbenchPage() {
                                     </button>
                                   </div>
                                 </div>
-                              ) : <OutputBody onMetric={m => handleUpdateBlockParam(blk.id, "metric", m)} stores={boot.stores ?? []} hasOfficialReviews={hasOfficialReviews} key={playbook.id} output={out} block={blk}
+                              ) : <OutputBody viewingInstance={viewingInstance} onMetric={m => handleUpdateBlockParam(blk.id, "metric", m)} stores={boot.stores ?? []} hasOfficialReviews={hasOfficialReviews} key={playbook.id} output={out} block={blk}
                                 actions={{ busy, setBusy: setItemBusy, target: playbook.target, watches: boot.watches ?? [],
                                   openTasks: () => setDrawer("经营任务"),
                                   rememberWatch: row => setBoot(prev => prev && { ...prev, watches: [row, ...(prev.watches ?? [])] }),

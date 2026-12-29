@@ -584,8 +584,11 @@ class KlearData:
         if cached is not None:
             return cached
         async with self.client.session(25) as session:
-            supported = supports_market_tools(await listed_tools(session))
-        self._set_supports_run(supported)
+            tools = await listed_tools(session)
+            supported = supports_market_tools(tools)
+        # 详情查询还依赖 task 和参数结构，详情不可用不能说明缺少 run。
+        if supported or not any(tool.name == "run" for tool in tools):
+            self._set_supports_run(supported)
         return supported
 
     async def run(
@@ -618,20 +621,14 @@ class KlearData:
             payload["approved_plan_digest"] = digest
         if pages is not None:
             payload["pages"] = pages
-        try:
-            async with self.client.session() as session:
-                if cached_support is None:
-                    tools = await listed_tools(session)
-                    has_run = any(t.name == "run" for t in tools)
-                    self._set_supports_run(has_run)
-                    if not has_run:
-                        raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
-                return await _call(session, "run", payload)
-        except (McpError, TimeoutError):
-            # 只缓存握手或工具探测失败，业务调用超时不改变已知能力。
-            if cached_support is None and self._cached_supports_run() is None:
-                self._set_supports_run(False)
-            raise
+        async with self.client.session() as session:
+            if cached_support is None:
+                tools = await listed_tools(session)
+                has_run = any(t.name == "run" for t in tools)
+                self._set_supports_run(has_run)
+                if not has_run:
+                    raise ProviderError("该 MCP 连接未提供标准市场查询工具 run，已跳过")
+            return await _call(session, "run", payload)
 
     async def task_status(self, task_ref):
         return await self._read_task(self._status, task_ref)

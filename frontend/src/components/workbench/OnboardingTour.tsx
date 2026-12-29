@@ -71,6 +71,9 @@ interface Props {
   toolsOpen: boolean;
   connected: boolean;
   showingSources: boolean;
+  seenSources: boolean;
+  openedModuleMenu: boolean;
+  triedDrag: boolean;
   onSources: () => void;
   onFill: () => void;
   onAttachSampleImage: (dataUrl: string) => boolean;
@@ -80,7 +83,7 @@ interface Props {
 }
 
 const dim = "pointer-events-auto absolute bg-[rgba(22,22,20,0.48)]";
-const primary = "rounded-lg bg-[#0F5C43] px-4 py-2 text-sm font-medium text-white hover:bg-[#0B4935]";
+const primary = "rounded-lg border border-transparent bg-[#0F5C43] px-4 py-2 text-sm font-medium text-white enabled:hover:bg-[#0B4935] disabled:cursor-not-allowed disabled:border-[#E6E4DD] disabled:bg-[#EFEDE7] disabled:text-[#9C9A93]";
 const secondary = "rounded-lg border border-[#E6E4DD] px-4 py-2 text-sm hover:bg-[#F8F7F4]";
 
 function placeCard(rect: DOMRect | undefined, width: number, height: number, drawer: boolean) {
@@ -171,7 +174,10 @@ function SampleActions({ onFill, onAttachSampleImage }: Pick<Props, "onFill" | "
   </div>;
 }
 
-export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onAttachSampleImage, onContinue, onBack, onExit }: Props) {
+export function OnboardingTour({
+  step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources,
+  seenSources, openedModuleMenu, triedDrag, onSources, onFill, onAttachSampleImage, onContinue, onBack, onExit,
+}: Props) {
   const info = steps[step];
   const body = menuOpen ? "点选任意一个模块，试着把它拼到画布上。加入后，你就可以调整它的位置。"
     : settingsOpen ? "这里可以调整外部搜索的主词、勾选细分词、指定分析侧重，以及控制是否开启联网深度采集，帮你精准控费。"
@@ -297,13 +303,13 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
           <button className={secondary} onClick={onExit}>暂不需要</button>
         </>}
         {step === 3 && <>
-          <button className={secondary} onClick={onSources}>{showingSources ? "查看模型与 API" : "查看采集源（MCP）"}</button>
-          <button className={primary} onClick={onContinue}>都清楚了，进入工作台</button>
+          <button className={seenSources ? secondary : primary} onClick={onSources}>{showingSources ? "查看模型与 API" : "查看采集源（MCP）"}</button>
+          <button className={primary} disabled={!seenSources} onClick={onContinue}>都清楚了，进入工作台</button>
         </>}
         {step === 4 && <SampleActions onFill={onFill} onAttachSampleImage={onAttachSampleImage} />}
-        {step === 6 && <button className={primary} onClick={onContinue}>我已了解，继续下一步</button>}
-        {step === 7 && <button className={primary} onClick={onContinue}>我已了解移动方式，继续下一步</button>}
-        {step === 8 && <button className={primary} onClick={onContinue}>设置清楚了，继续下一步</button>}
+        {step === 6 && <button className={primary} disabled={!openedModuleMenu} onClick={onContinue}>我已了解，继续下一步</button>}
+        {step === 7 && <button className={primary} disabled={!triedDrag} onClick={onContinue}>我已了解移动方式，继续下一步</button>}
+        {step === 8 && <button className={primary} disabled={!settingsOpen} onClick={onContinue}>设置清楚了，继续下一步</button>}
         {step === 9 && <button className={primary} onClick={onContinue}>明白了，准备运行方案</button>}
         {step === "complete" && <button className={primary} onClick={onExit}>留在当前方案继续查看</button>}
         {typeof step === "number" && ![3, 4, 6, 7, 8, 9].includes(step) && <p className="flex w-full items-center gap-2 text-xs leading-5 text-[#5C5B56]">

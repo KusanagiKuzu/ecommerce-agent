@@ -1573,10 +1573,15 @@ function WorkbenchContent() {
     catch { return undefined; }
   });
   const [skippedFeedback, setSkippedFeedback] = React.useState<TourStep>();
+  const [unlockedStep, setUnlockedStep] = React.useState<3 | 6 | 7>();
   function markTourDone() {
     try { localStorage.setItem(tourKey, "1"); } catch { /* 浏览器可能禁用本地存储 */ }
   }
   const [settingsTab, setSettingsTab] = React.useState("我的店铺");
+  function selectSettingsTab(tab: string) {
+    setSettingsTab(tab);
+    if (tourStep === 3 && tab === "采集源（MCP）") setUnlockedStep(3);
+  }
   const [demoPlan, setDemoPlan] = React.useState<Playbook>();
   // 保留应用前的草案，回退预览不改动已保存方案的应用状态。
   const [demoDraft, setDemoDraft] = React.useState<PlanDraftState>();
@@ -1883,6 +1888,7 @@ function WorkbenchContent() {
     e.preventDefault();
     e.currentTarget.focus({ preventScroll: true });
     rail.current.setPointerCapture(e.pointerId);
+    if (tourStep === 7) setUnlockedStep(7);
     const box = card.getBoundingClientRect();
     point.current = { x: e.clientX, y: e.clientY };
     dragMotion.current = { x: e.clientX, y: e.clientY, lastX: e.clientX, tilt: 0 };
@@ -2638,10 +2644,12 @@ function WorkbenchContent() {
   const inTools = tourStep === 9 && drawerOpen;
   const sourcesTab = settingsTab === "采集源（MCP）";
   const tour = tourStep && <OnboardingTour step={tourStep} menuOpen={addMenuOpen && tourStep === 6}
+    seenSources={unlockedStep === 3} openedModuleMenu={unlockedStep === 6} triedDrag={unlockedStep === 7}
     settingsOpen={tourStep === 8 && !!gate} dragging={tourStep === 7 && !!drag}
     skipped={tourStep === skippedFeedback}
     toolsOpen={inTools} connected={canCollect && live} showingSources={sourcesTab}
     onBack={() => {
+      setUnlockedStep(undefined);
       setSkippedFeedback(undefined);
       switch (tourStep) {
         case 1:
@@ -2691,7 +2699,7 @@ function WorkbenchContent() {
           break;
       }
     }}
-    onSources={() => setSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
+    onSources={() => selectSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
     onAttachSampleImage={dataUrl => {
       if (demoImages.length >= MAX_IMAGES) return false;
       setDemoImages(prev => [...prev, dataUrl].slice(0, MAX_IMAGES));
@@ -2717,8 +2725,7 @@ function WorkbenchContent() {
         setSkippedFeedback(8);
         setTourStep(8);
       }
-      if (tourStep === 8 && !saving) {
-        if (!gate) setSkippedFeedback(9);
+      if (tourStep === 8 && gate && !saving) {
         closeSettings();
       }
       if (tourStep === 9) {
@@ -3083,7 +3090,10 @@ function WorkbenchContent() {
 
               <div className="relative flex w-full flex-wrap items-center gap-2 sm:w-auto">
                 <div ref={addMenu}>
-                  <button type="button" data-tour="add-module-btn" aria-expanded={addMenuOpen} onClick={() => setAddMenuOpen(prev => !prev)}
+                  <button type="button" data-tour="add-module-btn" aria-expanded={addMenuOpen} onClick={() => {
+                    if (tourStep === 6 && !addMenuOpen) setUnlockedStep(6);
+                    setAddMenuOpen(prev => !prev);
+                  }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[#E6E4DD] bg-white px-3 py-2 text-xs text-[#5C5B56] transition-colors hover:text-[#161614]">
                     <Plus className="size-3.5" strokeWidth={1.8} />
                     添加模块
@@ -3817,8 +3827,8 @@ function WorkbenchContent() {
 
       {!inSettings && !inTools && tour}
       {drawer === "settings" ? <SettingsDrawer open={drawerOpen} onOpenChange={open => { if (!inSettings) setDrawerOpen(open); }}
-        tourStep={tourStep} activeTab={settingsTab} onTabChange={setSettingsTab} onDemo={finishImport}
-        onRestartTour={() => { setDrawerOpen(false); setTourStep("welcome"); }}
+        tourStep={tourStep} activeTab={settingsTab} onTabChange={selectSettingsTab} onDemo={finishImport}
+        onRestartTour={() => { setDrawerOpen(false); setUnlockedStep(undefined); setTourStep("welcome"); }}
         account={user?.display_name || user?.username || "当前用户"} labels={PLATFORM_LABELS}
         logoutDisabled={switchingBlocked || anyRunning || !!unsaved.length} onLogout={handleLogout}
         onChange={() => {

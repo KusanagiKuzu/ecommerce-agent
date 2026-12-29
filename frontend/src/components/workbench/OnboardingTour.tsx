@@ -176,7 +176,7 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
     : settingsOpen ? "这里可以调整外部搜索的主词、勾选细分词、指定分析侧重，以及控制是否开启联网深度采集，帮你精准控费。"
     : step === 10 && !connected ? "当前未开启联网采集。点击「运行方案」，这次将仅使用本地数据，按阶段运行。"
     : info.body;
-  const anchor = settingsOpen ? "plan-confirm-bar" : menuOpen ? "module-menu" : toolsOpen ? "close-tools" : "target" in info ? info.target : undefined;
+  const anchor = settingsOpen ? "plan-confirm-bar" : menuOpen ? "module-menu" : toolsOpen ? "tools-drawer" : "target" in info ? info.target : undefined;
   const card = React.useRef<HTMLElement>(null);
   const [layout, setLayout] = React.useState<{ rect?: DOMRect; style: React.CSSProperties }>();
   React.useLayoutEffect(() => {
@@ -193,7 +193,7 @@ export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped
         target?.scrollIntoView({ block: "center", behavior: "instant" });
         rect = target?.getBoundingClientRect();
       }
-      const style = placeCard(rect, panel.offsetWidth, panel.offsetHeight, step === 2 || step === 3);
+      const style = placeCard(rect, panel.offsetWidth, panel.offsetHeight, step === 2 || step === 3 || toolsOpen);
       if (rect && (step === 7 || settingsOpen)) {
         if (rect.left >= panel.offsetWidth + 28) {
           style.top = Math.max(12, Math.min((handle?.getBoundingClientRect().top ?? rect.top) - 24,

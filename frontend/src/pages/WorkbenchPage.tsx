@@ -3774,7 +3774,7 @@ function WorkbenchContent() {
         }}>{inSettings && tour}</SettingsDrawer> : <Dialog.Root open={drawerOpen} onOpenChange={setDrawerOpen}>
         <Dialog.Portal>
           {!inTools && <Dialog.Overlay className="wb-drawer-overlay fixed inset-0 z-30 bg-black/20" />}
-          <Dialog.Content aria-describedby={undefined} style={inTools ? { animation: "none" } : undefined}
+          <Dialog.Content data-tour="tools-drawer" aria-describedby={undefined} style={inTools ? { animation: "none" } : undefined}
 
             className="wb-drawer-panel wb-scroll fixed inset-y-0 right-0 z-40 flex w-full max-w-[440px] flex-col gap-6 overflow-y-auto border-l border-[#E6E4DD] bg-white p-6 text-[#161614]">
             <div className="flex items-center justify-between">

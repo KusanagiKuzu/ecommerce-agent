@@ -4,7 +4,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import * as Tabs from "@radix-ui/react-tabs";
 import { LogOut, Plus, X } from "lucide-react";
 import type { McpConnectionItem } from "@/api/settings";
-import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole, type ModelSettings, type ModelView } from "@/api/workbench";
+import { workbenchApi as api, type ImportedStore, type McpInput, type ModelRole, type ModelSettings, type ModelView, type RagDocument, type RagHealth } from "@/api/workbench";
 
 function StoreManager({ labels, onChange }: { labels: Record<string, string>; onChange: () => void }) {
   const input = React.useRef<HTMLInputElement>(null);
@@ -364,8 +364,165 @@ export function SettingsDrawer({ open, onOpenChange, ...props }: DrawerProps) {
   </Dialog.Root>;
 }
 
-const tabs = ["我的店铺", "模型与 API", "采集源（MCP）"];
+const tabs = ["我的店铺", "知识库", "模型与 API", "采集源（MCP）"];
 const panel = "wb-scroll min-h-0 flex-1 overflow-y-auto p-5 data-[state=active]:flex flex-col gap-4";
+
+function KnowledgeManager() {
+  const input = React.useRef<HTMLInputElement>(null);
+  const confirm = useConfirm();
+  const [health, setHealth] = React.useState<RagHealth>();
+  const [docs, setDocs] = React.useState<RagDocument[]>([]);
+  const [busy, setBusy] = React.useState(true);
+  const [message, setMessage] = React.useState("");
+  const [failed, setFailed] = React.useState(false);
+
+  async function refresh() {
+    setBusy(true);
+    try {
+      const [h, list] = await Promise.all([api.getRagHealth(), api.listRagDocuments(true)]);
+      setHealth(h);
+      setDocs(list);
+      setFailed(false);
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  React.useEffect(() => { void refresh(); }, []);
+
+  async function run(action: () => Promise<string>) {
+    setBusy(true);
+    setMessage("");
+    try {
+      setMessage(await action());
+      await refresh();
+    } catch (error) {
+      setMessage(error instanceof Error && /[一-龥]/.test(error.message)
+        ? error.message : "操作未完成，请检查文件格式与网络后重试");
+      setBusy(false);
+    }
+  }
+
+  const userDocs = docs.filter(d => !d.readonly && d.namespace !== "system" && d.namespace !== "domain");
+  const builtinDocs = docs.filter(d => d.readonly || d.namespace === "system" || d.namespace === "domain");
+  const degraded = Boolean(health?.degraded_reason);
+
+  return (
+    <div className="space-y-4 leading-relaxed tabular-nums">
+      <section className={card}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#161614]">检索状态</h3>
+          {health && (
+            <span className={degraded ? "text-[#B83B2A]" : health.mode === "vector" ? "text-[#0F5C43]" : "text-[#5C5B56]"}>
+              {health.status_label}
+            </span>
+          )}
+        </div>
+        {failed ? (
+          <button type="button" disabled={busy} className="mt-2 underline" onClick={refresh}>
+            知识库状态读取失败，点击重试
+          </button>
+        ) : health ? (
+          <p className="mt-2 text-[#5C5B56]">
+            我的资料 {health.document_count} 份 · 共 {health.chunk_count} 个片段；内置知识包 {builtinDocs.length} 份。
+            {degraded && <span className="mt-1 block text-[#B83B2A]">降级原因：{health.degraded_reason}</span>}
+          </p>
+        ) : (
+          <p className="mt-2 text-[#5C5B56]">正在读取知识库状态…</p>
+        )}
+      </section>
+
+      <section className={card}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#161614]">我的业务资料</h3>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => input.current?.click()}
+            className={primary}
+          >
+            上传文档
+          </button>
+        </div>
+        <p className="mt-1.5 text-[#5C5B56]">
+          支持 MD、TXT、PDF、DOCX、CSV、XLSX（单文件不超过 10 MB）。上传后仅对当前账号可见，AI 会在相关问题时自动检索参考。
+        </p>
+        <input
+          hidden
+          ref={input}
+          type="file"
+          accept=".md,.txt,.pdf,.docx,.csv,.xlsx"
+          onChange={event => {
+            const file = event.target.files?.[0];
+            event.target.value = "";
+            if (file) {
+              void run(async () => {
+                const res = await api.uploadRagDocument(file);
+                return res.existing
+                  ? `「${res.name}」已存在于知识库（${res.chunks} 个片段）`
+                  : `已上传「${res.name}」，切分为 ${res.chunks} 个片段`;
+              });
+            }
+          }}
+        />
+        {message && <p role="status" className="mt-2 text-[#0F5C43]">{message}</p>}
+        {!busy && !userDocs.length ? (
+          <p className="mt-3 text-[#8A8882]">暂无自定义资料，你可以上传店铺 SOP、选品规范或品牌手册。</p>
+        ) : (
+          <ul className="mt-3 divide-y divide-[#E6E4DD]">
+            {userDocs.map(doc => (
+              <li key={doc.id} className="flex items-center justify-between gap-2 py-2.5">
+                <div className="min-w-0 break-words">
+                  <div className="font-medium text-[#161614]">{doc.name}</div>
+                  <div className="text-[#5C5B56]">{doc.chunk_count} 个片段</div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  aria-label={"删除知识文档 " + doc.name}
+                  className="shrink-0 px-2 py-1 text-[#5C5B56] hover:text-[#B83B2A] disabled:opacity-50"
+                  onClick={async () => {
+                    if (!await confirm({ title: `删除「${doc.name}」？`, description: "删除后将同步移除该文档的检索片段，无法恢复。" })) return;
+                    void run(async () => {
+                      await api.deleteRagDocument(doc.id);
+                      return `已删除「${doc.name}」`;
+                    });
+                  }}
+                >
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className={card}>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-[#161614]">系统内置知识包</h3>
+          <span className="rounded bg-[#F4F3EE] px-2 py-0.5 text-[11px] text-[#5C5B56]">只读</span>
+        </div>
+        <p className="mt-1.5 text-[#5C5B56]">
+          随系统自动维护的工作台说明、数据口径边界与电商经营方法论。
+        </p>
+        <ul className="mt-3 divide-y divide-[#E6E4DD]">
+          {builtinDocs.map(doc => (
+            <li key={doc.id} className="flex items-center justify-between gap-2 py-2">
+              <div className="min-w-0 break-words">
+                <div className="font-medium text-[#161614]">{doc.name.replace(/\.md$/i, "")}</div>
+                <div className="text-[#5C5B56]">
+                  {doc.namespace === "system" ? "系统说明" : "经营方法论"} · {doc.chunk_count} 个片段
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+    </div>
+  );
+}
 
 function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChange">) {
   const [models, setModels] = React.useState<ModelSettings>();
@@ -386,7 +543,8 @@ function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChan
         className="-mb-px border-b-2 border-transparent py-3 text-[#5C5B56] data-[state=active]:border-[#161614] data-[state=active]:font-semibold data-[state=active]:text-[#161614]">{tab}</Tabs.Trigger>)}
     </Tabs.List>
     <Tabs.Content value={tabs[0]} className={panel}><StoreManager labels={labels} onChange={onChange} /></Tabs.Content>
-    <Tabs.Content value={tabs[1]} className={panel}>
+    <Tabs.Content value={tabs[1]} className={panel}><KnowledgeManager /></Tabs.Content>
+    <Tabs.Content value={tabs[2]} className={panel}>
       {retry}
       {!models && !failed && <p>正在读取模型设置…</p>}
       {models && !models.can_edit && <p className="text-[#5C5B56]">仅管理员可修改全局密钥</p>}
@@ -394,7 +552,7 @@ function SettingsTabs({ labels, onChange }: Pick<DrawerProps, "labels" | "onChan
         <ModelCard key={role} role={role} view={models[role]} admin={models.can_edit}
           onSaved={view => setModels(prev => prev && { ...prev, [role]: view })} />)}
     </Tabs.Content>
-    <Tabs.Content value={tabs[2]} className={panel}>
+    <Tabs.Content value={tabs[3]} className={panel}>
       {retry}
       <Sources admin={models?.can_edit === true} onChange={onChange} />
     </Tabs.Content>

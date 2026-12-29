@@ -288,6 +288,26 @@ async function runStream(
   }
 }
 
+export interface RagHealth {
+  status: string;
+  status_label: string;
+  degraded_reason: string;
+  mode: string;
+  document_count: number;
+  chunk_count: number;
+}
+
+export interface RagDocument {
+  id: number;
+  name: string;
+  chunk_count: number;
+  file_type: string;
+  namespace?: "system" | "domain" | "user";
+  readonly?: boolean;
+  index_status?: string;
+  created_at?: string;
+}
+
 export interface ImportedStore {
   store: string;
   platforms: string[];
@@ -400,6 +420,18 @@ export const workbenchApi = {
     }),
   getCacheStats: () => apiFetch<{ count: number }>("/api/workbench/cache/stats"),
   clearCache: () => apiFetch<{ cleared: number }>("/api/workbench/cache", { method: "DELETE" }),
+  getRagHealth: () => apiFetch<RagHealth>("/api/rag/health"),
+  listRagDocuments: (includeBuiltin = true) =>
+    apiFetch<RagDocument[]>(`/api/rag/documents?include_builtin=${includeBuiltin ? "true" : "false"}`),
+  uploadRagDocument: (file: File) => {
+    const body = new FormData();
+    body.append("file", file);
+    return apiFetch<{ id: number; name: string; chunks: number; existing?: boolean }>("/api/rag/upload", {
+      method: "POST", body,
+    });
+  },
+  deleteRagDocument: (docId: number) =>
+    apiFetch<{ deleted: boolean; id: number }>(`/api/rag/documents/${docId}`, { method: "DELETE" }),
   listMcp: settingsApi.listMcp,
   createMcp: (payload: McpInput) => settingsApi.createMcp(payload),
   updateMcp: (id: number, payload: McpInput) => settingsApi.updateMcp(id, payload),
@@ -448,7 +480,7 @@ export const workbenchApi = {
 
   bootstrap: () => apiFetch<BootstrapResponse>("/api/workbench/bootstrap"),
 
-  compose: (message: string, playbook: Playbook, chat_mode?: "plan" | "chat") =>
+  compose: (message: string, playbook: Playbook, chat_mode?: "auto" | "plan" | "chat") =>
     apiFetch<ComposeResponse>("/api/workbench/compose", {
       method: "POST",
       body: JSON.stringify({ message, playbook, chat_mode }),

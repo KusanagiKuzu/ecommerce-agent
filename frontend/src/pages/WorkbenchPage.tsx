@@ -1,5 +1,6 @@
 import { ConfirmDialog, useConfirm } from "@/components/workbench/ConfirmDialog";
 import { PlanConfirmBar, type PlanGateState } from "@/components/workbench/PlanConfirmBar";
+import { PlanDraftCard, type PlanDraftState } from "@/components/workbench/PlanDraftCard";
 import { SettingsDrawer } from "@/components/workbench/SettingsDrawer";
 import * as React from "react";
 import { motion } from "motion/react";
@@ -1483,7 +1484,7 @@ function WorkbenchContent() {
     setPlaybook(plan);
   }
 
-  const [chatMode, setChatMode] = React.useState<"plan" | "chat">("plan");
+  const [drafts, setDrafts] = React.useState<Record<string, PlanDraftState>>({});
   const [input, setInput] = React.useState("");
   const [composing, setComposing] = React.useState(false);
   const [pendingLiveConfirm, setPendingLiveConfirm] = React.useState(false);
@@ -2133,11 +2134,35 @@ function WorkbenchContent() {
     updateHistory({ ...currentPlan, chat_history: [...chat.slice(0, idx), ...chat.slice(idx + count)] });
   }
 
+  async function applyDraft(draft: PlanDraftState) {
+    const current = activePlan.current;
+    if (!current || busy) return;
+    const next = ordered({
+      ...draft.playbook,
+      chat_history: current.chat_history ?? draft.playbook.chat_history ?? [],
+    });
+    updateRun(current.id, () => idleRun);
+    setPendingLiveConfirm(false);
+    recordEdit(current, next);
+    markAdded(current, next);
+    setDrafts(prev => ({
+      ...prev,
+      [draft.messageId]: { ...draft, status: "applied" },
+    }));
+    queueSave(next);
+    if (next.is_new && !missingSearch(next).length && hasExternalBlocks(next)) await prepareGate(next);
+    else setPendingLiveConfirm(draft.needsApproval);
+  }
+
+  function dismissDraft(messageId: string) {
+    setDrafts(prev => prev[messageId] ? { ...prev, [messageId]: { ...prev[messageId], status: "dismissed" } } : prev);
+  }
+
   const handleSend = async (customText?: string, overrideHistory?: ChatItem[]) => {
     const current = activePlan.current;
     if (!current || !boot) return;
     const baseHistory = overrideHistory ?? chat;
-    const playbook = { ...(current.id || chatMode === "chat" ? current : newPlan()), chat_history: baseHistory };
+    const playbook = { ...(current.id ? current : newPlan()), chat_history: baseHistory };
     const text = (customText ?? input).trim();
     if (!text || busy) return;
     setChatEdit(undefined);
@@ -2156,7 +2181,7 @@ function WorkbenchContent() {
       const res: Awaited<ReturnType<typeof workbenchApi.compose>> & {
         mode?: "chat" | "plan";
         assistant_reply?: string;
-      } = await workbenchApi.compose(text, playbook, chatMode);
+      } = await workbenchApi.compose(text, playbook, "auto");
       setHint("");
       const reply = newMessage("assistant", res.assistant_reply ?? res.reply);
       const showReply = async (plan: Playbook) => {
@@ -2170,12 +2195,10 @@ function WorkbenchContent() {
         }
         setTyping(undefined);
       };
-      if (chatMode === "chat" || res.mode === "chat") {
+      if (res.mode === "chat" || !res.playbook?.blocks?.length) {
         await showReply({ ...playbook, chat_history: [...history, reply] });
         return;
       }
-      updateRun(playbook.id, () => idleRun);
-      setPendingLiveConfirm(false);
       const next = ordered(res.playbook);
       next.is_new = playbook.is_new || next.is_new;
       const samePlan = next.id === playbook.id;
@@ -2185,14 +2208,16 @@ function WorkbenchContent() {
       next.last_outputs = samePlan && next.target.keyword === playbook.target.keyword &&
         next.target.platform === playbook.target.platform && next.target.store === playbook.target.store &&
         next.target.sku === playbook.target.sku ? playbook.last_outputs : {};
-      if (current.id && next.id !== playbook.id) {
-        queueSave({ ...playbook, chat_history: next.chat_history });
-      }
-      recordEdit(playbook, next);
-      markAdded(playbook, next);
-      await showReply(next);
-      if (next.is_new && !missingSearch(next).length) await prepareGate(next);
-      else setPendingLiveConfirm(res.needs_approval);
+      setDrafts(prev => ({
+        ...prev,
+        [reply.id]: {
+          messageId: reply.id,
+          playbook: next,
+          needsApproval: res.needs_approval,
+          status: "pending",
+        },
+      }));
+      await showReply({ ...playbook, chat_history: [...history, reply] });
     } catch {
       updateHistory({ ...playbook, chat_history: [...history, newMessage("assistant", "暂时无法回复，请稍后重试。")] });
     } finally {
@@ -2432,7 +2457,7 @@ function WorkbenchContent() {
             followChat.current = node.scrollHeight - node.scrollTop - node.clientHeight <= 32;
           }} className="wb-scroll min-h-0 max-h-[55vh] space-y-5 overflow-y-auto break-words py-4 lg:max-h-none lg:flex-1">
             {viewingInstance ? <p className="text-[13px] text-[#5C5B56]">返回工作台后可继续对话。</p> : !chat.length && <p className="text-[13px] leading-[1.65] text-[#5C5B56]">
-              {chatMode === "chat" ? "你可以询问店铺数据，或结合已有结果继续讨论。" : "输入你想研究的品类和目标。"}
+              你可以询问店铺数据、讨论经营思路，或直接描述想搭建的分析方案。
             </p>}
             {chat.map((item, idx) => {
               const userMessage = item.role === "user";
@@ -2456,6 +2481,14 @@ function WorkbenchContent() {
                   (userMessage ? " rounded-lg bg-[#EFEDE7] px-4 py-3" : "")}>
                   {typing?.id === item.id ? typing.text : item.text}
                 </div>
+                {!userMessage && drafts[item.id] && typing?.id !== item.id && (
+                  <PlanDraftCard
+                    draft={drafts[item.id]}
+                    disabled={busy || !!viewingInstance}
+                    onApply={() => applyDraft(drafts[item.id])}
+                    onDismiss={() => dismissDraft(item.id)}
+                  />
+                )}
                 {canEditChat && <div className={`wb-actions mt-1 flex gap-4 text-xs text-[#5C5B56] ${userMessage ? "justify-end" : ""}`}>
                   {userMessage ? (
                     <button type="button" className="flex items-center gap-1 py-1 hover:text-[#0F5C43]"
@@ -2528,7 +2561,7 @@ function WorkbenchContent() {
               <button type="button" disabled={switchingBlocked || writing === plan.id || runsByPlan[plan.id]?.running} className="active:scale-[0.98] ml-2 underline"
                 onClick={() => retrySave(plan.id)}>{writing === plan.id ? "正在保存……" : "重试保存"}</button>
             </p>)}
-            {!viewingInstance && chatMode === "plan" && summary && autoCheck === signature && (
+            {!viewingInstance && summary && autoCheck === signature && (
               <aside role="status" className="rounded-md border border-[#E6E4DD] border-l-2 border-l-[#B83B2A] bg-[#F8F6F1] px-3 py-2.5 text-xs leading-relaxed">
                 <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#973323]">
                   <AlertCircle aria-hidden="true" className="size-3.5" />方案待补充
@@ -2548,45 +2581,18 @@ function WorkbenchContent() {
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 disabled={composing || !!viewingInstance}
-                placeholder={chatMode === "chat"
-                  ? "提问、分析店铺数据或讨论思路（不会改动右侧方案）"
-                  : "说一个商品、指标或市场，自动编排右侧方案"}
+                placeholder="提问、分析店铺数据，或描述想搭建的分析方案"
                 className="w-full bg-transparent px-3.5 pt-3 pb-2.5 text-[13px] leading-relaxed text-[#161614] placeholder:text-[#8A8882] outline-none"
               />
-              <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-2.5 py-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  {!viewingInstance && (
-                    <>
-                      <div role="group" aria-label="交流模式" className="relative inline-flex shrink-0 items-center rounded-lg border border-[#E8E6DF] bg-[#F4F3EE] p-0.5">
-                        {(["plan", "chat"] as const).map(mode => {
-                          const active = chatMode === mode;
-                          const Icon = mode === "plan" ? Layers : MessageSquare;
-                          return (
-                            <button key={mode} type="button" aria-pressed={active} disabled={composing}
-                              onClick={() => setChatMode(mode)}
-                              className={`relative z-10 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors motion-reduce:transition-none disabled:opacity-50 ${active
-                                ? "text-[#161614]" : "text-[#6E6C66] hover:text-[#161614]"}`}>
-                              {active && (
-                                <motion.span layoutId="composer-mode-pill" transition={{ duration: 0.2, ease: WB_EASE }}
-                                  className="absolute inset-0 -z-10 rounded-md border border-[#E2DFD7] bg-[#FFFFFF] shadow-[0_1px_2px_rgba(22,22,20,0.07)]" />
-                              )}
-                              <Icon aria-hidden="true" className={`size-3.5 ${active && mode === "plan" ? "text-[#0F5C43]" : ""}`} strokeWidth={1.75} />
-                              {mode === "plan" ? "方案模式" : "对话模式"}
-                            </button>
-                          );
-                        })}
-                      </div>
-                      <span className="hidden truncate text-[11px] text-[#8A8882] sm:inline">
-                        {chatMode === "chat" ? "仅对话，不改方案" : "自动编排方案"}
-                      </span>
-                    </>
-                  )}
-                </div>
+              <div className="flex items-center justify-between gap-2 border-t border-[#F1EFEA] px-3 py-2">
+                <span className="truncate text-[11px] text-[#8A8882]">
+                  涉及改动右侧方案时会先出草案由你确认
+                </span>
                 <button
                   type="submit"
                   disabled={busy || !input.trim()}
                   className={`inline-flex size-7 shrink-0 items-center justify-center rounded-lg transition-colors active:scale-[0.96] motion-reduce:transition-none ${input.trim()
-                    ? chatMode === "plan" ? "bg-[#0F5C43] text-white hover:bg-[#0B4A35]" : "bg-[#161614] text-white hover:bg-[#2A2A27]"
+                    ? "bg-[#161614] text-white hover:bg-[#2A2A27]"
                     : "bg-[#F4F3EE] text-[#9C9A93]"}`}
                   title="发送"
                 >

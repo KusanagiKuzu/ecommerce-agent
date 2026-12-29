@@ -407,12 +407,12 @@ export const workbenchApi = {
   importOperationsCsv: (file: File) => {
     const body = new FormData();
     body.append("file", file);
-    return apiFetch<{ rows: number; days: string[] }>("/api/imports/operations", { method: "POST", body });
+    return apiFetch<{ rows: number; days: string[] }>("/imports/operations", { method: "POST", body });
   },
   downloadOperationsTemplate: async () => {
     const token = getToken();
     if (!token) throw new Error("请先登录");
-    const response = await fetch("/api/imports/operations/template", {
+    const response = await fetch("/imports/operations/template", {
       headers: { Authorization: "Bearer " + token }, redirect: "error",
     });
     if (!response.ok || !response.headers.get("content-type")?.includes("text/csv")) {

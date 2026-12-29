@@ -79,6 +79,7 @@ class AlertStatusPatch(BaseModel):
 
 
 @router.post("/imports/operations")
+@router.post("/api/imports/operations", include_in_schema=False)
 def import_operations(
     file: UploadFile = File(...),
     _: UserInfo = Depends(get_current_user),
@@ -106,6 +107,7 @@ def import_operations(
 
 
 @router.get("/imports/operations/template")
+@router.get("/api/imports/operations/template", include_in_schema=False)
 def download_operations_template(
     _: UserInfo = Depends(get_current_user),
 ):

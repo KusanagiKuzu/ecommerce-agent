@@ -1,7 +1,7 @@
 import * as React from "react";
 import { LockKeyhole } from "lucide-react";
 
-export type TourStep = "welcome" | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | "complete";
+export type TourStep = "welcome" | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | "complete";
 
 const steps = {
   welcome: {
@@ -35,20 +35,30 @@ const steps = {
   6: {
     target: "add-module-btn", title: "像拼积木一样组合模块",
     feedback: "做得很好，4 个分析模块已经按阶段排布到右侧画布",
-    body: "同一阶段的模块并行分析，下一阶段接着使用前面的结果。点「添加模块」再拼一个试试。自由使用时，还能拖动卡片左上角的把手重组阶段，比较不同组合的效果。",
+    body: "点击「+ 添加模块」，从菜单里任选一个模块，亲手把它拼到画布上。",
   },
   7: {
-    target: "header-tools", title: "找回结果，继续跟进",
-    feedback: "太棒了，你已经掌握了积木式自由组合的核心用法",
-    body: "每次运行的完整结果都会独立保存在「分析档案」，删除方案后仍可查看。日常盯竞品、写文案，可以打开「工具箱」。",
+    target: "stage-rail", title: "拖动模块，调整执行顺序",
+    feedback: "太棒了，你已经亲手把新模块拼进了方案",
+    body: "按住任意模块左上角的拖拽把手，拖到阶段之间可以新建串行阶段，拖入同一阶段可以并行执行，松手就能看到卡片落位。",
   },
   8: {
+    target: "plan-settings-btn", title: "微调方案设置",
+    feedback: "做得漂亮，不同阶段的串并行组合会直接改变最终分析效果",
+    body: "点击「方案设置」，看看这次要搜索哪些词、采集哪些数据。",
+  },
+  9: {
+    target: "header-tools", title: "认识「分析档案」和「工具箱」",
+    feedback: "很好，你已经掌握了如何微调检索词与采集权限",
+    body: "每次运行的完整结果都会独立保存在「分析档案」，删除方案后仍可查看。日常盯竞品、写文案，可以打开「工具箱」。",
+  },
+  10: {
     target: "run-plan-btn", title: "亲手运行方案",
     feedback: "只差最后一步，现在来亲手跑通整套方案",
     body: "点击「运行方案」，系统会调用已连接的采集源（MCP），按阶段拉取行情并产出分析结果。",
   },
   complete: {
-    title: "做得非常棒，你已经熟悉了 AURA 工作台的全部核心流程",
+    title: "恭喜你完成新手引导",
     body: "方案已启动，你可以留在画布上查看各阶段进度。以后想再练习，随时可以在「数据源与设置」底部重新开启新手引导。",
   },
 };
@@ -56,6 +66,9 @@ const steps = {
 interface Props {
   step: TourStep;
   menuOpen: boolean;
+  settingsOpen: boolean;
+  dragging: boolean;
+  skipped: boolean;
   toolsOpen: boolean;
   connected: boolean;
   showingSources: boolean;
@@ -87,15 +100,21 @@ function placeCard(rect: DOMRect | undefined, width: number, height: number, dra
   };
 }
 
-export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSources, onSources, onFill, onContinue, onExit }: Props) {
+export function OnboardingTour({ step, menuOpen, settingsOpen, dragging, skipped, toolsOpen, connected, showingSources, onSources, onFill, onContinue, onExit }: Props) {
   const info = steps[step];
-  const anchor = menuOpen ? "module-menu" : toolsOpen ? "close-tools" : "target" in info ? info.target : undefined;
+  const body = menuOpen ? "点选任意一个模块，试着把它拼到画布上。加入后，你就可以调整它的位置。"
+    : settingsOpen ? "这里可以调整外部搜索的主词、勾选细分词、指定分析侧重，以及控制是否开启联网深度采集，帮你精准控费。"
+    : step === 10 && !connected ? "当前未开启联网采集。点击「运行方案」，这次将仅使用本地数据，按阶段运行。"
+    : info.body;
+  const anchor = settingsOpen ? "plan-confirm-bar" : menuOpen ? "module-menu" : toolsOpen ? "close-tools" : "target" in info ? info.target : undefined;
   const card = React.useRef<HTMLElement>(null);
   const [layout, setLayout] = React.useState<{ rect?: DOMRect; style: React.CSSProperties }>();
   React.useLayoutEffect(() => {
     const panel = card.current;
     if (!panel) return;
     const target = anchor ? document.querySelector<HTMLElement>(`[data-tour="${anchor}"]`) : null;
+    const handles = '[data-tour="drag-handle"]';
+    const handle = step === 7 ? target?.querySelector<HTMLElement>(handles) : null;
     let frame = 0;
     function measure() {
       if (!panel) return;
@@ -104,7 +123,19 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
         target?.scrollIntoView({ block: "center", behavior: "instant" });
         rect = target?.getBoundingClientRect();
       }
-      setLayout({ rect, style: placeCard(rect, panel.offsetWidth, panel.offsetHeight, step === 2 || step === 3) });
+      const style = placeCard(rect, panel.offsetWidth, panel.offsetHeight, step === 2 || step === 3);
+      if (rect && (step === 7 || settingsOpen)) {
+        if (rect.left >= panel.offsetWidth + 28) {
+          style.top = Math.max(12, Math.min((handle?.getBoundingClientRect().top ?? rect.top) - 24,
+            window.innerHeight - panel.offsetHeight - 12));
+        } else {
+          // 窄屏上长轨道和设置条可能高于视口，给引导卡留出可滚动的区域。
+          style.top = undefined;
+          style.bottom = 12;
+          style.maxHeight = window.innerHeight * 0.38;
+        }
+      }
+      setLayout({ rect, style });
     }
     function schedule() {
       cancelAnimationFrame(frame);
@@ -112,14 +143,14 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
     }
     function guard(event: Event) {
       const node = event.target as Node;
-      if (panel?.contains(node) || target?.contains(node)) return;
+      if (panel?.contains(node) || (target?.contains(node) && (step !== 7 || (node instanceof Element && node.closest(handles))))) return;
       event.preventDefault();
       event.stopPropagation();
       if (event.type === "focusin") panel?.focus({ preventScroll: true });
     }
     function keyboard(event: KeyboardEvent) {
       if (event.key !== "Tab") return;
-      const selector = "button:enabled, textarea:enabled, [tabindex='0']";
+      const selector = step === 7 ? handles : "button:enabled, input:enabled, select:enabled, textarea:enabled, [tabindex='0']";
       const items = [...(target?.matches(selector) ? [target] : []),
         ...Array.from(target?.querySelectorAll<HTMLElement>(selector) ?? []),
         ...Array.from(panel?.querySelectorAll<HTMLElement>("button:enabled") ?? [])]
@@ -128,7 +159,7 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
       event.preventDefault();
       items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
     }
-    target?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    (handle ?? target)?.scrollIntoView({ block: settingsOpen ? "start" : "center", inline: "nearest", behavior: "instant" });
     if (anchor === "apply-draft-btn") {
       const chat = target?.closest(".wb-scroll");
       if (chat) chat.scrollTop = chat.scrollHeight;
@@ -153,11 +184,11 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
       document.removeEventListener("click", guard, true);
       document.removeEventListener("keydown", keyboard, true);
     };
-  }, [anchor, step]);
+  }, [anchor, step, settingsOpen]);
 
   const r = layout?.rect;
-  const progress = typeof step === "number" ? step : step === "complete" ? 8 : 0;
-  return <div className="pointer-events-none fixed inset-0 z-[100] overflow-hidden text-[#161614]">
+  const progress = typeof step === "number" ? step : step === "complete" ? 10 : 0;
+  return <div hidden={dragging} className="pointer-events-none fixed inset-0 z-[100] overflow-hidden text-[#161614]">
     {r ? <>
       <div className={dim} style={{ top: 0, left: 0, right: 0, height: Math.max(0, r.top) }} />
       <div className={dim} style={{ inset: 0, top: r.bottom }} />
@@ -168,13 +199,13 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
     <section ref={card} tabIndex={-1} role="dialog" aria-labelledby="tour-title" style={layout?.style}
       className="pointer-events-auto absolute max-h-[calc(100dvh-24px)] w-[340px] max-w-[calc(100vw-24px)] space-y-4 overflow-y-auto overscroll-contain rounded-xl border border-[#E6E4DD] border-t-2 border-t-[#0F5C43] bg-white p-5 text-sm leading-6 tracking-normal shadow-[0_12px_40px_rgba(22,22,20,0.16)] outline-none">
       <div className="flex items-center justify-between text-xs">
-        <span className="font-medium tabular-nums text-[#0F5C43]">新手引导{typeof step === "number" ? ` · 第 ${step} / 8 步` : step === "complete" ? " · 已完成" : ""}</span>
+        <span className="font-medium tabular-nums text-[#0F5C43]">新手引导{typeof step === "number" ? ` · 第 ${step} / 10 步` : step === "complete" ? " · 已完成" : ""}</span>
         <button type="button" onClick={onExit} className="py-1 text-[#5C5B56] hover:text-[#161614]">退出引导</button>
       </div>
-      {"feedback" in info && <p className="rounded-md bg-[#F8F7F4] px-3 py-2 text-xs leading-5 text-[#0F5C43]">{info.feedback}</p>}
+      {!skipped && "feedback" in info && <p className="rounded-md bg-[#F8F7F4] px-3 py-2 text-xs leading-5 text-[#0F5C43]">{info.feedback}</p>}
       <div className="space-y-2">
         <h2 id="tour-title" className="text-lg font-semibold leading-7">{info.title}</h2>
-        <p className="text-[#5C5B56]">{step === 8 && !connected ? "当前未连接采集源（MCP）。点击「运行方案」，这次将仅使用本地数据，按阶段运行。" : info.body}</p>
+        <p className="text-[#5C5B56]">{body}</p>
       </div>
       <div className="flex flex-wrap gap-2">
         {step === "welcome" && <>
@@ -186,15 +217,17 @@ export function OnboardingTour({ step, menuOpen, toolsOpen, connected, showingSo
           <button className={primary} onClick={onContinue}>都清楚了，进入工作台</button>
         </>}
         {step === 4 && <button className={primary} onClick={onFill}>一键填入示例需求</button>}
-        {step === 6 && <button className={primary} onClick={onContinue}>我已了解模块组合，继续下一步</button>}
-        {step === 7 && <button className={primary} onClick={onContinue}>明白了，准备运行方案</button>}
+        {step === 6 && <button className={primary} onClick={onContinue}>我已了解，继续下一步</button>}
+        {step === 7 && <button className={primary} onClick={onContinue}>我已了解移动方式，继续下一步</button>}
+        {step === 8 && <button className={primary} onClick={onContinue}>设置清楚了，继续下一步</button>}
+        {step === 9 && <button className={primary} onClick={onContinue}>明白了，准备运行方案</button>}
         {step === "complete" && <button className={primary} onClick={onExit}>留在当前方案继续查看</button>}
-        {typeof step === "number" && ![3, 7].includes(step) && <p className="flex w-full items-center gap-2 text-xs leading-5 text-[#5C5B56]">
+        {typeof step === "number" && ![3, 6, 7, 8, 9].includes(step) && <p className="flex w-full items-center gap-2 text-xs leading-5 text-[#5C5B56]">
           <LockKeyhole size={16} aria-hidden />请完成高亮处操作以继续
         </p>}
       </div>
       <div className="h-1 overflow-hidden rounded-full bg-[#E6E4DD]">
-        <div className="h-full bg-[#0F5C43]" style={{ width: `${progress * 12.5}%` }} />
+        <div className="h-full bg-[#0F5C43]" style={{ width: `${progress / 10 * 100}%` }} />
       </div>
     </section>
   </div>;

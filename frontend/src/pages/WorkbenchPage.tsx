@@ -1281,7 +1281,7 @@ function Toolbox({ initial, busy, setBusy, onRemove, reportStates, setReportStat
                         : "inline-flex items-center gap-1.5 rounded border border-[#0F5C43] bg-[#EBF4F0] px-3 py-1.5 text-xs font-medium text-[#0F5C43] hover:bg-[#DFEFE8]"
                     }
                   >
-                    {isGeneratingReport && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    {isGeneratingReport && <Loader2 className="h-3.5 w-3.5" />}
                     查看报告
                   </button>
                 )}
@@ -1569,6 +1569,7 @@ function WorkbenchContent() {
     try { return user && !localStorage.getItem(tourKey) ? "welcome" : undefined; }
     catch { return undefined; }
   });
+  const [skippedFeedback, setSkippedFeedback] = React.useState<TourStep>();
   function markTourDone() {
     try { localStorage.setItem(tourKey, "1"); } catch { /* 浏览器可能禁用本地存储 */ }
   }
@@ -1636,8 +1637,8 @@ function WorkbenchContent() {
   }, [playbook?.id, chat.length, typing, hint, steps.length, runningAll, Boolean(gate)]);
   const awaitingConfirmation = Boolean(gate && !editingSettings);
   React.useLayoutEffect(() => {
-    if (awaitingConfirmation) highlight(confirmation.current);
-  }, [awaitingConfirmation]);
+    if (awaitingConfirmation && tourStep !== 8) highlight(confirmation.current);
+  }, [awaitingConfirmation, tourStep]);
 
 
   function activate(plan: Playbook) {
@@ -1697,6 +1698,7 @@ function WorkbenchContent() {
   React.useEffect(() => {
     if (!addMenuOpen) return;
     function outside(event: PointerEvent) {
+      if (event.target instanceof Element && event.target.closest('[aria-labelledby="tour-title"]')) return;
       if (!addMenu.current?.contains(event.target as Node)) setAddMenuOpen(false);
     }
     function escape(event: KeyboardEvent) {
@@ -1981,6 +1983,7 @@ function WorkbenchContent() {
     setLandedId(droppedId);
     window.setTimeout(() => setLandedId(prev => prev === droppedId ? null : prev), 600);
     persistPlaybook({ ...playbook, blocks });
+    if (tourStep === 7) setTourStep(8);
   }
 
   function moveTo(idx: number, target: number) {
@@ -2043,7 +2046,7 @@ function WorkbenchContent() {
       const plan = { ...playbook, is_new: false, permissions: localOnly };
       return executePlan(plan, localOnly, retry ? [retry] : plan.blocks, concept, retry?.id);
     }
-    if (playbook.is_new && tourStep !== 8) return prepareGate(playbook);
+    if (playbook.is_new && tourStep !== 10) return prepareGate(playbook);
     if (online && !mode && !concept && liveConfirmation.current) {
       setNotice("请在确认卡片中选择立即抓取或仅用本地数据运行。");
       highlight(liveConfirmation.current);
@@ -2059,7 +2062,7 @@ function WorkbenchContent() {
       return b.stage === retry.stage && b.type === "product_list" &&
         (retry.type === "review" || retry.type === "compare");
     }) : playbook.blocks;
-    if (tourStep === 8) {
+    if (tourStep === 10) {
       markTourDone();
       setTourStep("complete");
       return executePlan({ ...playbook, is_new: false, permissions }, permissions, blocks);
@@ -2142,9 +2145,12 @@ function WorkbenchContent() {
       setGate(undefined);
       setLive(permissions.allow_live_mcp);
       setPendingLiveConfirm(false);
+      setTourStep(step => step === 8 ? 9 : step);
       setNotice("已保存方案设置，请核对右侧模块后点击「运行方案」开始执行。");
     } catch {
-      setNotice("方案保存失败，尚未运行，请重试");
+      const warning = "方案保存失败，尚未运行，请重试";
+      if (tourStep === 8) setGate(current => current && { ...current, warning });
+      else setNotice(warning);
     } finally {
       setSaving(false);
     }
@@ -2463,7 +2469,7 @@ function WorkbenchContent() {
   }
 
   const handleAddStandardModule = (type: ModuleType) => {
-    if (!playbook || !boot) return;
+    if (!playbook || !boot || busy) return;
     const def = boot.registry.find((r) => r.type === type);
     if (!def) return;
     const stage = type === "product_list" ? 2 : def.category === "data" ? 1 : def.category === "action" ? 3 : 2;
@@ -2471,10 +2477,11 @@ function WorkbenchContent() {
     const nextBlocks = [...playbook.blocks, nextBlock];
     persistPlaybook({ ...playbook, blocks: nextBlocks });
     setAddMenuOpen(false);
+    if (tourStep === 6) setTourStep(7);
   };
 
   const handleAddCustomModuleToPlan = (mod: CustomModuleDef) => {
-    if (!playbook) return;
+    if (!playbook || busy) return;
     const defaultParams: Record<string, unknown> = {};
     for (const p of mod.params_schema) {
       if (p.key) defaultParams[p.key] = p.default_value;
@@ -2493,6 +2500,7 @@ function WorkbenchContent() {
     };
     persistPlaybook({ ...playbook, blocks: [...playbook.blocks, nextBlock] });
     setAddMenuOpen(false);
+    if (tourStep === 6) setTourStep(7);
   };
 
   const handleCheckFeasibility = async () => {
@@ -2596,7 +2604,12 @@ function WorkbenchContent() {
   const estimatePlatform = markets.size > 1 ? "all" : [...markets][0] || playbook.target.platform;
   const canCollect = boot.mcp_connected;
   const paid = playbook.permissions?.allow_paid_detail || playbook.permissions?.allow_paid_reviews;
-  const panel = !demoPlan && gate && (
+  function closeSettings() {
+    setGate(undefined);
+    setNotice("");
+    if (tourStep === 8) setTourStep(9);
+  }
+  const panel = (!demoPlan || tourStep === 8) && gate && (
     <PlanConfirmBar
       panelRef={confirmation}
       playbook={playbook}
@@ -2609,23 +2622,26 @@ function WorkbenchContent() {
       onUpdate={updateGate}
       onAddKeywords={addKeywords}
       onConfirm={confirmRun}
-      onClose={() => { setGate(undefined); setNotice(""); }}
+      onClose={closeSettings}
+      tutorial={tourStep === 8}
       onRetrySave={() => retrySave(playbook.id)}
     />
   );
   const customPlans = boot.saved_playbooks;
   const inSettings = tourStep === 2 || tourStep === 3;
-  const inTools = tourStep === 7 && drawerOpen;
+  const inTools = tourStep === 9 && drawerOpen;
   const sourcesTab = settingsTab === "采集源（MCP）";
   const tour = tourStep && <OnboardingTour step={tourStep} menuOpen={addMenuOpen && tourStep === 6}
-    toolsOpen={inTools} connected={canCollect} showingSources={sourcesTab}
+    settingsOpen={tourStep === 8 && !!gate} dragging={tourStep === 7 && !!drag}
+    skipped={tourStep === skippedFeedback}
+    toolsOpen={inTools} connected={canCollect && live} showingSources={sourcesTab}
     onSources={() => setSettingsTab(sourcesTab ? "模型与 API" : "采集源（MCP）")}
     onFill={() => {
       setDemoInput(exampleRequest);
       document.querySelector<HTMLTextAreaElement>('[data-tour="composer-box"] textarea')?.focus();
     }}
     onContinue={() => {
-      if (tourStep === "welcome") setTourStep(1);
+      if (tourStep === "welcome") { setSkippedFeedback(undefined); setTourStep(1); }
       if (tourStep === 3) {
         setDrawerOpen(false);
         setDemoPlan({ ...newPlan(), name: "新手示例 · 法式连衣裙" });
@@ -2633,14 +2649,24 @@ function WorkbenchContent() {
       }
       if (tourStep === 6) {
         setAddMenuOpen(false);
+        setSkippedFeedback(7);
         setTourStep(7);
       }
       if (tourStep === 7) {
-        setDrawerOpen(false);
+        setSkippedFeedback(8);
         setTourStep(8);
+      }
+      if (tourStep === 8 && !saving) {
+        if (!gate) setSkippedFeedback(9);
+        closeSettings();
+      }
+      if (tourStep === 9) {
+        setDrawerOpen(false);
+        setTourStep(10);
       }
     }}
     onExit={() => {
+      if (tourStep === 8) setGate(undefined);
       markTourDone();
       setDrawerOpen(false);
       setAddMenuOpen(false);
@@ -3013,10 +3039,7 @@ function WorkbenchContent() {
                               {{ data: "取数", analysis: "分析", action: "产出", custom: "自定义" }[category]}
                             </h3>
                             {items.map(item => (
-                              <button key={item.id} type="button" onClick={() => {
-                                item.add();
-                                if (tourStep === 6) setTourStep(7);
-                              }}
+                              <button key={item.id} type="button" onClick={item.add}
                                 className="group flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[#F8F7F4]">
                                 <ModuleIcon type={item.type} />
                                 <span className="min-w-0 flex-1 break-words">
@@ -3043,15 +3066,17 @@ function WorkbenchContent() {
                   外部行情联网抓取
                 </label>
                 {!canCollect && !isWholeStore(playbook) && <span className="text-xs text-[#5C5B56]">请先配置外部行情源</span>}
-                {!playbook.is_new && !isWholeStore(playbook) && hasExternalBlocks(playbook) && (
-                  <button type="button" aria-expanded={editingSettings} disabled={busy && !editingSettings}
+                {(tourStep === 8 || (!playbook.is_new && !isWholeStore(playbook) && hasExternalBlocks(playbook))) && (
+                  <button type="button" data-tour="plan-settings-btn" aria-expanded={!!gate} disabled={busy && !editingSettings}
                     className="rounded-md border border-[#D5D2C9] px-3 py-2 text-xs hover:bg-[#F2F0EB] disabled:opacity-50"
                     onClick={() => {
                       if (editingSettings) return setGate(undefined);
                       const selected = playbook.target.sub_keywords ?? [];
                       const kw = (playbook.target.keyword || playbook.target.sku || "").trim();
                       setGate({
-                        terms: [], custom: selected, selected, draft: "", focus: "", focuses: [],
+                        terms: tourStep === 8 ? ["法式碎花连衣裙", "法式收腰连衣裙"] : [],
+                        custom: selected, selected, draft: "", focus: tourStep === 8 ? "市场热度" : "",
+                        focuses: tourStep === 8 ? ["市场热度", "热销款式", "价格分布"] : [],
                         permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false },
                         searchKeyword: kw,
                         originalKeyword: kw,
@@ -3067,8 +3092,8 @@ function WorkbenchContent() {
                 ) : (
                   <button type="button" disabled={!playbook.blocks.length || (busy && !gate)} data-tour="run-plan-btn"
                     onClick={() => {
-                      if (tourStep !== 8) return runAllBlocks(live);
-                      return boot.mcp_connected
+                      if (tourStep !== 10) return runAllBlocks(live);
+                      return boot.mcp_connected && live
                         ? runAllBlocks(true, undefined, false, false, "confirmed")
                         : runAllBlocks(false, undefined, false, false, "local");
                     }}
@@ -3081,7 +3106,7 @@ function WorkbenchContent() {
             </div>
 
             {historyError && <p role="status" className="mb-3 text-xs text-[#B83B2A]">{historyError}</p>}
-            {panel && <div className="mb-4">{panel}</div>}
+            {panel && <div className={tourStep === 8 ? "mb-4 max-lg:pb-[42dvh]" : "mb-4"}>{panel}</div>}
             {!editingSettings && (paid || (playbook.permissions?.allow_vision && Boolean(playbook.target.auto_enrich_top))) && <p className="mb-3 text-xs text-[#5C5B56]">
               {paid && playbook.permissions ? "已开启官方查询，" + costEstimate(estimatePlatform, playbook.permissions)
                 : "按已确认权限处理最多 " + playbook.target.auto_enrich_top + " 款商品，识图可能消耗额度"}
@@ -3115,7 +3140,7 @@ function WorkbenchContent() {
                 <p className="text-[13px] leading-relaxed text-[#5C5B56]">在左侧输入你想分析的品类与目标，或点击右上角「+ 添加模块」自由拼装。</p>
               </div>
             )}
-            <div key={viewingInstance?.id ?? playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
+            <div key={viewingInstance?.id ?? playbook.id} ref={rail} data-tour="stage-rail" className={drag ? "" : "space-y-4"}
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;
                 point.current = { x: e.clientX, y: e.clientY };
@@ -3228,6 +3253,7 @@ function WorkbenchContent() {
                                   <button
                                     type="button"
                                     disabled={busy}
+                                    data-tour="drag-handle"
                                     onPointerDown={e => pickUp(e, blk)}
                                     className="mt-0.5 p-0.5 rounded text-[#8A8882] hover:text-[#161614] cursor-grab active:cursor-grabbing shrink-0 touch-none"
                                     title="拖到阶段之间新建阶段，拖入阶段并行执行"

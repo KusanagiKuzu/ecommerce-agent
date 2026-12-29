@@ -52,6 +52,7 @@ interface PlanConfirmBarProps {
   playbook: Playbook;
   gate: PlanGateState;
   editingSettings: boolean;
+  tutorial?: boolean;
   saving: boolean;
   writing: boolean;
   unsaved: boolean;
@@ -68,6 +69,7 @@ export function PlanConfirmBar({
   playbook,
   gate,
   editingSettings,
+  tutorial,
   saving,
   writing,
   unsaved,
@@ -79,14 +81,14 @@ export function PlanConfirmBar({
   onRetrySave,
 }: PlanConfirmBarProps) {
   const [advancedOpen, setAdvancedOpen] = React.useState(
-    () => gate.strippedModel || gate.selected.length > 0,
+    () => Boolean(tutorial) || gate.strippedModel || gate.selected.length > 0,
   );
 
   React.useEffect(() => {
     if (gate.strippedModel) setAdvancedOpen(true);
   }, [gate.strippedModel, playbook.id]);
 
-  const title = editingSettings ? "方案设置" : "新方案待确认";
+  const title = editingSettings || tutorial ? "方案设置" : "新方案待确认";
   const platformLabel = PLATFORM_LABELS[playbook.target.platform || "all"] ?? "全平台";
   const paidEnabled = Boolean(gate.permissions.allow_paid_detail || gate.permissions.allow_paid_reviews);
   const allTerms = [...gate.terms, ...gate.custom];
@@ -94,6 +96,8 @@ export function PlanConfirmBar({
   return (
     <section
       ref={panelRef}
+      data-tour="plan-confirm-bar"
+      style={tutorial ? { scrollMarginTop: "4rem" } : undefined}
       tabIndex={-1}
       aria-label={title}
       className="rounded-xl border border-[#DDDAD2] border-l-2 border-l-[#0F5C43] bg-[#FFFFFF] text-[13px] leading-relaxed text-[#161614] shadow-[0_6px_20px_rgba(22,22,20,0.06)]"
@@ -282,7 +286,7 @@ export function PlanConfirmBar({
                   onClick={onClose}
                   className="text-[#8A8882] transition-colors hover:text-[#161614] disabled:opacity-50"
                 >
-                  暂不调整
+                  {tutorial ? "关闭" : "暂不调整"}
                 </button>
               </div>
               <p className="text-[11px] text-[#8A8882]">

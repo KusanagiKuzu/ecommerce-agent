@@ -33,6 +33,7 @@ import {
   type ProductCopy,
   type ImportedStore,
   type RunPermissions,
+  type RunInstance,
   type CacheMeta,
   type RunStep,
   type Vision,
@@ -1470,7 +1471,29 @@ export function WorkbenchPage() {
 
   const [boot, setBoot] = React.useState<BootstrapResponse | null>(null);
   const [loading, setLoading] = React.useState(true);
-  const [playbook, setPlaybook] = React.useState<Playbook | null>(null);
+  const [currentPlan, setPlaybook] = React.useState<Playbook | null>(null);
+  const [runInstances, setRunInstances] = React.useState<RunInstance[]>([]);
+  const [historyOpen, setHistoryOpen] = React.useState(false);
+  const [historyError, setHistoryError] = React.useState("");
+  const [viewingInstance, setViewingInstance] = React.useState<RunInstance>();
+  const playbook = currentPlan && viewingInstance
+    ? { ...currentPlan, ...viewingInstance.snapshot }
+    : currentPlan;
+  const planId = currentPlan?.id;
+  React.useEffect(() => {
+    setHistoryOpen(false);
+    setHistoryError("");
+    setRunInstances([]);
+    if (!planId) return;
+    let active = true;
+    workbenchApi.listRunInstances(planId).then(rows => {
+      if (active) setRunInstances(latest =>
+        [...latest, ...rows.filter(row => !latest.some(r => r.id === row.id))].slice(0, 20));
+    }).catch(() => {
+      if (active) setHistoryError("运行记录加载失败，请稍后刷新。");
+    });
+    return () => { active = false; };
+  }, [planId]);
   const activePlan = React.useRef<Playbook | null>(null);
   const [runsByPlan, setRunsByPlan] = React.useState<Record<string, PlanRun>>({});
   const controllers = React.useRef(new Map<string, AbortController>());
@@ -1586,7 +1609,7 @@ export function WorkbenchPage() {
 
   const [saving, setSaving] = React.useState(false);
   const [notice, setNotice] = React.useState("");
-  const switchingBlocked = itemBusy || saving || !!gate || composing;
+  const switchingBlocked = itemBusy || saving || !!gate || composing || !!viewingInstance;
   const executing = runningAll || Object.values(outputs).some(output => output?.status === "running");
   const busy = switchingBlocked || executing;
   const saves = React.useRef(Promise.resolve());
@@ -1668,7 +1691,7 @@ export function WorkbenchPage() {
       const focus = document.activeElement;
       if (focus?.closest("input, textarea, select") || (focus instanceof HTMLElement && focus.isContentEditable)) return;
       const current = activePlan.current;
-      if (!current || itemBusy || saving || composing || runningAll || drag) return;
+      if (!current || viewingInstance || itemBusy || saving || composing || runningAll || drag) return;
       event.preventDefault();
       const previous = undoStacks.current.get(current.id)?.pop();
       if (!previous) return;
@@ -1822,7 +1845,7 @@ export function WorkbenchPage() {
       const terms = [...new Set(questions.flatMap(q => q.options.flatMap(o => o.sub_keywords ?? [])))];
       const focuses = questions[1]?.options.map(o => o.label) ?? [];
       const online = Boolean(boot?.mcp_connected);
-      setNotice("请在确认卡片中核对采集权限，或选择仅用本地数据运行。");
+      setNotice("请在确认卡片中核对并保存采集权限。");
       setGate({ terms, custom: [], draft: "", selected: [], focuses, focus: focuses[0] ?? "",
         permissions: { ...localOnly, allow_live_mcp: online },
       });
@@ -1837,7 +1860,7 @@ export function WorkbenchPage() {
   async function runAllBlocks(online: boolean, retry?: PlaybookBlock, single = false, concept = false, mode?: "local" | "confirmed") {
     if (editingSettings) setGate(undefined);
     else if (gate) {
-      setNotice("请先确认采集权限，或选择仅用本地数据运行。");
+      setNotice("请先保存采集权限，或选择仅用本地数据。");
       highlight(confirmation.current);
       return;
     }
@@ -1919,7 +1942,8 @@ export function WorkbenchPage() {
       setUnsaved(prev => prev.filter(p => p.id !== saved.id));
       setGate(undefined);
       setLive(permissions.allow_live_mcp);
-      void executePlan(saved, permissions, saved.blocks);
+      setPendingLiveConfirm(false);
+      setNotice("已保存方案设置，请核对右侧模块后点击「运行方案」开始执行。");
     } catch {
       setNotice("方案保存失败，尚未运行，请重试");
     } finally {
@@ -1940,6 +1964,17 @@ export function WorkbenchPage() {
     setPendingLiveConfirm(false);
     setNotice("");
     const completed: Record<string, BlockOutput> = {};
+    function archive(last_outputs: Record<string, BlockOutput>) {
+      if (!Object.keys(completed).length) return;
+      const { name, target, blocks, permissions } = plan;
+      workbenchApi.saveRunInstance(id, { name, target, blocks, permissions, last_outputs }).then(instance => {
+        if (activePlan.current?.id === id) {
+          setRunInstances(rows => [instance, ...rows.filter(row => row.id !== instance.id)].slice(0, 20));
+        }
+      }).catch(() => {
+        if (activePlan.current?.id === id) setHistoryError("本次运行记录保存失败，当前结果仍可查看。");
+      });
+    }
     signal.addEventListener("abort", () => {
       controllers.current.delete(id);
       const last_outputs = { ...plan.last_outputs, ...completed };
@@ -1951,6 +1986,7 @@ export function WorkbenchPage() {
       if (activePlan.current?.id === id) activate(partial);
       remember(partial);
       writeSnapshot(partial);
+      archive(last_outputs);
       updateRun(id, run => ({
         ...idleRun, stopped: true, expanded: true,
         steps: [...run.steps, { type: "thinking", stage: run.steps.at(-1)?.stage ?? 1,
@@ -1984,6 +2020,7 @@ export function WorkbenchPage() {
       }
       // 服务端在发送完成事件之前已保存结果。后台完成时只更新对应方案。
       const updated = { ...plan, last_outputs: results };
+      archive(results);
       if (activePlan.current?.id === id) activate(updated);
       remember(updated);
       failedPlans.current.delete(id);
@@ -1992,6 +2029,7 @@ export function WorkbenchPage() {
     } catch {
       if (signal.aborted) return;
       const partial = { ...plan, last_outputs: { ...plan.last_outputs, ...completed } };
+      archive(partial.last_outputs);
       if (activePlan.current?.id === id) activate(partial);
       remember(partial);
       failedPlans.current.add(id);
@@ -2000,6 +2038,29 @@ export function WorkbenchPage() {
     } finally {
       if (controllers.current.get(id) === controller) controllers.current.delete(id);
     }
+  }
+
+  async function removeInstance(instance: RunInstance) {
+    if (!window.confirm("删除这条运行记录？")) return;
+    try {
+      await workbenchApi.deleteRunInstance(instance.id);
+      setRunInstances(rows => rows.filter(row => row.id !== instance.id));
+    } catch {
+      if (activePlan.current?.id === instance.playbook_id) setHistoryError("运行记录删除失败，请稍后重试。");
+    }
+  }
+
+  function restoreInstance() {
+    if (!currentPlan || !viewingInstance) return;
+    const { target, blocks, permissions, last_outputs } = viewingInstance.snapshot;
+    undoStacks.current.delete(currentPlan.id);
+    updateRun(currentPlan.id, () => idleRun);
+    queueSave({ ...currentPlan, target, blocks, permissions, last_outputs, is_new: false });
+    setLive(permissions?.allow_live_mcp ?? false);
+    setPendingLiveConfirm(false);
+    setExpandedParams({});
+    setCollapsed(new Set());
+    setViewingInstance(undefined);
   }
 
   const handleSelectPreset = (preset: Playbook) => {
@@ -2236,6 +2297,8 @@ export function WorkbenchPage() {
     );
   }
 
+  const allCollapsed = playbook.blocks.length > 0 && playbook.blocks.every(b => collapsed.has(b.id));
+  const runTime = (row: RunInstance) => new Date(row.created_at).toLocaleString("zh-CN", { hour12: false });
   const hasOfficialReviews = playbook.blocks.some(block => {
     const items = outputs[block.id]?.data?.items;
     return block.type === "product_list" && Array.isArray(items) && items.some(item =>
@@ -2334,8 +2397,8 @@ export function WorkbenchPage() {
       </> : "修改后自动保存，下次运行生效"}
     </p> : <div className="flex flex-wrap items-center gap-3">
       <button disabled={saving} onClick={() => confirmRun(false)}
-        className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存并启动……" : "确认权限并开始运行"}</button>
-      <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据运行</button>
+        className="active:scale-[0.98] rounded bg-[#161614] px-3 py-2 text-white">{saving ? "正在保存……" : "确认权限并保存"}</button>
+      <button className="active:scale-[0.98]" disabled={saving} onClick={() => confirmRun(true)}>仅用本地数据（保存）</button>
       <button disabled={saving} onClick={() => { setGate(undefined); setNotice(""); }}>返回修改</button>
     </div>}
   </section>;
@@ -2533,6 +2596,19 @@ export function WorkbenchPage() {
             </div>
           ) : <>
           <div>
+            {viewingInstance ? (
+              <div className="mb-5 flex flex-wrap items-center gap-3 border-l-2 border-[#0F5C43] bg-white px-4 py-3 text-xs text-[#161614]">
+                <p className="min-w-0 flex-auto break-words text-sm leading-relaxed">
+                  正在查看历史实例：{viewingInstance.summary}（{runTime(viewingInstance)}）
+                </p>
+                <button type="button" className="py-2 underline underline-offset-4" onClick={() => setViewingInstance(undefined)}>
+                  返回当前方案
+                </button>
+                <button type="button" className="rounded bg-[#0F5C43] px-3 py-2 text-white" onClick={restoreInstance}>
+                  恢复为当前方案
+                </button>
+              </div>
+            ) : <>
             {/* 方案标题与操作 */}
             <div className="pb-5 mb-5 border-b border-[#E6E4DD] flex flex-wrap items-end justify-between gap-4">
               <div className="space-y-2 min-w-0 flex-1">
@@ -2618,11 +2694,10 @@ export function WorkbenchPage() {
                   </div>
                 )}
 
-                <div className="flex gap-3 text-xs text-[#5C5B56]">
-                  <button type="button" className="hover:text-[#161614]" onClick={() =>
-                    setCollapsed(new Set(playbook.blocks.map(block => block.id)))}>全部收起</button>
-                  <button type="button" className="hover:text-[#161614]" onClick={() => setCollapsed(new Set())}>全部展开</button>
-                </div>
+                <button type="button" className="py-2 text-xs text-[#5C5B56] hover:text-[#161614]"
+                  onClick={() => setCollapsed(allCollapsed ? new Set() : new Set(playbook.blocks.map(b => b.id)))}>
+                  {allCollapsed ? "全部展开" : "全部收起"}
+                </button>
                 <label className="flex items-center gap-2 text-xs text-[#5C5B56]">
                   <input type="checkbox" checked={live && !isWholeStore(playbook)} disabled={busy || !canCollect || isWholeStore(playbook)}
                     className="accent-[#0F5C43]" onChange={e => setLive(e.target.checked)} />
@@ -2639,6 +2714,11 @@ export function WorkbenchPage() {
                         permissions: { ...localOnly, ...playbook.permissions, allow_live_mcp: live, force_refresh: false } });
                     }}>方案设置</button>
                 )}
+                <button type="button" aria-expanded={historyOpen}
+                  className="rounded-md border border-[#D5D2C9] px-3 py-2 text-xs hover:bg-white"
+                  onClick={() => { setAddMenuOpen(false); setHistoryOpen(open => !open); }}>
+                  运行记录{runInstances.length > 0 && `（${runInstances.length}）`}
+                </button>
                 {runningAll ? (
                   <button type="button" onClick={() => controllers.current.get(playbook.id)?.abort()}
                     className="rounded-md border border-[#161614] bg-white px-4 py-2 text-xs font-medium text-[#161614] transition-colors hover:bg-[#F2F0EB]">
@@ -2648,12 +2728,34 @@ export function WorkbenchPage() {
                   <button type="button" disabled={busy && !gate} onClick={() => runAllBlocks(live)}
                     className="active:scale-[0.98] text-xs font-medium px-4 py-2 rounded-md bg-[#161614] text-[#FFFFFF] hover:opacity-90 cursor-pointer transition-opacity disabled:opacity-50 inline-flex items-center gap-1.5">
                     <Play className="h-3.5 w-3.5" strokeWidth={1.8} />
-                    {saving && (gate || hint) ? "正在启动……" : awaitingConfirmation ? "查看权限确认" : Object.keys(outputs).length ? "重跑方案" : "运行方案"}
+                    {Object.keys(outputs).length ? "重跑方案" : "运行方案"}
                   </button>
                 )}
               </div>
             </div>
 
+            {historyError && <p role="status" className="mb-3 text-xs text-[#B83B2A]">{historyError}</p>}
+            {historyOpen && (
+              <section aria-label="运行记录" className="mb-5 max-h-72 divide-y divide-[#E6E4DD] overflow-y-auto rounded-md border border-[#E6E4DD] bg-white px-4 text-xs text-[#161614]">
+                {!runInstances.length && !historyError && <p className="py-4">暂无运行记录</p>}
+                {runInstances.map(row => (
+                  <div key={row.id} className="flex items-center gap-4 py-3">
+                    <div className="min-w-0 flex-1 break-words leading-relaxed">
+                      <p className="text-sm">{row.summary}</p>
+                      <time dateTime={row.created_at} className="tabular-nums text-[#5C5B56]">{runTime(row)}</time>
+                    </div>
+                    <button type="button" disabled={busy || !!drag} className="py-2 font-medium text-[#0F5C43] disabled:opacity-50"
+                      onClick={() => {
+                        setHistoryOpen(false);
+                        setAddMenuOpen(false);
+                        setViewingInstance(row);
+                        canvas.current?.scrollTo(0, 0);
+                      }}>查看</button>
+                    <button type="button" className="py-2 text-[#B83B2A]" onClick={() => removeInstance(row)}>删除</button>
+                  </div>
+                ))}
+              </section>
+            )}
             {editingSettings && <div className="mb-3">{panel}</div>}
             {!editingSettings && (paid || (playbook.permissions?.allow_vision && Boolean(playbook.target.auto_enrich_top))) && <p className="mb-3 text-xs text-[#5C5B56]">
               {paid && playbook.permissions ? "已开启官方查询，" + costEstimate(estimatePlatform, playbook.permissions)
@@ -2664,7 +2766,7 @@ export function WorkbenchPage() {
               }>停止自动补查</button>
             </p>}
             {interrupted && <p role="status" className="mb-4 text-sm text-[#B83B2A]">执行中断，结果可能未保存，请核对后再运行</p>}
-            {notice && <p role="status" className="mb-4 text-sm text-[#B83B2A]">{notice}</p>}
+            {notice && <p role="status" className={`mb-4 text-sm ${notice.startsWith("已保存") ? "text-[#0F5C43]" : "text-[#B83B2A]"}`}>{notice}</p>}
             {!!playbook.target.sub_keywords?.length && <p className="mb-3 text-xs text-[#5C5B56]">
               细分词　{playbook.target.sub_keywords.join("、")}　联网时会额外消耗采集额度
             </p>}
@@ -2681,7 +2783,8 @@ export function WorkbenchPage() {
                 </button>
               </div>
             )}
-            <div key={playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
+            </>}
+            <div key={viewingInstance?.id ?? playbook.id} ref={rail} className={drag ? "" : "space-y-4"}
               onPointerMove={e => {
                 if (!drag || e.pointerId !== drag.pointer) return;
                 point.current = { x: e.clientX, y: e.clientY };
@@ -2750,8 +2853,8 @@ export function WorkbenchPage() {
                         const isLast = idx === playbook.blocks.length - 1;
                         const isRunning = out?.status === "running";
                         const isDragging = drag?.block === blk;
-                        const folded = collapsed.has(blk.id);
-                        const foldButton = (
+                        const folded = !viewingInstance && collapsed.has(blk.id);
+                        const foldButton = !viewingInstance && (
                           <button type="button" aria-expanded={!folded}
                             className="shrink-0 rounded px-2 py-1 text-xs text-[#5C5B56] hover:bg-[#F2F0EB]"
                             onClick={() => setCollapsed(previous => {
@@ -2828,7 +2931,7 @@ export function WorkbenchPage() {
                                   </div>
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                {!viewingInstance && <div className="flex flex-wrap items-center gap-1.5 text-xs">
                                   <select aria-label={blk.title + "的阶段"} value={stage} disabled={busy}
                                     className="rounded border border-[#E6E4DD] bg-white px-1 py-1"
                                     onChange={e => persistPlaybook({ ...playbook, blocks: playbook.blocks.map(b =>
@@ -2886,11 +2989,11 @@ export function WorkbenchPage() {
                                     移除
                                   </button>
                                   {foldButton}
-                                </div>
+                                </div>}
                               </div>
 
                               {/* 可展开的模块参数编辑区 */}
-                              {paramOpen && (
+                              {!viewingInstance && paramOpen && (
                                 <div className="mt-3 p-3 rounded-md bg-[#F8F7F4] border border-[#E6E4DD] grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
                                   {Object.entries(fields || {}).length > 0 ? (
                                     Object.entries(fields).map(([k, v]) => blk.type === "review" && k === "xhs_include_details" ? (
@@ -3022,7 +3125,7 @@ export function WorkbenchPage() {
           </div>
 
           {/* 底部定时巡检条 */}
-          <div className="mt-6 pt-4 border-t border-[#E6E4DD] flex flex-wrap items-center justify-between gap-3">
+          {!viewingInstance && <div className="mt-6 pt-4 border-t border-[#E6E4DD] flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -3066,7 +3169,7 @@ export function WorkbenchPage() {
                 ? `波动超过 ${playbook.schedule.threshold_pct ?? 5}% 时提醒`
                 : "已暂停自动巡检，仅在你点运行时更新"}
             </span>
-          </div>
+          </div>}
           </>}
         </section>
       </main>

@@ -400,6 +400,33 @@ async def post_run_stream(payload: WorkbenchRunRequest, request: Request,
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+class SaveRunInstanceRequest(BaseModel):
+    snapshot: dict[str, Any]
+    summary: str = ""
+
+
+@router.get("/playbooks/{playbook_id}/runs")
+def get_runs(playbook_id: str, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    return svc.list_run_instances(db, user.username, playbook_id)
+
+
+@router.post("/playbooks/{playbook_id}/runs")
+def post_run_instance(
+    playbook_id: str,
+    payload: SaveRunInstanceRequest,
+    user: UserInfo = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return svc.save_run_instance(db, user.username, playbook_id, payload.snapshot, payload.summary)
+
+
+@router.delete("/runs/{instance_id}")
+def remove_run_instance(instance_id: str, user: UserInfo = Depends(get_current_user), db: Session = Depends(get_db)):
+    if not svc.delete_run_instance(db, user.username, instance_id):
+        raise HTTPException(404, "运行记录不存在")
+    return {"deleted": True}
+
+
 @router.put("/playbooks/{playbook_id}")
 def put_playbook(
     playbook_id: str,

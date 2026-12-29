@@ -122,6 +122,14 @@ export interface Playbook {
   schedule: PlaybookSchedule;
 }
 
+export interface RunInstance {
+  id: string;
+  playbook_id: string;
+  summary: string;
+  snapshot: Pick<Playbook, "name" | "target" | "blocks" | "permissions" | "last_outputs">;
+  created_at: string;
+}
+
 export interface StoreOption {
   store: string;
   platform: string;
@@ -412,6 +420,17 @@ export const workbenchApi = {
     apiFetch<{ questions: Clarification[] }>("/api/workbench/clarify", {
       method: "POST", body: JSON.stringify({ playbook }),
     }),
+
+  listRunInstances: (playbookId: string) =>
+    apiFetch<RunInstance[]>(`/api/workbench/playbooks/${encodeURIComponent(playbookId)}/runs`),
+
+  saveRunInstance: (playbookId: string, snapshot: RunInstance["snapshot"], summary?: string) =>
+    apiFetch<RunInstance>(`/api/workbench/playbooks/${encodeURIComponent(playbookId)}/runs`, {
+      method: "POST", body: JSON.stringify({ snapshot, summary }),
+    }),
+
+  deleteRunInstance: (instanceId: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/workbench/runs/${encodeURIComponent(instanceId)}`, { method: "DELETE" }),
 
   deletePlaybook: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/workbench/playbooks/${encodeURIComponent(id)}`, { method: "DELETE" }),

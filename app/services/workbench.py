@@ -70,6 +70,17 @@ workbench_playbooks = Table(
     Column("updated_at", DateTime, nullable=False, default=utc_now),
 )
 
+workbench_run_instances = Table(
+    "workbench_run_instances",
+    workbench_metadata,
+    Column("id", String(64), primary_key=True),
+    Column("playbook_id", String(64), nullable=False, index=True),
+    Column("owner", String(64), nullable=False, index=True),
+    Column("summary", String(200), nullable=False),
+    Column("snapshot", JSON, nullable=False),
+    Column("created_at", DateTime, nullable=False, default=utc_now),
+)
+
 workbench_custom_modules = Table(
     "workbench_custom_modules",
     workbench_metadata,
@@ -534,14 +545,64 @@ def save_playbook(db: Session, owner: str, playbook_id: str, payload: dict[str, 
     return clean
 
 
+def _run_summary(snapshot: dict) -> str:
+    target = snapshot.get("target") or {}
+    params = next((b.get("params") or {} for b in snapshot.get("blocks", [])
+                   if b.get("type") == "product_list"), {})
+    keyword = params.get("keyword") or target.get("keyword") or target.get("sku") or target.get("store")
+    platform = params.get("platform") or target.get("platform")
+    metric = params.get("metric") or target.get("metric")
+    parts = (keyword or snapshot.get("name"), PLATFORM_NAMES.get(platform, platform), metric)
+    return " · ".join(str(part).strip() for part in parts if part) or "未命名方案"
+
+
+def _runs(owner: str, playbook_id: str):
+    runs = workbench_run_instances.c
+    return select(runs.id, runs.playbook_id, runs.summary, runs.snapshot, runs.created_at).where(
+        runs.owner == owner, runs.playbook_id == playbook_id,
+    ).order_by(runs.created_at.desc(), runs.id.desc())
+
+
+def list_run_instances(db: Session, owner: str, playbook_id: str, limit: int = 20) -> list[dict]:
+    rows = db.execute(_runs(owner, playbook_id).limit(max(0, min(limit, 20)))).mappings()
+    return [{**row, "created_at": row["created_at"].isoformat() + "Z"} for row in rows]
+
+
+def save_run_instance(db: Session, owner: str, playbook_id: str, snapshot: dict, summary: str = "") -> dict:
+    # 同一方案的归档、裁剪和删除按顺序执行，预设方案仍对外使用公开编号。
+    plans = workbench_playbooks.c
+    parent = db.scalar(select(plans.id).where(
+        plans.id == _storage_id(owner, playbook_id), plans.owner == owner,
+    ).with_for_update())
+    if parent is None:
+        raise HTTPException(404, "方案不存在")
+    runs = workbench_run_instances
+    now = utc_now()
+    row = dict(id=uuid4().hex, playbook_id=playbook_id, summary=(summary.strip() or _run_summary(snapshot))[:200],
+               snapshot=snapshot, created_at=now)
+    db.execute(runs.insert().values(owner=owner, **row))
+    expired = _runs(owner, playbook_id).with_only_columns(runs.c.id).offset(20)
+    db.execute(runs.delete().where(runs.c.id.in_(expired)))
+    db.commit()
+    return {**row, "created_at": now.isoformat() + "Z"}
+
+
+def delete_run_instance(db: Session, owner: str, instance_id: str) -> bool:
+    runs = workbench_run_instances
+    result = db.execute(runs.delete().where(runs.c.owner == owner, runs.c.id == instance_id))
+    db.commit()
+    return result.rowcount > 0
+
+
 def delete_playbook(db: Session, owner: str, playbook_id: str) -> bool:
-    playbook_id = _storage_id(owner, playbook_id)
     res = db.execute(
         workbench_playbooks.delete().where(
-            workbench_playbooks.c.id == playbook_id,
+            workbench_playbooks.c.id == _storage_id(owner, playbook_id),
             workbench_playbooks.c.owner == owner,
         )
     )
+    runs = workbench_run_instances
+    db.execute(runs.delete().where(runs.c.owner == owner, runs.c.playbook_id == playbook_id))
     db.commit()
     return res.rowcount > 0
 

@@ -991,5 +991,97 @@ class WorkbenchPhase4ContractsTests(unittest.TestCase):
         self.assertIn("关键词", res["assistant_reply"])
 
 
+class WorkbenchPhase5RunInstancesTests(unittest.TestCase):
+    """Independent QA tests for Phase 5: Playbook run instances persistence, isolation, trimming, and cascade delete."""
+
+    def test_run_instance_crud_owner_isolation_trim_and_cascade_delete(self):
+        app = create_app()
+        with TestClient(app) as client:
+            from app.auth.security import hash_password
+
+            admin_login = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+            self.assertEqual(admin_login.status_code, 200, admin_login.text)
+            admin_headers = {"Authorization": f"Bearer {admin_login.json()['access_token']}"}
+
+            # Create a second user to verify owner isolation
+            with client.app.state.sessions() as db:
+                db.add(
+                    User(
+                        username="operator2",
+                        display_name="运营二号",
+                        hashed_password=hash_password("op234567"),
+                        role="user",
+                        is_active=True,
+                    )
+                )
+                db.commit()
+            op_login = client.post("/api/auth/login", json={"username": "operator2", "password": "op234567"})
+            self.assertEqual(op_login.status_code, 200, op_login.text)
+            op_headers = {"Authorization": f"Bearer {op_login.json()['access_token']}"}
+
+            # 1. Save a playbook blueprint
+            pb_id = "p5-instance-plan"
+            put_res = client.put(
+                f"/api/workbench/playbooks/{pb_id}",
+                headers=admin_headers,
+                json={
+                    "playbook": {
+                        "id": pb_id,
+                        "name": "无线充电器方案",
+                        "target": {"keyword": "桌面无线充电器", "platform": "jd", "metric": "月销量"},
+                        "blocks": [{"id": "b1", "type": "market_trend", "stage": 1, "title": "跨市场热度与搜索量", "params": {}}],
+                    }
+                },
+            )
+            self.assertEqual(put_res.status_code, 200, put_res.text)
+
+            # 2. Save 22 run instances -> verify auto-summary & 20-item retention cap
+            created_ids = []
+            for idx in range(22):
+                snap = {
+                    "name": "无线充电器方案",
+                    "target": {"keyword": f"充电器{idx}", "platform": "jd", "metric": "月销量"},
+                    "blocks": [{"id": "b1", "type": "market_trend", "stage": 1, "title": "跨市场热度与搜索量", "params": {}}],
+                    "permissions": {"allow_live_mcp": False},
+                    "last_outputs": {"b1": {"status": "done", "card_type": "market_trend", "meta": f"run-{idx}"}},
+                }
+                r = client.post(
+                    f"/api/workbench/playbooks/{pb_id}/runs",
+                    headers=admin_headers,
+                    json={"snapshot": snap},
+                )
+                self.assertEqual(r.status_code, 200, r.text)
+                body = r.json()
+                self.assertIn(f"充电器{idx}", body["summary"])
+                self.assertIn("京东", body["summary"])
+                created_ids.append(body["id"])
+
+            listed = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers)
+            self.assertEqual(listed.status_code, 200, listed.text)
+            items = listed.json()
+            self.assertEqual(len(items), 20, "Must trim to latest 20 run instances per playbook")
+            self.assertEqual(items[0]["id"], created_ids[-1], "Newest run instance must appear first")
+
+            # 3. Owner isolation: operator2 cannot list or delete admin's run instances
+            op_list = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=op_headers)
+            self.assertEqual(op_list.status_code, 200)
+            self.assertEqual(op_list.json(), [])
+            op_del = client.delete(f"/api/workbench/runs/{created_ids[-1]}", headers=op_headers)
+            self.assertEqual(op_del.status_code, 404)
+
+            # 4. Admin can delete a single run instance
+            del_one = client.delete(f"/api/workbench/runs/{created_ids[-1]}", headers=admin_headers)
+            self.assertEqual(del_one.status_code, 200)
+            self.assertTrue(del_one.json()["deleted"])
+            self.assertEqual(len(client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers).json()), 19)
+
+            # 5. Deleting the parent playbook cascade-deletes all remaining run instances
+            del_pb = client.delete(f"/api/workbench/playbooks/{pb_id}", headers=admin_headers)
+            self.assertEqual(del_pb.status_code, 200)
+            after_cascade = client.get(f"/api/workbench/playbooks/{pb_id}/runs", headers=admin_headers)
+            self.assertEqual(after_cascade.status_code, 200)
+            self.assertEqual(after_cascade.json(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
